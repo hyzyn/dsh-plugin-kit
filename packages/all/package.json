@@ -1,6 +1,6 @@
 {
   "name": "@hyzyn/dsh-all",
-  "version": "0.1.89",
+  "version": "0.1.90",
   "description": "dsh-plugin-kit 聚合安装包：一条 bundle patch 挂载仓库内全部插件（cordis.patch.yml 与 dependencies 由 scripts/aggregate.mjs 自动生成，勿手改）。",
   "keywords": [
     "dsh",
@@ -49,7 +49,7 @@
     "@hyzyn/dsh-mcp": "0.3.16",
     "@hyzyn/dsh-profile": "0.2.18",
     "@hyzyn/dsh-prompt": "0.2.18",
-    "@hyzyn/dsh-rss": "0.5.3",
+    "@hyzyn/dsh-rss": "0.5.4",
     "@hyzyn/dsh-search": "0.5.3",
     "@hyzyn/dsh-tty": "0.40.0"
   },

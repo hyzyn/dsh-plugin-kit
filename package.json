@@ -1,6 +1,6 @@
 {
   "name": "@hyzyn/dsh-plugin-kit",
-  "version": "0.1.83",
+  "version": "0.1.84",
   "type": "module",
   "description": "通用 DSH 插件库（pnpm monorepo）：模板插件、插件开发工具包、一键聚合安装包。根包同时是全家桶 bundle（dsh.bundle.patch），DSH 与插件市场可直接识别安装。",
   "main": "lib/index.js",
@@ -94,7 +94,7 @@
     "@hyzyn/dsh-mcp": "0.3.16",
     "@hyzyn/dsh-profile": "0.2.18",
     "@hyzyn/dsh-prompt": "0.2.18",
-    "@hyzyn/dsh-rss": "0.5.3",
+    "@hyzyn/dsh-rss": "0.5.4",
     "@hyzyn/dsh-search": "0.5.3",
     "@hyzyn/dsh-tty": "0.40.0"
   },

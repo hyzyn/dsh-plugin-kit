@@ -39,7 +39,7 @@ importers:
         specifier: 0.2.18
         version: link:packages/prompt
       '@hyzyn/dsh-rss':
-        specifier: 0.5.3
+        specifier: 0.5.4
         version: link:packages/rss
       '@hyzyn/dsh-search':
         specifier: 0.5.3
@@ -91,7 +91,7 @@ importers:
         specifier: 0.2.18
         version: link:../prompt
       '@hyzyn/dsh-rss':
-        specifier: 0.5.3
+        specifier: 0.5.4
         version: link:../rss
       '@hyzyn/dsh-search':
         specifier: 0.5.3
