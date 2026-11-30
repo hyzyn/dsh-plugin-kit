@@ -140,6 +140,43 @@ test('原有保护没被改坏：骨架屏消抖 / 旧数据保留 / 焦点与�
   assert.ok(code.includes('data-updating'), '弹窗「更新中」压暗标记丢失')
 })
 
+test('浮层根：真的铺满窗口并自带 no-drag（桌面版 ✕ 点不动的那一次）', () => {
+  /*
+   * 2026-11-25 用户报告「✕ 点了没反应」。代码路径是对的（真宿主里 click 能关），
+   * 现场在桌面版：宿主给窗口画了拖拽行（`[data-window-drag]` + `-webkit-app-region:drag`），
+   * 而 Electron 的 app-region 是**几何判定**、不看层级——`no-drag` 只挖得掉**真正占住**的
+   * 那块几何。原来浮层根是 `createElement('div')` 之后一个样式都没给的空盒子，唯一的孩子
+   * 是 `position:fixed` 的 backdrop（脱离文档流）→ 根高度 0 → 弹窗顶行（标题 / ✕）压在
+   * 拖拽行上时，那一下被当成拖窗吃掉，DOM 里连 click 都不派发。
+   *
+   * 这条用例钉住的是**出口**：根必须自己铺满窗口（position:fixed + inset:0）并声明 no-drag，
+   * backdrop 退回填充它的遮罩层（position:absolute）。少了任何一条，桌面版就重新变成
+   * 「代码是对的、用户点不动」。
+   */
+  const root = rule('.rss_modalRoot')
+  assert.ok(root.includes('position:fixed'), '浮层根必须 position:fixed（否则盒子高度仍是 0，no-drag 挖不掉任何几何）')
+  assert.ok(root.includes('inset:0'), '浮层根必须铺满窗口（inset:0）')
+  assert.ok(root.includes('-webkit-app-region:no-drag'), '浮层根必须显式 no-drag：Electron 的拖拽区是几何判定，body>:not(#root) 的那条只在根真有盒子时才生效')
+  assert.ok(root.includes('z-index:1300'), '浮层层级必须落在根上（原来是 backdrop 自己带着，根没有盒子也没有层级）')
+  const backdrop = rule('.rss_modalBackdrop')
+  assert.ok(backdrop.includes('position:absolute'), 'backdrop 是根的填充层，不该再自己 position:fixed（两层各自铺满会让几何说不清）')
+  assert.ok(!backdrop.includes('z-index'), '层级只在根上声明一次，避免「同一层浮层两个 z-index 真相」')
+})
+
+test('浮层关闭：document 委托之外还有一条「点在自己的 DOM 里」的就地通道', () => {
+  /*
+   * document 级捕获委托是**跨插件共享的通道**：别家在捕获阶段 stopImmediatePropagation、
+   * 或者本模块的 modalEl 被换过一份，浮层里的按钮会一起失联，而「关闭」必须永远有效。
+   * 判据是两条：函数存在、两个浮层根（digest / catalog）都在**创建时**就地绑了它。
+   */
+  assert.ok(code.includes('function handleModalRootClick(event)'), '缺少浮层根上的就地点击委托')
+  assert.ok(code.includes("if (action === 'modal-close') {\n        closeDigestModal()"), '就地委托必须处理 modal-close')
+  const binds = code.match(/addEventListener\('click', handleModalRootClick\)/g) ?? []
+  assert.equal(binds.length, 2, 'digest 与 catalog 两个浮层根都要绑就地委托，实际绑定数：' + String(binds.length))
+  // 幂等：两条通道同一次点击会各调一次 closeDigestModal，焦点只该还一次
+  assert.ok(code.includes("if (modalEl === undefined || modalEl.style.display === 'none') return"), 'closeDigestModal 必须幂等（两条通道会各触发一次）')
+})
+
 await Promise.resolve()
 
 let failed = 0

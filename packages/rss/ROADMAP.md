@@ -6,6 +6,37 @@
 
 ## 已完成（落点 + 门槛）
 
+### ✅ 桌面版「✕」点了没反应：浮层根是个 0 高的空盒子（2026-11-27）
+
+**现场**（用户报告 + 截图，桌面版）：侧栏「今日值得读」打开的摘要浮层，右上角 ✕ 点了没有任何反应，
+其余控件（搜索、分类 chip、复制、刷新）都正常。真宿主里复现不出来——同版本宿主（`0.2.2-rc.5`）+
+同一套 profile 插件集（含第三方市场插件）下，`click` 能关，控制台也干净。
+
+**成因**：浮层根是 `document.createElement('div')` 之后**一个样式都没给**的空盒子，唯一的孩子是
+`position:fixed` 的 backdrop（脱离文档流）⇒ **根自己的盒子高度是 0**。宿主给 macOS 窗口画了拖拽行
+（`[data-window-drag]` + `-webkit-app-region:drag`），而 Electron 的 app-region 是**几何判定、不看层级**：
+`body > :not(#root)` 那条 `no-drag` 只能挖掉**真正占住的那块几何**，0 高的根等于什么都没挖。
+弹窗顶行（标题 / ✕）压在拖拽行上时，那一下被当成拖窗吃掉，DOM 里连 `click` 都不派发——
+所以控制台干净、代码里那条 `modal-close` 分支永远走不到。
+
+**改法**（`client.js` 内联样式 + 浮层事件）：把「铺满窗口 + 层级 + no-drag」放到**根**上
+（`.rss_modalRoot{position:fixed;inset:0;z-index:1300;-webkit-app-region:no-drag}`），backdrop 退回
+填充它的遮罩层（`position:absolute;inset:0`）；两个浮层根各绑一条**就地点击委托**
+（`handleModalRootClick`，只判「点在我自己的 DOM 里」）——document 级捕获委托是跨插件共享通道，
+别家插件在捕获阶段 `stopImmediatePropagation()`、或本模块的 `modalEl` 换过一份时，浮层按钮会整体
+失联，而「关闭」必须永远有效；`closeDigestModal` 同步改成幂等（两条通道会各触发一次，还焦点只该一次）。
+
+**门槛**：`scripts/client-smoke.mjs` 两条新用例（根必须 `position:fixed` + `inset:0` + `z-index` +
+`no-drag`、backdrop 不得再自己 `position:fixed`；就地委托必须在两个浮层根上各绑一次 + 关闭幂等）；
+真宿主实测（隔离 `DSH_HOME` + `test` profile 副本、`link:` 直指本仓）：根盒子 `1280×720` 铺满视口、
+computed `-webkit-app-region:no-drag`；✕ / 点背景 / Esc 三条出口都关得上，**重渲染之后再点 ✕ 仍有效**，
+搜索框与分类 chip 未受影响（`pointer-events` 由 backdrop 归还），订阅源目录浮层同形且关得掉。
+
+**没验到的**：桌面版（Electron）本体——app-region 只在 Electron 里生效，浏览器驱动验不了。
+这一条的判据取自宿主自己的浮层形态（`position:fixed;inset:0` + darwin 下 `no-drag`）与
+`AppFrame.module.css` 里那条「覆盖窗口、必须可点的表面要 portal 在每条拖拽行之后」的注释：
+**portal 到位了，盒子也得真的盖住**。
+
 ### ✅ 收起动画期间入口先于宿主切 rail（2026-11-14）
 
 **现场**（用户报告，桌面端点「收起」）：kit 的四个侧栏入口已经只剩图标、还被居中推到冻结宽度的

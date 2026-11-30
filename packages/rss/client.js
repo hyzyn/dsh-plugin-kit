@@ -251,7 +251,22 @@ window.__ModuleLoader__.load({
       '[data-sidebar-collapsed] .rss_sidebarEntry:not([data-sidebar-scrollport] *){justify-content:center;width:100%;min-height:36px;padding:0;border-inline:0}',
       '[data-sidebar-collapsed] .rss_sidebarEntry:not([data-sidebar-scrollport] *) .rss_sidebarEntryIcon,[data-sidebar-collapsed] .rss_sidebarEntry:not([data-sidebar-scrollport] *) .rss_sidebarEntryIcon svg{width:18px;height:18px}',
       '[data-sidebar-collapsed] .rss_sidebarEntry:not([data-sidebar-scrollport] *) .rss_sidebarEntryLabel{display:none}',
-      '.rss_modalBackdrop{z-index:1300;background:var(--dsw-alias-bg-mask-1);justify-content:center;align-items:center;display:flex;position:fixed;inset:0}',
+      /*
+       * 浮层根**必须自己铺满窗口**（不能靠里面的 backdrop 撑），见下面 closeDigestModal /
+       * openDigestModal 附近的长注释：根是 `document.createElement('div')` 后一个样式都没给过的
+       * 空盒子，而 backdrop 是 `position:fixed`（脱离文档流）——于是根的盒子高度是 0。
+       *
+       * 桌面版（Electron）里 app-region 是**几何判定**、不看层级：宿主给 `body > :not(#root)`
+       * 打的 `-webkit-app-region:no-drag` 只能挖掉**真正占住的那块几何**，0 高的根等于什么都没挖。
+       * 弹窗顶部（标题行/✕）压在宿主窗口顶部的拖拽行上时，那一下点击被当成拖窗吃掉，
+       * DOM 侧连 click 都不派发——表现为「✕ 点了没反应」，而控制台里干干净净。
+       *
+       * 形态与宿主自己的浮层一致（`position:fixed;inset:0;z-index` + darwin 下 no-drag），
+       * 也是宿主 AppFrame 那条「覆盖窗口、必须可点的表面要 portal 在每条拖拽行之后」的完整版：
+       * **portal 到位了，盒子也得真的盖住**。
+       */
+      '.rss_modalRoot{position:fixed;inset:0;z-index:1300;-webkit-app-region:no-drag}',
+      '.rss_modalBackdrop{background:var(--dsw-alias-bg-mask-1);justify-content:center;align-items:center;display:flex;position:absolute;inset:0}',
       // 刷新中的过渡层：与 dsh-docker 的「切目标过渡」同一套语言——不推版、有方向感。
       // 两者都是绝对定位：插入文档流会把标题/列表整块推下去（这正是要避免的跳动）。
       '.rss_busyBar{position:absolute;top:0;left:0;right:0;height:2px;overflow:hidden;pointer-events:none;z-index:5}',
@@ -1679,6 +1694,8 @@ window.__ModuleLoader__.load({
       if (modalEl === undefined || !modalEl.isConnected) {
         modalEl = document.createElement('div')
         modalEl.className = 'rss_modalRoot'
+        // 就地委托（见 handleModalRootClick）：与 document 级那条并存，关掉其中一个通道也能关
+        modalEl.addEventListener('click', handleModalRootClick)
         document.body.appendChild(modalEl)
       }
       state.modalOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -1694,7 +1711,10 @@ window.__ModuleLoader__.load({
     }
 
     function closeDigestModal() {
-      if (modalEl !== undefined) modalEl.style.display = 'none'
+      // 关闭有两条通道（document 级捕获委托 + 浮层根就地委托），同一次点击会各来一遍：
+      // 隐藏是幂等的，但「还焦点给 opener」只该做一次，否则焦点会在两个元素之间来回弹。
+      if (modalEl === undefined || modalEl.style.display === 'none') return
+      modalEl.style.display = 'none'
       const opener = state.modalOpener
       if (opener !== null && opener.isConnected && typeof opener.focus === 'function') {
         opener.focus()
@@ -1800,6 +1820,7 @@ window.__ModuleLoader__.load({
       if (catalogModalEl === undefined || !catalogModalEl.isConnected) {
         catalogModalEl = document.createElement('div')
         catalogModalEl.className = 'rss_modalRoot'
+        catalogModalEl.addEventListener('click', handleModalRootClick)
         document.body.appendChild(catalogModalEl)
       }
       state.catalogOpen = true
@@ -2501,6 +2522,31 @@ window.__ModuleLoader__.load({
     }
 
     /* ================================ 事件 ================================ */
+
+    /**
+     * 浮层根上的**就地**委托：只判「点在我自己的 DOM 里」，完全不经过 document。
+     *
+     * 与 `handleClick`（document 级捕获委托）并存，但这里只负责「关」这一族动作。
+     * 留这条路是因为 document 级那条是**跨插件共享的通道**：别家插件在捕获阶段
+     * `stopImmediatePropagation()`、或者本模块的 `modalEl` 被换过一份（重开过一次、
+     * 换了实例），浮层里的按钮就会整体失联——而「关闭」是必须永远有效的那个出口。
+     * 挂在浮层根上，判据只剩作用域一条，是能给出的最小作用域。
+     */
+    function handleModalRootClick(event) {
+      const target = event.target
+      const el = target && target.closest ? target.closest('[data-action]') : null
+      if (!el) return
+      const action = el.dataset.action
+      if (action === 'modal-close') {
+        closeDigestModal()
+      } else if (action === 'modal-backdrop') {
+        if (event.target === el) closeDigestModal()
+      } else if (action === 'catalog-close') {
+        closeCatalogModal()
+      } else if (action === 'catalog-backdrop') {
+        if (event.target === el) closeCatalogModal()
+      }
+    }
 
     function handleClick(event) {
       const target = event.target
