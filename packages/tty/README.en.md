@@ -372,11 +372,11 @@ slot (`ssh2`’s sftp subsystem, host half `src/sftp.ts`):
   transfer — direction icon / file name / transferred / total + live rate / hairline progress track / ✕.
   Downloads derive the percentage from `content-length` (without one it degrades to an indeterminate bar plus
   transferred bytes), and the rate is EMA-smoothed (`client-src/transfer-view.js`, pure functions with unit
-  tests); batch uploads add one row per file and **finished records stay in the list** (since 0.41.1 they no
+  tests); batch uploads add one row per file and **finished records stay in the list** (since 0.41.0 they no
   longer fade out; at most 30 are kept, the oldest finished row is evicted first). Clicking blank space outside
   the popover, pressing Esc, or the header ✕ only **collapses** it (records are kept — the header entry brings
   them back). When SFTP falls back to the centered dialog, the popover anchors to that card’s top-right corner instead;
-- **Several downloads at once (0.41.2)**: downloads no longer take the mutual-exclusion lock — click as many
+- **Several downloads at once (0.41.0)**: downloads no longer take the mutual-exclusion lock — click as many
   files as you like and they run in parallel, each with its own progress / rate / ✕; cancelling one does not
   touch the others (one handle per row). Downloads on the **browser channel** have **two gates**, because each
   one is held in memory whole: bytes in flight stay within `sftpLimits.maxDownloadMb` (1 GB by default; the
@@ -384,20 +384,20 @@ slot (`ssh2`’s sftp subsystem, host half `src/sftp.ts`):
   (`TRANSFER_MAX_PARALLEL`, matching the browser’s per-origin connection cap); a refused click explains itself
   in the status row. The rule lives in `client-src/transfer-budget.js` (pure functions with unit tests).
   Uploads, rename and delete still take the lock (they move the very files being downloaded);
-- **Large files go through the host (0.41.3)**: when an entry is ≥ 32 MB (`HOST_DOWNLOAD_MIN_MB`) and the
+- **Large files go through the host (0.41.0)**: when an entry is ≥ 32 MB (`HOST_DOWNLOAD_MIN_MB`) and the
   **host is local** (the transport base is loopback), ⬇ no longer pulls the whole file into browser memory —
   it issues `POST /api/dsh-tty/local-fs/transfer` and the host process reads the SFTP stream straight onto
   local disk (renderer memory ≈ 0). The default target is `~/Downloads` (the host ships `downloadDir` in the
   config snapshot) and **name clashes become `name (1).ext`** (host-side `uniqueLocalPath`, never a silent
   overwrite); the row shows “Saving to …” (hover for the full path). Progress/cancel reuse the dual-pane job
-  channel — cancelling **and failing** both delete the partial local file (since 0.41.5; previously only
+  channel — cancelling **and failing** both delete the partial local file (since 0.41.0; previously only
   cancelling did, so a failure left a truncated file under the real name). A remotely hosted host (page not on loopback) falls
   back to the browser channel automatically, and so do small files (they keep the in-app progress and land
   immediately). The choice lives in `client-src/download-plan.js` (pure functions with unit tests). The
-  settings card’s “SFTP file transfer” section has two knobs (0.41.4): **large-file download channel**
+  settings card’s “SFTP file transfer” section has two knobs (0.41.0): **large-file download channel**
   (`downloadMode`: auto / always browser) and **download directory** (`downloadDir`: empty = `~/Downloads`,
   absolute paths and `~/…` accepted), applied live on save;
-- **Completion notices (0.41.6)**: every finished transfer (done or failed) raises an in-app toast; while the
+- **Completion notices (0.41.0)**: every finished transfer (done or failed) raises an in-app toast; while the
   page is hidden (window minimised / another tab) and permission is granted it also raises a **system
   notification**; with the popover collapsed the header entry keeps an unread green dot until you open it.
   Notification permission is requested once, from the first download click (a user gesture); turning off
@@ -407,7 +407,7 @@ slot (`ssh2`’s sftp subsystem, host half `src/sftp.ts`):
   and the status row says “cancelled”; closing the browser also stops in-flight transfers;
 - **Connection management**: a lazy pool — the SSH connection is created on first use, reaped after 120s of
   idleness (**a transfer in flight does not count as idle**, so the sweeper no longer kills it — that was the
-  0.41.5 report: a 659 MB download died at 120s with `No response from server`), and reconnected on the next
+  0.41.0 report: a 659 MB download died at 120s with `No response from server`), and reconnected on the next
   operation; book entries are resolved on every (re)connect (a changed
   password is used next time); TOFU shares `hostKeys` with terminal sessions and tunnels;
 - **Resumable downloads (0.25.0, panel downloads)**: a download interrupted mid-way **resumes from the bytes
@@ -708,7 +708,7 @@ per-generation landing spots and the four registration contracts live in
 | `startup` | `local` | What opens when the panel opens: `local` opens a local terminal (same as before) / `ask` shows the “+” menu first / `book:<entry name>` connects straight to that connection-book entry (a bare entry name works too). Applies only to the moment the panel is opened with nothing to restore, see [§ Startup behavior when the panel opens](#startup-behavior-when-the-panel-opens-0400) |
 | `endOnPageClose` | `false` | When the page disconnects and the keep-alive window expires, whether to end tmux persistent sessions too. Default `false` = keep them restorable |
 | `sftpLimits` | `{maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000}` | SFTP transfer limits (browser-side protection, **0 = unlimited**). `maxDownloadMb` bounds both a single file and the total size of downloads in flight; use dual-pane `⇨/⇦` for large files |
-| `downloadMode` | `auto` | Large-file channel: `auto` hands ≥ 32 MB downloads to a local host, `browser` always uses the browser Blob path (same as 0.41.2) |
+| `downloadMode` | `auto` | Large-file channel: `auto` hands ≥ 32 MB downloads to a local host, `browser` always uses the browser Blob path (same as 0.41.0) |
 | `downloadDir` | `''` | Override for the host channel's target; empty means the host's `~/Downloads`. Must be absolute (a leading `~` works); clashes become `name (1).ext` |
 | `allowProxyCommand` | `false` | Allow a book entry’s **proxy command to execute locally**. Off by default: with it off, a connection carrying a proxy command **fails explicitly**, and `~/.ssh/config` import **never** brings the field in. The docker container panel reads the same switch. **Two elevation paths**: (1) the startup environment variable `DSH_TTY_ALLOW_PROXY_COMMAND=1` (only the host’s startup environment snapshot counts); (2) **in-place elevation** (no restart). Authorization is persistent (`<DSH home>/dsh-kit/capability-grants.json`) and applies after a restart (see [architecture.md § 7](../../docs/architecture.md#7-一条请求经过什么)) |
 | `assistEnabled` | false | AI assist “explain failures”. **Off by default**: once on, a non-zero exit raises the corner chip, and clicking it sends that command’s output tail (cleaned, de-duplicated, truncated, secrets masked) plus the current screen; no scrollback. When off the host also refuses `/api/dsh-tty/assist` |
