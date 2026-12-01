@@ -10,10 +10,14 @@
  *   - tree 的 maxEntries / maxDepth 截断。
  * 不追求覆盖率：只钉「修复过的行为 + 边界」。
  */
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
-import { SftpManager, assertRemovableRemotePath } from '../src/sftp.js'
+import { SftpManager, assertRemovableRemotePath, isConnectionReapable } from '../src/sftp.js'
 import type { SshSpec } from '../src/ssh.js'
 
 const h = vi.hoisted(() => ({ factory: null as null | (() => unknown) }))
@@ -55,7 +59,7 @@ class FakeSftp extends EventEmitter {
   rmdirCalls: string[] = []
   renames: Array<[string, string]> = []
   extRenames: Array<[string, string]> = []
-  readStreams: Array<{ path: string; opts: Record<string, unknown> | undefined }> = []
+  readStreams: Array<{ path: string; opts: Record<string, unknown> | undefined; stream: Readable }> = []
   writeStreams: Array<{ path: string; opts: Record<string, unknown> | undefined; stream: Writable }> = []
   extRenameMode: ExtRenameMode = 'ok'
 
@@ -96,8 +100,9 @@ class FakeSftp extends EventEmitter {
     cb(this.extRenameMode === 'error' ? new Error('failure') : undefined)
   }
   createReadStream(path: string, opts?: Record<string, unknown>): Readable {
-    this.readStreams.push({ path, opts })
-    return new Readable({ read() {} })
+    const stream = new Readable({ read() {} })
+    this.readStreams.push({ path, opts, stream })
+    return stream
   }
   createWriteStream(path: string, opts?: Record<string, unknown>): Writable {
     // 用单侧 Writable（不是 PassThrough）：ssh2 写流 end() 后 server ack 再发
@@ -380,5 +385,110 @@ describe('错误文案带对象（D59）', () => {
     await expect(manager.remove(SPEC, '/d', false)).rejects.toThrow(
       '删除目录失败 /d: Failure（目录非空时需 recursive:true；若非此原因，多为账号对该目录无写权限）',
     )
+  })
+})
+
+/**
+ * 下载撞名的自动编号（0.41.3，`uniqueLocalPath`）。
+ *
+ * 这条判据在大文件下载路径上承担「不静默覆盖用户文件」——判错一次就是一次数据丢失，
+ * 所以四个出口（空目录 / 撞一次 / 撞多次 / 无扩展名与点开头）都钉住。
+ * 判「已存在」用 lstat：**悬空符号链接**也得算占用（否则 createWriteStream 会顺着链接写到别处）。
+ */
+describe('uniqueLocalPath（下载撞名自动编号，0.41.3）', () => {
+  const makeBare = (): SftpManager => new SftpManager(
+    { info: () => {}, warn: () => {} },
+    { get: () => undefined, record: () => {} },
+  )
+
+  let dir = ''
+  beforeEach(async () => {
+    dir = await mkdtemp(joinPath(tmpdir(), 'dsh-tty-unique-'))
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('空目录：原样返回，不加编号', async () => {
+    const target = joinPath(dir, 'a.tar')
+    expect(await makeBare().uniqueLocalPath(target)).toBe(target)
+  })
+
+  it('已存在：`name (1).ext`（扩展名留在编号之后）', async () => {
+    const target = joinPath(dir, 'a.tar')
+    await writeFile(target, 'x')
+    expect(await makeBare().uniqueLocalPath(target)).toBe(joinPath(dir, 'a (1).tar'))
+  })
+
+  it('连着撞：递增到第一个空位', async () => {
+    const target = joinPath(dir, 'a.tar')
+    await writeFile(target, 'x')
+    await writeFile(joinPath(dir, 'a (1).tar'), 'x')
+    await writeFile(joinPath(dir, 'a (2).tar'), 'x')
+    expect(await makeBare().uniqueLocalPath(target)).toBe(joinPath(dir, 'a (3).tar'))
+  })
+
+  it('无扩展名 / 点开头：`backup (1)` / `.env (1)`（不把点当扩展名切错）', async () => {
+    await writeFile(joinPath(dir, 'backup'), 'x')
+    await writeFile(joinPath(dir, '.env'), 'x')
+    const manager = makeBare()
+    expect(await manager.uniqueLocalPath(joinPath(dir, 'backup'))).toBe(joinPath(dir, 'backup (1)'))
+    expect(await manager.uniqueLocalPath(joinPath(dir, '.env'))).toBe(joinPath(dir, '.env (1)'))
+  })
+
+  it('悬空符号链接也算占用（lstat 而非 stat）', async () => {
+    await symlink(joinPath(dir, 'missing-target'), joinPath(dir, 'link.tar'))
+    expect(await makeBare().uniqueLocalPath(joinPath(dir, 'link.tar'))).toBe(joinPath(dir, 'link (1).tar'))
+  })
+})
+
+/**
+ * 空闲回收不得掐断在途传输（0.41.5，用户现场：659 MB 下到 190 MB 报
+ * 「下载失败：No response from server」）。
+ *
+ * 根因：回收判据只看 `lastUsed`，而它只在 `acquire()` 时刷新——一条下载只 acquire 一次，
+ * 流要流几分钟，120s 的回收定时器就在传输中途把连接关了。修法是把「连接上有没有活着的流」
+ * 当成不可回收（`active` 计数），并让失败时也清掉半截本机文件（否则会留一个和真文件同名的残骸）。
+ */
+describe('空闲回收与在途传输（0.41.5）', () => {
+  it('判据：active > 0 一律不可回收，不管 lastUsed 多旧', () => {
+    expect(isConnectionReapable({ now: 10_000_000, lastUsed: 0, active: 1 })).toBe(false)
+    expect(isConnectionReapable({ now: 10_000_000, lastUsed: 0, active: 0 })).toBe(true)
+  })
+
+  it('判据：空闲是按「超过阈值」算（边界不算），支持覆盖阈值', () => {
+    expect(isConnectionReapable({ now: 120_000, lastUsed: 0, active: 0 })).toBe(false)
+    expect(isConnectionReapable({ now: 120_001, lastUsed: 0, active: 0 })).toBe(true)
+    expect(isConnectionReapable({ now: 5_000, lastUsed: 0, active: 0, idleMs: 4_000 })).toBe(true)
+  })
+
+  it('开着的下载流占住连接；流关闭后计数归零（回收定时器才可能动它）', async () => {
+    const { manager, fake } = await makeHarness()
+    fake.nodes.set('/a.bin', { kind: 'file', size: 10, mtime: 0 })
+    const dl = await manager.openDownload(SPEC, '/a.bin')
+    const conns = (manager as unknown as { conns: Map<string, { active: number; lastUsed: number }> }).conns
+    const signature = JSON.stringify(SPEC)
+    expect(conns.get(signature)?.active).toBe(1)
+    dl.stream.destroy()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(conns.get(signature)?.active).toBe(0)
+  })
+
+  it('下载中途出错：任务标 error，且**不留半截本机文件**', async () => {
+    const { manager, fake } = await makeHarness()
+    fake.nodes.set('/big.tar', { kind: 'file', size: 1024, mtime: 0 })
+    const dir = await mkdtemp(joinPath(tmpdir(), 'dsh-tty-dl-fail-'))
+    const target = joinPath(dir, 'big.tar')
+    try {
+      const job = manager.startTransfer(SPEC, 'down', target, '/big.tar')
+      await until(() => fake.readStreams.length > 0)
+      fake.readStreams[0]?.stream.emit('error', new Error('No response from server'))
+      await until(() => job.state !== 'running')
+      expect(job.state).toBe('error')
+      expect(String(job.error)).toContain('No response from server')
+      expect(existsSync(target)).toBe(false)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

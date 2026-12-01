@@ -435,6 +435,7 @@
 .tt_addMenu,
 .tt_tunnelPop,
 .tt_connPop,
+.tt_xferCard,
 .tt_dock,
 .tt_toast {
   background-color: var(--tt-surface-solid);
@@ -3734,84 +3735,270 @@
 .tt_sftpStatus[data-state=busy] {
   color: var(--tt-accent);
 }
-.tt_sftpProgress {
-  display: none;
+/*
+ * 文件传输（0.41.0 起替代 0.11.0 状态行里的细进度条）。
+ *
+ * 入口是面板头部「+」后面那枚按钮（`.tt_xferEntry`，无任务时 hidden），点开是
+ * 「文件传输」浮层（`.tt_xferCard`）：标题 + 每次传输一行（图标 / 文件名 / 尺寸 + 速率 /
+ * 进度轨 / 取消 ✕）。层级按宿主 elevation 规范走 `border:0` + `--dsw-elevation-panel`
+ * （中性边框不与投影配对，见 client-style-spec 检查八）；浮层位置由 JS 计算（fixed）。
+ *
+ * 之所以不再挂在 SFTP 卡片右下角：一次拖进来的文件夹会展开成 N 个文件，多行列表压在
+ * 文件列表上会盖住每一行的 ⋯ 操作；而「+」这一侧本来就是一排面板级动作的家。
+ */
+/* 面板头部「+」后面的传输入口：没有任务时 hidden（._tabbar 里不占位） */
+.tt_xferEntry {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: var(--tt-gap-sm);
+  justify-content: center;
   flex: none;
-  width: 208px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0.5px solid var(--tt-border);
+  border-radius: var(--tt-r-md);
+  background: 0 0;
+  color: var(--tt-label-2);
+  cursor: pointer;
+  transition: background var(--tt-dur) var(--tt-ease), color var(--tt-dur) var(--tt-ease), border-color var(--tt-dur) var(--tt-ease);
 }
-.tt_sftpProgress[data-active] {
-  display: flex;
+.tt_xferEntry:hover {
+  background: var(--tt-hover);
+  color: var(--tt-label);
 }
-.tt_sftpTrack {
-  flex: 1;
+.tt_xferEntry[data-active] {
+  border-color: color-mix(in srgb, var(--tt-accent) 42%, transparent);
+  background: color-mix(in srgb, var(--tt-accent) 12%, transparent);
+  color: var(--tt-accent);
+}
+.tt_xferEntry:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+/* 作者样式给了 display，UA 的 [hidden] 盖不住——必须显式兜底（同 .tt_tabMore） */
+.tt_xferEntry[hidden] {
+  display: none;
+}
+.tt_xferEntry svg {
+  display: block;
+}
+/*
+ * 「有传输结束、但你还没看」的未读点（0.41.6）：浮层关着时在入口右上角留一颗绿点——
+ * 用户最小化再回来时，先看到的不是展开的列表，而是这枚按钮。
+ */
+.tt_xferEntry[data-done]::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
   height: 5px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--tt-success);
+}
+.tt_xferCard {
+  /* 浮层从按钮下方展开：位置由 JS 按按钮 / SFTP 弹窗的 rect 算（见 makeTransferCenter.relocate） */
+  position: fixed;
+  /* 高于 .tt_sshBackdrop(1400)：SFTP 退回居中弹窗时，浮层要浮在那张弹窗之上 */
+  z-index: 1450;
+  display: flex;
+  flex-direction: column;
+  gap: var(--tt-gap-md);
+  width: min(340px, calc(100vw - 2 * var(--tt-gap-xl)));
+  padding: var(--tt-gap-lg);
+  border: 0;
+  border-radius: var(--tt-r-lg);
+  color: var(--tt-label);
+  box-shadow: var(--dsw-elevation-panel);
+  animation: ttPopIn .16s var(--tt-ease);
+}
+.tt_xferCard[hidden] {
+  display: none;
+}
+.tt_xferHead {
+  display: flex;
+  align-items: center;
+  gap: var(--tt-gap-md);
+}
+.tt_xferTitle {
+  flex: 1;
+  min-width: 0;
+  color: var(--tt-label-2);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tt_xferClose {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--tt-r-sm);
+  background: 0 0;
+  color: var(--tt-label-3);
+  cursor: pointer;
+  transition: background var(--tt-dur) var(--tt-ease), color var(--tt-dur) var(--tt-ease);
+}
+.tt_xferClose:hover:not(:disabled) {
+  background: var(--tt-hover);
+  color: var(--tt-label);
+}
+.tt_xferClose:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+.tt_xferClose:disabled {
+  opacity: .4;
+  cursor: default;
+}
+.tt_xferList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tt-gap-md);
+  /* 批量上传会攒出很多行：列表自己滚，卡片别顶出视口 */
+  max-height: min(320px, 50vh);
+  overflow-y: auto;
+}
+.tt_xferRow {
+  display: flex;
+  align-items: center;
+  gap: var(--tt-gap-md);
+  min-width: 0;
+}
+.tt_xferIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--tt-h-lg);
+  height: var(--tt-h-lg);
+  border: 0.5px solid var(--tt-border);
+  border-radius: var(--tt-r-sm);
+  background: var(--tt-surface-3);
+  color: var(--tt-label-2);
+}
+.tt_xferIcon svg {
+  display: block;
+}
+.tt_xferRow[data-state=done] .tt_xferIcon {
+  color: var(--tt-success);
+}
+.tt_xferRow[data-state=error] .tt_xferIcon {
+  color: var(--tt-danger);
+}
+.tt_xferMain {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tt-gap-xs);
+  flex: 1;
+  min-width: 0;
+}
+.tt_xferName {
+  color: var(--tt-label);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tt_xferMeta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--tt-gap-sm);
+  color: var(--tt-label-3);
+  font-family: var(--tt-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+.tt_xferSize {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tt_xferRate {
+  flex: none;
+  white-space: nowrap;
+}
+/* 宿主直传的落点行（0.41.3）：比 meta 再低一档，只给「文件去哪了」 */
+.tt_xferPath {
+  color: var(--tt-label-3);
+  font-family: var(--tt-mono);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tt_xferTrack {
+  height: 2px;
+  margin-top: var(--tt-gap-xs);
   overflow: hidden;
   border-radius: var(--tt-r-pill);
   corner-shape: round;
   background: color-mix(in srgb, var(--tt-label-3) 24%, transparent);
 }
-.tt_sftpFill {
+.tt_xferFill {
+  display: block;
   width: 0;
   height: 100%;
   border-radius: var(--tt-r-pill);
   corner-shape: round;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--tt-accent) 70%, #fff 6%), var(--tt-accent));
+  background: var(--tt-accent);
   transition: width .15s linear;
 }
-.tt_sftpProgress[data-state=error] .tt_sftpFill {
-  background: var(--tt-danger);
-}
-.tt_sftpProgress[data-state=done] .tt_sftpFill {
+.tt_xferRow[data-state=done] .tt_xferFill {
   background: var(--tt-success);
 }
-.tt_sftpPct {
-  flex: none;
-  min-width: 42px;
-  max-width: 112px;
-  color: var(--tt-label-3);
-  font-family: var(--tt-mono);
-  font-size: 11px;
-  line-height: 16px;
-  text-align: right;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.tt_xferRow[data-state=error] .tt_xferFill {
+  background: var(--tt-danger);
 }
-.tt_sftpCancel {
-  display: flex;
+/* 总量未知（无 content-length / 服务端直传）：一段流动的短线，别让卡片看起来卡住 */
+.tt_xferCard[data-pulse] .tt_xferFill {
+  width: 40%;
+  animation: ttXferPulse 1.1s var(--tt-ease) infinite;
+}
+@keyframes ttXferPulse {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(260%); }
+}
+.tt_xferCancel {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   padding: 0;
-  border: 0.5px solid var(--tt-border);
+  border: 0;
   border-radius: var(--tt-r-sm);
   background: 0 0;
   color: var(--tt-label-3);
-  font-size: 10px;
-  line-height: 1;
   cursor: pointer;
-  transition: color var(--tt-dur) var(--tt-ease), border-color var(--tt-dur) var(--tt-ease), background var(--tt-dur) var(--tt-ease);
+  transition: background var(--tt-dur) var(--tt-ease), color var(--tt-dur) var(--tt-ease);
 }
-.tt_sftpCancel svg {
+.tt_xferCancel[hidden] {
+  display: none;
+}
+.tt_xferCancel svg {
   display: block;
 }
-.tt_sftpCancel:hover:not(:disabled) {
-  border-color: var(--tt-danger);
-  background: color-mix(in srgb, var(--tt-danger) 12%, transparent);
+.tt_xferCancel:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tt-danger) 14%, transparent);
   color: var(--tt-danger);
 }
-.tt_sftpCancel:focus-visible {
+.tt_xferCancel:focus-visible {
   outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
-/* 这一族的 hover 是红底，按下就再深一档红：换成灰的 interactive-bg-active 会跟 hover 打架 */
-.tt_sftpCancel:active:not(:disabled) {
-  background: color-mix(in srgb, var(--tt-danger) 20%, transparent);
-}
-.tt_sftpCancel:disabled {
+.tt_xferCancel:disabled {
   opacity: .4;
   cursor: not-allowed;
 }

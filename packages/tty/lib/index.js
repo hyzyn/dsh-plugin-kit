@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs';
 import { mkdir as fsMkdir, readdir as fsReaddir, rename as fsRename, rm as fsRm, stat as fsStat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
@@ -149,6 +149,15 @@ export const Config = z.object({
         maxUploadFiles: z.natural().max(100000).default(1000),
     }).default({ maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000 }).volatile(),
     /**
+     * 下载通道（0.41.4）：`auto` 按「本机宿主 + 体积 ≥ 32MB」自动选，`browser` 强制浏览器 Blob。
+     * 默认 `auto`，不写这两项时行为与 0.41.3 完全一致。
+     */
+    downloadMode: z.union([z.const('auto'), z.const('browser')]).default('auto').volatile(),
+    /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`；非空必须是绝对路径。 */
+    downloadDir: z.string().default('').volatile(),
+    /** 传输完成提醒（0.41.6）：默认开；关掉后连通知权限都不会去要。 */
+    notifyOnTransferDone: z.boolean().default(true).volatile(),
+    /**
      * 允许 ProxyCommand（本机命令执行）：**默认 false**。
      *
      * 这是本插件唯一「由设置字段驱动本机任意命令执行」的开关，与跳板机（只连一跳 TCP）不同档；
@@ -157,6 +166,16 @@ export const Config = z.object({
     allowProxyCommand: z.boolean().default(false).volatile(),
     persistSessions: z.array(z.object({ tmuxName: z.string() })).default([]).volatile(),
 });
+/**
+ * 下载落点的最终绝对路径（0.41.4）：用户覆盖优先，空则宿主默认 `~/Downloads`。
+ * 导出给单测；`expandHome` 让「~/Downloads」这种写法也能落成绝对路径。
+ */
+export function resolveDownloadDir(override) {
+    const raw = typeof override === 'string' ? override.trim() : '';
+    if (raw !== '')
+        return expandHome(raw);
+    return join(homedir(), 'Downloads');
+}
 /* ------------------------------------------------------------------ *
  * 常量
  * ------------------------------------------------------------------ */
@@ -659,6 +678,12 @@ class LiveConfig {
     persistSessions;
     /** SFTP 传输限制（客户端浏览器侧执行）。 */
     sftpLimits;
+    /** 下载通道策略（0.41.4）：auto = 按体积与本机判定；browser = 强制浏览器 Blob。 */
+    downloadMode = 'auto';
+    /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`（见 resolveDownloadDir）。 */
+    downloadDir = '';
+    /** 传输完成提醒（0.41.6）：默认开。 */
+    notifyOnTransferDone = true;
     /** 允许 ProxyCommand（本机命令执行）：默认关（见 Config.allowProxyCommand）。 */
     allowProxyCommand;
     constructor(init) {
@@ -676,6 +701,9 @@ class LiveConfig {
         // 只有显式 false 才关（缺省/旧配置一律视为开）
         this.statsEnabled = init.statsEnabled !== false;
         this.sftpLimits = sanitizeSftpLimits(init.sftpLimits);
+        this.downloadMode = init.downloadMode === 'browser' ? 'browser' : 'auto';
+        this.downloadDir = typeof init.downloadDir === 'string' ? init.downloadDir.trim() : '';
+        this.notifyOnTransferDone = init.notifyOnTransferDone !== false;
         // 缺省/旧配置一律视为**关**（这一档是「本机命令执行」，只有显式 true 才开）
         this.allowProxyCommand = init.allowProxyCommand === true;
         this.persistSessions = init.persistSessions ?? [];
@@ -720,6 +748,12 @@ class LiveConfig {
             this.statsEnabled = partial.statsEnabled;
         if (partial.sftpLimits !== undefined)
             this.sftpLimits = sanitizeSftpLimits({ ...this.sftpLimits, ...partial.sftpLimits });
+        if (partial.downloadMode !== undefined)
+            this.downloadMode = partial.downloadMode === 'browser' ? 'browser' : 'auto';
+        if (partial.downloadDir !== undefined)
+            this.downloadDir = typeof partial.downloadDir === 'string' ? partial.downloadDir.trim() : '';
+        if (partial.notifyOnTransferDone !== undefined)
+            this.notifyOnTransferDone = partial.notifyOnTransferDone !== false;
         if (typeof partial.allowProxyCommand === 'boolean')
             this.allowProxyCommand = partial.allowProxyCommand;
         if (Array.isArray(partial.persistSessions))
@@ -4309,6 +4343,9 @@ const plugin = definePlugin({
             endOnPageClose: config?.endOnPageClose === true,
             statsEnabled: config?.statsEnabled !== false,
             sftpLimits: sanitizeSftpLimits(config?.sftpLimits),
+            downloadMode: config?.downloadMode === 'browser' ? 'browser' : 'auto',
+            downloadDir: typeof config?.downloadDir === 'string' ? config.downloadDir.trim() : '',
+            notifyOnTransferDone: config?.notifyOnTransferDone !== false,
             allowProxyCommand: config?.allowProxyCommand === true,
             persistSessions: sanitizePersistSessions(config?.persistSessions) ?? [],
             /*
@@ -4410,6 +4447,10 @@ const plugin = definePlugin({
             shellIntegration: live.shellIntegration,
             shellIntegrationSupported: shellIntegrationSupported(live.shell),
             sftpStyle: stateRef.sftpStyle,
+            downloadMode: live.downloadMode,
+            downloadDir: live.downloadDir,
+            notifyOnTransferDone: live.notifyOnTransferDone,
+            downloadDirResolved: resolveDownloadDir(live.downloadDir),
             persistence: live.persistence,
             startup: stateRef.startup,
             endOnPageClose: live.endOnPageClose,
@@ -4498,7 +4539,7 @@ const plugin = definePlugin({
         /** 校验 HTTP POST 的配置体；返回规范化补丁或错误信息。 */
         const normalizePatch = (input) => {
             const patch = {};
-            const known = new Set(['enabled', 'announceToAgent', 'maxSessions', 'shell', 'term', 'colorTerm', 'cwd', 'reconnectGraceSec', 'sshHosts', 'hostKeys', 'tunnels', 'shellIntegration', 'sftpStyle', 'persistence', 'startup', 'endOnPageClose', 'statsEnabled', 'sftpLimits', 'allowProxyCommand', 'assistEnabled', 'assistProvider', 'assistModel', 'terminalFontFamily', 'terminalFontSize', 'terminalCursorStyle', 'terminalCursorBlink', 'terminalLineHeight', 'sidebarHostAlign']);
+            const known = new Set(['enabled', 'announceToAgent', 'maxSessions', 'shell', 'term', 'colorTerm', 'cwd', 'reconnectGraceSec', 'sshHosts', 'hostKeys', 'tunnels', 'shellIntegration', 'sftpStyle', 'persistence', 'startup', 'endOnPageClose', 'statsEnabled', 'sftpLimits', 'allowProxyCommand', 'assistEnabled', 'assistProvider', 'assistModel', 'terminalFontFamily', 'terminalFontSize', 'terminalCursorStyle', 'terminalCursorBlink', 'terminalLineHeight', 'sidebarHostAlign', 'downloadMode', 'downloadDir', 'notifyOnTransferDone']);
             for (const key of Object.keys(input)) {
                 if (!known.has(key))
                     return { error: '未知配置项: ' + key };
@@ -4630,6 +4671,25 @@ const plugin = definePlugin({
                 if (validated.error !== undefined)
                     return { error: validated.error };
                 patch.tunnels = validated.tunnels;
+            }
+            if (input.notifyOnTransferDone !== undefined) {
+                if (typeof input.notifyOnTransferDone !== 'boolean')
+                    return { error: 'notifyOnTransferDone 必须是布尔值' };
+                patch.notifyOnTransferDone = input.notifyOnTransferDone;
+            }
+            if (input.downloadMode !== undefined) {
+                if (input.downloadMode !== 'auto' && input.downloadMode !== 'browser')
+                    return { error: 'downloadMode 必须是 auto 或 browser' };
+                patch.downloadMode = input.downloadMode;
+            }
+            if (input.downloadDir !== undefined) {
+                if (typeof input.downloadDir !== 'string')
+                    return { error: 'downloadDir 必须是字符串' };
+                const dir = input.downloadDir.trim();
+                // 空串 = 回到宿主默认（这是真实意图，不是「不修改」）；非空必须能落成绝对路径
+                if (dir !== '' && !isAbsolute(expandHome(dir)))
+                    return { error: 'downloadDir 必须是绝对路径（或用 ~ 开头）' };
+                patch.downloadDir = dir;
             }
             if (input.sftpLimits !== undefined) {
                 if (typeof input.sftpLimits !== 'object' || input.sftpLimits === null || Array.isArray(input.sftpLimits))
@@ -5485,7 +5545,8 @@ const plugin = definePlugin({
                                     writeJson(res, 400, { error: parsed.error ?? '无效的 SSH 连接规格' });
                                     return;
                                 }
-                                const job = sftpManager.startTransfer(parsed.spec, direction, localPath, remotePath);
+                                // unique（0.41.3）：下载撞名自动 `name (1)`，由宿主挑（客户端判会有 TOCTOU）
+                                const job = sftpManager.startTransfer(parsed.spec, direction, localPath, remotePath, { unique: body.unique === true });
                                 writeJson(res, 200, { ok: true, job });
                                 return;
                             }

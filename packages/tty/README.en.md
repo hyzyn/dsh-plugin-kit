@@ -354,7 +354,7 @@ slot (`ssh2`’s sftp subsystem, host half `src/sftp.ts`):
 ![SFTP dual pane (0.9.0; docked under the terminal since 0.16.0): local on the left / remote on the right, inline ⇨/⇦ server-side transfer](https://cdn.jsdelivr.net/gh/hyzyn/dsh-plugin-kit@main/docs/dsh-plugin-kit-tty-sftp-dual.png)
 
 - **Placement (0.16.0)**: while the terminal panel is open and **this tab’s** mount slot is free, file browsing
-  docks **under the terminal** (path bar / list / transfer progress use the full width) and the terminal
+  docks **under the terminal** (path bar / list use the full width) and the terminal
   stays visible and usable; the height is draggable and collapsible to a title bar. When the slot is taken by
   another pane, or the panel is closed, it falls back to the centered dialog (never evicting someone else’s pane);
 - **Follows the tab (0.19.0)**: a file browser belongs to the tab that opened it (it is connected to that
@@ -367,13 +367,48 @@ slot (`ssh2`’s sftp subsystem, host half `src/sftp.ts`):
   folders expand recursively via `webkitGetAsEntry`, directories created with mkdir parents), **download**
   (POST → Blob → `<a download>`), **new directory**, **rename** (inline editor), **delete** (🗑 with a second
   click; a directory is deleted with `recursive`);
-- **Progress and cancel**: a thin progress bar + percentage sits at the right of the status row (downloads
-  compute it from `content-length`, falling back to transferred bytes); ✕ cancels a transfer — uploads abort
-  the in-flight XHR, downloads use `AbortController`, dual-pane transfers send a host-side cancel, **half
-  files are deleted automatically**, and the status row says “cancelled”; closing the browser also stops
-  in-flight transfers;
+- **Transfer list (0.41.0)**: the entry is the transfer button right after “+” in the panel header (it stays
+  hidden and takes no space when nothing is running); it opens a “File transfers” popover with one row per
+  transfer — direction icon / file name / transferred / total + live rate / hairline progress track / ✕.
+  Downloads derive the percentage from `content-length` (without one it degrades to an indeterminate bar plus
+  transferred bytes), and the rate is EMA-smoothed (`client-src/transfer-view.js`, pure functions with unit
+  tests); batch uploads add one row per file and **finished records stay in the list** (since 0.41.1 they no
+  longer fade out; at most 30 are kept, the oldest finished row is evicted first). Clicking blank space outside
+  the popover, pressing Esc, or the header ✕ only **collapses** it (records are kept — the header entry brings
+  them back). When SFTP falls back to the centered dialog, the popover anchors to that card’s top-right corner instead;
+- **Several downloads at once (0.41.2)**: downloads no longer take the mutual-exclusion lock — click as many
+  files as you like and they run in parallel, each with its own progress / rate / ✕; cancelling one does not
+  touch the others (one handle per row). Downloads on the **browser channel** have **two gates**, because each
+  one is held in memory whole: bytes in flight stay within `sftpLimits.maxDownloadMb` (1 GB by default; the
+  per-file cap is still enforced inside the stream), and at most 6 downloads run at once
+  (`TRANSFER_MAX_PARALLEL`, matching the browser’s per-origin connection cap); a refused click explains itself
+  in the status row. The rule lives in `client-src/transfer-budget.js` (pure functions with unit tests).
+  Uploads, rename and delete still take the lock (they move the very files being downloaded);
+- **Large files go through the host (0.41.3)**: when an entry is ≥ 32 MB (`HOST_DOWNLOAD_MIN_MB`) and the
+  **host is local** (the transport base is loopback), ⬇ no longer pulls the whole file into browser memory —
+  it issues `POST /api/dsh-tty/local-fs/transfer` and the host process reads the SFTP stream straight onto
+  local disk (renderer memory ≈ 0). The default target is `~/Downloads` (the host ships `downloadDir` in the
+  config snapshot) and **name clashes become `name (1).ext`** (host-side `uniqueLocalPath`, never a silent
+  overwrite); the row shows “Saving to …” (hover for the full path). Progress/cancel reuse the dual-pane job
+  channel — cancelling **and failing** both delete the partial local file (since 0.41.5; previously only
+  cancelling did, so a failure left a truncated file under the real name). A remotely hosted host (page not on loopback) falls
+  back to the browser channel automatically, and so do small files (they keep the in-app progress and land
+  immediately). The choice lives in `client-src/download-plan.js` (pure functions with unit tests). The
+  settings card’s “SFTP file transfer” section has two knobs (0.41.4): **large-file download channel**
+  (`downloadMode`: auto / always browser) and **download directory** (`downloadDir`: empty = `~/Downloads`,
+  absolute paths and `~/…` accepted), applied live on save;
+- **Completion notices (0.41.6)**: every finished transfer (done or failed) raises an in-app toast; while the
+  page is hidden (window minimised / another tab) and permission is granted it also raises a **system
+  notification**; with the popover collapsed the header entry keeps an unread green dot until you open it.
+  Notification permission is requested once, from the first download click (a user gesture); turning off
+  “Notify when a transfer finishes” (`notifyOnTransferDone`, on by default) stops even that prompt;
+- **Cancel**: the row’s ✕ cancels that transfer — uploads abort the in-flight XHR, downloads use
+  `AbortController`, dual-pane transfers send a host-side cancel, **half files are deleted automatically**,
+  and the status row says “cancelled”; closing the browser also stops in-flight transfers;
 - **Connection management**: a lazy pool — the SSH connection is created on first use, reaped after 120s of
-  idleness, and reconnected on the next operation; book entries are resolved on every (re)connect (a changed
+  idleness (**a transfer in flight does not count as idle**, so the sweeper no longer kills it — that was the
+  0.41.5 report: a 659 MB download died at 120s with `No response from server`), and reconnected on the next
+  operation; book entries are resolved on every (re)connect (a changed
   password is used next time); TOFU shares `hostKeys` with terminal sessions and tunnels;
 - **Resumable downloads (0.25.0, panel downloads)**: a download interrupted mid-way **resumes from the bytes
   already received** — the host’s `/sftp/download` accepts `offset` (>0 returns 206 + `content-range` with
@@ -672,7 +707,9 @@ per-generation landing spots and the four registration contracts live in
 | `persistence` | `off` | Session persistence: `off` sessions live and die with the host; `tmux` makes **every new tab tmux-managed by default**, restorable across host restarts |
 | `startup` | `local` | What opens when the panel opens: `local` opens a local terminal (same as before) / `ask` shows the “+” menu first / `book:<entry name>` connects straight to that connection-book entry (a bare entry name works too). Applies only to the moment the panel is opened with nothing to restore, see [§ Startup behavior when the panel opens](#startup-behavior-when-the-panel-opens-0400) |
 | `endOnPageClose` | `false` | When the page disconnects and the keep-alive window expires, whether to end tmux persistent sessions too. Default `false` = keep them restorable |
-| `sftpLimits` | `{maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000}` | SFTP transfer limits (browser-side protection, **0 = unlimited**); use dual-pane `⇨/⇦` for large files |
+| `sftpLimits` | `{maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000}` | SFTP transfer limits (browser-side protection, **0 = unlimited**). `maxDownloadMb` bounds both a single file and the total size of downloads in flight; use dual-pane `⇨/⇦` for large files |
+| `downloadMode` | `auto` | Large-file channel: `auto` hands ≥ 32 MB downloads to a local host, `browser` always uses the browser Blob path (same as 0.41.2) |
+| `downloadDir` | `''` | Override for the host channel's target; empty means the host's `~/Downloads`. Must be absolute (a leading `~` works); clashes become `name (1).ext` |
 | `allowProxyCommand` | `false` | Allow a book entry’s **proxy command to execute locally**. Off by default: with it off, a connection carrying a proxy command **fails explicitly**, and `~/.ssh/config` import **never** brings the field in. The docker container panel reads the same switch. **Two elevation paths**: (1) the startup environment variable `DSH_TTY_ALLOW_PROXY_COMMAND=1` (only the host’s startup environment snapshot counts); (2) **in-place elevation** (no restart). Authorization is persistent (`<DSH home>/dsh-kit/capability-grants.json`) and applies after a restart (see [architecture.md § 7](../../docs/architecture.md#7-一条请求经过什么)) |
 | `assistEnabled` | false | AI assist “explain failures”. **Off by default**: once on, a non-zero exit raises the corner chip, and clicking it sends that command’s output tail (cleaned, de-duplicated, truncated, secrets masked) plus the current screen; no scrollback. When off the host also refuses `/api/dsh-tty/assist` |
 | `assistProvider` | `''` | Provider for the AI-assist model route; paired with `assistModel` (both empty = follow the host default). Setting only one neither takes effect nor **silently falls back** to the default model |

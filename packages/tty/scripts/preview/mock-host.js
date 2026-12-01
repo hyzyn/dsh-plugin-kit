@@ -48,6 +48,10 @@
     assistProvider: '',
     assistModel: '',
     sftpLimits: { maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000 },
+    // 大文件走宿主直传时的落点：`downloadDir` 是用户覆盖（空 = 默认），`downloadDirResolved`
+    // 是宿主解析后的绝对路径（0.41.4 起硬化成两个键——卡片编辑前者、下载用后者）
+    downloadDir: '',
+    downloadDirResolved: '/Users/preview/Downloads',
     toolsRegistered: true,
     sshHosts: [
       { name: 'prod-web-01', host: '198.51.100.20', port: 22, username: 'deploy', auth: 'key', keyPath: '~/.ssh/id_ed25519', passphrase: '', password: '', agentForward: true, persist: false },
@@ -86,7 +90,85 @@
   }
   window.__PREVIEW_CONFIG = CONFIG
 
+  /*
+   * 宿主注入的 transport 基址（真实 web 直连的形状：`http://127.0.0.1:<port>`）。
+   * 客户端拿它做两件事：推导 ws 地址（ws-url.js），以及判断「宿主是不是就在本机」
+   * （= 大文件能不能走宿主直传）。缺了它，桌面版/浏览器版的 loopback 判定无处可来。
+   */
+  window.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:3082' }
+
   const json = (body) => Promise.resolve({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) })
+
+  /*
+   * 慢速下载：让「文件传输」浮层在截图窗口里真的处于在途状态（`?scenario=sftp-transfer`）。
+   *
+   * 刻意回一个**真的 Response**（ReadableStream + content-length），不是给卡片塞假数据：
+   * 客户端走的是与真宿主同一条 fetchBlobWithProgress 路径（读流、算百分比、算速率），
+   * 断言才有意义。`window.__PREVIEW_SLOW_DOWNLOAD = { total, chunk, everyMs }` 打开它；
+   * 缺省关闭——其它场景不该被一条永不结束的下载流挂住。
+   */
+  const slowDownloadResponse = (spec, signal, path) => {
+    const opts = spec !== null && typeof spec === 'object' ? spec : {}
+    /*
+     * 每个文件可以有自己的总量（`totals` 按文件名给）：一个场景里要同时看到「已完成的记录」
+     * 和「还在跑的第二笔」时，两笔的时长必须不同——否则第二笔会在等待窗口里也传完。
+     */
+    const name = typeof path === 'string' ? path.slice(path.lastIndexOf('/') + 1) : ''
+    const perName = opts.totals !== null && typeof opts.totals === 'object' ? Number(opts.totals[name]) : NaN
+    const total = Number.isFinite(perName) && perName > 0
+      ? perName
+      : Number.isFinite(opts.total) && opts.total > 0 ? opts.total : 690 * 1024 * 1024
+    const chunk = Number.isFinite(opts.chunk) && opts.chunk > 0 ? opts.chunk : 96 * 1024
+    const everyMs = Number.isFinite(opts.everyMs) && opts.everyMs > 0 ? opts.everyMs : 120
+    let sent = 0
+    let timer = null
+    const stop = () => {
+      if (timer === null) return
+      clearInterval(timer)
+      timer = null
+    }
+    const stream = new ReadableStream({
+      start(controller) {
+        /*
+         * 必须照真 fetch 的样子响应 AbortSignal：取消时把流打成 AbortError。
+         * 不接的话「行内 ✕」在夹具里永远取消不掉——测试会以为取消坏了（或者反过来，
+         * 取消真坏了测试也看不出来）。
+         */
+        const abort = () => {
+          stop()
+          try {
+            controller.error(new DOMException('The operation was aborted.', 'AbortError'))
+          } catch {
+            /* 流已关闭 */
+          }
+        }
+        if (signal !== undefined && signal !== null) {
+          if (signal.aborted === true) {
+            abort()
+            return
+          }
+          signal.addEventListener('abort', abort, { once: true })
+        }
+        timer = setInterval(() => {
+          if (sent >= total) {
+            stop()
+            controller.close()
+            return
+          }
+          const size = Math.min(chunk, total - sent)
+          sent += size
+          controller.enqueue(new Uint8Array(size))
+        }, everyMs)
+      },
+      cancel() {
+        stop()
+      },
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-length': String(total), 'content-type': 'application/octet-stream' },
+    })
+  }
 
   // 字段名与宿主 /api/dsh-tty/sftp/list 的 entry 一致（isDir / isSymlink / size / mtime）
   const SFTP_FILES = [
@@ -178,7 +260,11 @@
       { name: 'staging-pg', state: 'active', connections: 2, totalConnections: 17, error: '', lastForwardError: '' },
       { name: 'prod-redis', state: 'connecting', connections: 0, totalConnections: 3, error: '', lastForwardError: '' },
     ] }
-    if (url.indexOf('/api/dsh-tty/sftp/list') === 0) return { ok: true, path: body && body.path ? body.path : '/srv/app', entries: SFTP_FILES }
+    // 场景可以换一份文件清单（`window.__PREVIEW_SFTP_FILES`）：并发下载的预算场景需要「两个 600MB 的大件」
+    if (url.indexOf('/api/dsh-tty/sftp/list') === 0) {
+      const files = Array.isArray(window.__PREVIEW_SFTP_FILES) ? window.__PREVIEW_SFTP_FILES : SFTP_FILES
+      return { ok: true, path: body && body.path ? body.path : '/srv/app', entries: files }
+    }
     if (url.indexOf('/api/dsh-tty/sftp/') === 0) return { ok: true }
     if (url.indexOf('/api/dsh-tty/local-fs/list') === 0) return { ok: true, path: body && body.path ? body.path : (window.__PREVIEW_CWD || '/home/user/project'), entries: LOCAL_FILES }
     if (url.indexOf('/api/dsh-tty/local-fs') === 0) return { ok: true, home: window.__PREVIEW_HOME || '/home/user' }
@@ -309,6 +395,67 @@
       body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null
     } catch {
       body = null
+    }
+    /*
+     * 宿主直传任务（0.41.3 起大文件下载走这条）：`start` 建一个内存任务、每 120ms 推进字节，
+     * `status` 回快照、`cancel` 置 canceled。形状照宿主 `SftpTransferJob`（见 src/sftp.ts），
+     * 客户端那套 `trackTransfer` 轮询因此能在夹具里真跑，而不是断言一个假进度。
+     */
+    if (target.indexOf('/api/dsh-tty/local-fs/transfer') !== -1) {
+      const spec = window.__PREVIEW_HOST_TRANSFER || { total: 24 * 1024 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      window.__mockTransfers = window.__mockTransfers || new Map()
+      window.__mockUsedPaths = window.__mockUsedPaths || new Set()
+      if (body !== null && body.action === 'start') {
+        const want = String(body.localPath || '')
+        let localPath = want
+        if (body.unique === true) {
+          const slash = want.lastIndexOf('/')
+          const dot = want.lastIndexOf('.')
+          const stem = dot > slash ? want.slice(0, dot) : want
+          const ext = dot > slash ? want.slice(dot) : ''
+          let index = 0
+          while (window.__mockUsedPaths.has(localPath) && index < 20) {
+            index += 1
+            localPath = stem + ' (' + String(index) + ')' + ext
+          }
+        }
+        window.__mockUsedPaths.add(localPath)
+        const job = {
+          id: 'job-' + String(Date.now()) + '-' + String(Math.random()).slice(2, 7),
+          direction: body.direction === 'up' ? 'up' : 'down',
+          localPath,
+          remotePath: String(body.remotePath || ''),
+          bytes: 0,
+          total: spec.total,
+          current: String(body.remotePath || '').split('/').pop(),
+          state: 'running',
+        }
+        const timer = setInterval(() => {
+          if (job.state !== 'running') return
+          job.bytes = Math.min(job.total, job.bytes + spec.chunk)
+          if (job.bytes >= job.total) {
+            job.state = 'done'
+            clearInterval(timer)
+          }
+        }, spec.everyMs)
+        window.__mockTransfers.set(job.id, { job, timer })
+        window.__mockLog.push('fetch:transfer:start')
+        return json({ ok: true, job })
+      }
+      if (body !== null && body.action === 'cancel') {
+        const found = window.__mockTransfers.get(String(body.job || ''))
+        if (found !== undefined) {
+          found.job.state = 'canceled'
+          clearInterval(found.timer)
+        }
+        window.__mockLog.push('fetch:transfer:cancel')
+        return json({ ok: true, job: found === undefined ? null : found.job })
+      }
+      const found = window.__mockTransfers.get(String(body?.job || ''))
+      return json(found === undefined ? { ok: false, error: '传输任务不存在或已回收' } : { ok: true, job: found.job })
+    }
+    if (target.indexOf('/api/dsh-tty/sftp/download') !== -1 && window.__PREVIEW_SLOW_DOWNLOAD !== undefined) {
+      return Promise.resolve(slowDownloadResponse(window.__PREVIEW_SLOW_DOWNLOAD, init ? init.signal : undefined, body && body.path))
     }
     return json(route(target, body))
   }

@@ -79,7 +79,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs'
 import { mkdir as fsMkdir, readdir as fsReaddir, rename as fsRename, rm as fsRm, stat as fsStat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { StringDecoder } from 'node:string_decoder'
@@ -169,6 +169,15 @@ export interface Config {
   endOnPageClose?: boolean
   /** SFTP 传输限制（0 = 不限）。 */
   sftpLimits?: Partial<SftpLimits>
+  /**
+   * 下载通道策略（0.41.4）：`auto`（默认，按体积与本机判定）/ `browser`（强制走浏览器 Blob）。
+   * 没有 `host` 一档：远程托管的宿主上强制宿主直传等于把文件写到服务器上，不该给这个按钮。
+   */
+  downloadMode?: 'auto' | 'browser'
+  /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`。必须是绝对路径。 */
+  downloadDir?: string
+  /** 传输完成后提醒（0.41.6，默认开）：应用内始终有轻提示，系统通知只在页面不可见时补一条。 */
+  notifyOnTransferDone?: boolean
   /** 服务器状态条（0.17.0）：是否采集并推送会话资源指标（CPU/内存/磁盘/uptime/TCP/网速/温度）。默认开。 */
   statsEnabled?: boolean
   /**
@@ -347,6 +356,15 @@ export const Config: z = z.object({
     maxUploadFiles: z.natural().max(100000).default(1000),
   }).default({ maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000 }).volatile(),
   /**
+   * 下载通道（0.41.4）：`auto` 按「本机宿主 + 体积 ≥ 32MB」自动选，`browser` 强制浏览器 Blob。
+   * 默认 `auto`，不写这两项时行为与 0.41.3 完全一致。
+   */
+  downloadMode: z.union([z.const('auto'), z.const('browser')]).default('auto').volatile(),
+  /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`；非空必须是绝对路径。 */
+  downloadDir: z.string().default('').volatile(),
+  /** 传输完成提醒（0.41.6）：默认开；关掉后连通知权限都不会去要。 */
+  notifyOnTransferDone: z.boolean().default(true).volatile(),
+  /**
    * 允许 ProxyCommand（本机命令执行）：**默认 false**。
    *
    * 这是本插件唯一「由设置字段驱动本机任意命令执行」的开关，与跳板机（只连一跳 TCP）不同档；
@@ -355,6 +373,16 @@ export const Config: z = z.object({
   allowProxyCommand: z.boolean().default(false).volatile(),
   persistSessions: z.array(z.object({ tmuxName: z.string() })).default([]).volatile(),
 })
+
+/**
+ * 下载落点的最终绝对路径（0.41.4）：用户覆盖优先，空则宿主默认 `~/Downloads`。
+ * 导出给单测；`expandHome` 让「~/Downloads」这种写法也能落成绝对路径。
+ */
+export function resolveDownloadDir(override: string | undefined): string {
+  const raw = typeof override === 'string' ? override.trim() : ''
+  if (raw !== '') return expandHome(raw)
+  return join(homedir(), 'Downloads')
+}
 
 /* ------------------------------------------------------------------ *
  * 常量
@@ -1037,10 +1065,16 @@ class LiveConfig {
   persistSessions: string[]
   /** SFTP 传输限制（客户端浏览器侧执行）。 */
   sftpLimits: Required<SftpLimits>
+  /** 下载通道策略（0.41.4）：auto = 按体积与本机判定；browser = 强制浏览器 Blob。 */
+  downloadMode: 'auto' | 'browser' = 'auto'
+  /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`（见 resolveDownloadDir）。 */
+  downloadDir = ''
+  /** 传输完成提醒（0.41.6）：默认开。 */
+  notifyOnTransferDone = true
   /** 允许 ProxyCommand（本机命令执行）：默认关（见 Config.allowProxyCommand）。 */
   allowProxyCommand: boolean
 
-  constructor(init: { shell: string; term: string; colorTerm: string; cwd: string; reconnectGraceSec: number; sshHosts?: SshHostEntry[]; hostKeys?: HostKeyRecord[]; shellIntegration: boolean; tunnels?: TunnelSpec[]; persistence?: 'off' | 'tmux'; endOnPageClose?: boolean; statsEnabled?: boolean; sftpLimits?: Partial<SftpLimits>; allowProxyCommand?: boolean; persistSessions?: string[]; assistEnabled?: boolean; assistProvider?: string; assistModel?: string; terminalFontFamily?: string; terminalFontSize?: number; terminalCursorStyle?: 'bar' | 'block' | 'underline'; terminalCursorBlink?: boolean; terminalLineHeight?: number; sidebarHostAlign?: boolean }) {
+  constructor(init: { shell: string; term: string; colorTerm: string; cwd: string; reconnectGraceSec: number; sshHosts?: SshHostEntry[]; hostKeys?: HostKeyRecord[]; shellIntegration: boolean; tunnels?: TunnelSpec[]; persistence?: 'off' | 'tmux'; endOnPageClose?: boolean; statsEnabled?: boolean; sftpLimits?: Partial<SftpLimits>; downloadMode?: 'auto' | 'browser'; downloadDir?: string; notifyOnTransferDone?: boolean; allowProxyCommand?: boolean; persistSessions?: string[]; assistEnabled?: boolean; assistProvider?: string; assistModel?: string; terminalFontFamily?: string; terminalFontSize?: number; terminalCursorStyle?: 'bar' | 'block' | 'underline'; terminalCursorBlink?: boolean; terminalLineHeight?: number; sidebarHostAlign?: boolean }) {
     this.shell = init.shell
     this.term = sanitizeTermValue(init.term, 'xterm-256color')
     this.colorTerm = sanitizeTermValue(init.colorTerm, 'truecolor')
@@ -1055,6 +1089,9 @@ class LiveConfig {
     // 只有显式 false 才关（缺省/旧配置一律视为开）
     this.statsEnabled = init.statsEnabled !== false
     this.sftpLimits = sanitizeSftpLimits(init.sftpLimits)
+    this.downloadMode = init.downloadMode === 'browser' ? 'browser' : 'auto'
+    this.downloadDir = typeof init.downloadDir === 'string' ? init.downloadDir.trim() : ''
+    this.notifyOnTransferDone = init.notifyOnTransferDone !== false
     // 缺省/旧配置一律视为**关**（这一档是「本机命令执行」，只有显式 true 才开）
     this.allowProxyCommand = init.allowProxyCommand === true
     this.persistSessions = init.persistSessions ?? []
@@ -1072,7 +1109,7 @@ class LiveConfig {
   }
 
   /** 合并部分更新；空字符串/undefined 保持原值；sshHosts/hostKeys/tunnels 传数组即整体替换。 */
-  apply(partial: Partial<{ shell: string; term: string; colorTerm: string; cwd: string; reconnectGraceSec: number; sshHosts: SshHostEntry[]; hostKeys: HostKeyRecord[]; shellIntegration: boolean; tunnels: TunnelSpec[]; persistence: 'off' | 'tmux'; endOnPageClose: boolean; statsEnabled: boolean; sftpLimits?: Partial<SftpLimits>; allowProxyCommand: boolean; persistSessions: string[]; assistEnabled: boolean; assistProvider: string; assistModel: string; terminalFontFamily: string; terminalFontSize: number; terminalCursorStyle: 'bar' | 'block' | 'underline'; terminalCursorBlink: boolean; terminalLineHeight: number; sidebarHostAlign: boolean }>): void {
+  apply(partial: Partial<{ shell: string; term: string; colorTerm: string; cwd: string; reconnectGraceSec: number; sshHosts: SshHostEntry[]; hostKeys: HostKeyRecord[]; shellIntegration: boolean; tunnels: TunnelSpec[]; persistence: 'off' | 'tmux'; endOnPageClose: boolean; statsEnabled: boolean; sftpLimits?: Partial<SftpLimits>; downloadMode: 'auto' | 'browser'; downloadDir: string; notifyOnTransferDone: boolean; allowProxyCommand: boolean; persistSessions: string[]; assistEnabled: boolean; assistProvider: string; assistModel: string; terminalFontFamily: string; terminalFontSize: number; terminalCursorStyle: 'bar' | 'block' | 'underline'; terminalCursorBlink: boolean; terminalLineHeight: number; sidebarHostAlign: boolean }>): void {
     if (typeof partial.shell === 'string' && partial.shell.trim() !== '') this.shell = partial.shell.trim()
     if (typeof partial.term === 'string' && partial.term.trim() !== '') this.term = sanitizeTermValue(partial.term, this.term)
     if (typeof partial.colorTerm === 'string' && partial.colorTerm.trim() !== '') this.colorTerm = sanitizeTermValue(partial.colorTerm, this.colorTerm)
@@ -1088,6 +1125,9 @@ class LiveConfig {
     if (typeof partial.endOnPageClose === 'boolean') this.endOnPageClose = partial.endOnPageClose
     if (typeof partial.statsEnabled === 'boolean') this.statsEnabled = partial.statsEnabled
     if (partial.sftpLimits !== undefined) this.sftpLimits = sanitizeSftpLimits({ ...this.sftpLimits, ...partial.sftpLimits })
+    if (partial.downloadMode !== undefined) this.downloadMode = partial.downloadMode === 'browser' ? 'browser' : 'auto'
+    if (partial.downloadDir !== undefined) this.downloadDir = typeof partial.downloadDir === 'string' ? partial.downloadDir.trim() : ''
+    if (partial.notifyOnTransferDone !== undefined) this.notifyOnTransferDone = partial.notifyOnTransferDone !== false
     if (typeof partial.allowProxyCommand === 'boolean') this.allowProxyCommand = partial.allowProxyCommand
     if (Array.isArray(partial.persistSessions)) this.persistSessions = partial.persistSessions
     if (typeof partial.assistEnabled === 'boolean') this.assistEnabled = partial.assistEnabled
@@ -4783,6 +4823,20 @@ interface ConfigSnapshot {
   shellIntegrationSupported: boolean
   /** SFTP 文件浏览界面风格（客户端渲染用）。 */
   sftpStyle: 'dialog' | 'dual'
+  /** 下载通道策略（0.41.4）：auto = 按体积与本机判定；browser = 强制浏览器 Blob。 */
+  downloadMode: 'auto' | 'browser'
+  /**
+   * 下载落点**原始覆盖**（0.41.4 的设置字段）：空串 = 用宿主默认目录。
+   * 卡片编辑的是它；客户端拼 `localPath` 用的是下面的 `downloadDirResolved`。
+   */
+  downloadDir: string
+  /** 传输完成后提醒（0.41.6）：应用内轻提示始终有，系统通知只在页面不可见时补。 */
+  notifyOnTransferDone: boolean
+  /**
+   * 下载落点**解析后**的绝对路径（0.41.3，派生字段）：覆盖为空时是宿主 `~/Downloads`。
+   * 宿主算而不是客户端猜——浏览器半体不知道宿主进程的 home 在哪（桌面版/远程托管都不同）。
+   */
+  downloadDirResolved: string
   /** 会话持久化模式（客户端渲染「+」菜单与 SSH 对话框用）。 */
   persistence: 'off' | 'tmux'
   /**
@@ -4886,6 +4940,9 @@ const plugin = definePlugin<Config>({
       endOnPageClose: config?.endOnPageClose === true,
       statsEnabled: config?.statsEnabled !== false,
       sftpLimits: sanitizeSftpLimits(config?.sftpLimits),
+      downloadMode: config?.downloadMode === 'browser' ? 'browser' : 'auto',
+      downloadDir: typeof config?.downloadDir === 'string' ? config.downloadDir.trim() : '',
+      notifyOnTransferDone: config?.notifyOnTransferDone !== false,
       allowProxyCommand: config?.allowProxyCommand === true,
       persistSessions: sanitizePersistSessions(config?.persistSessions) ?? [],
       /*
@@ -4991,6 +5048,10 @@ const plugin = definePlugin<Config>({
       shellIntegration: live.shellIntegration,
       shellIntegrationSupported: shellIntegrationSupported(live.shell),
       sftpStyle: stateRef.sftpStyle,
+      downloadMode: live.downloadMode,
+      downloadDir: live.downloadDir,
+      notifyOnTransferDone: live.notifyOnTransferDone,
+      downloadDirResolved: resolveDownloadDir(live.downloadDir),
       persistence: live.persistence,
       startup: stateRef.startup,
       endOnPageClose: live.endOnPageClose,
@@ -5077,7 +5138,7 @@ const plugin = definePlugin<Config>({
     /** 校验 HTTP POST 的配置体；返回规范化补丁或错误信息。 */
     const normalizePatch = (input: Record<string, unknown>): { patch?: Record<string, unknown>; error?: string } => {
       const patch: Record<string, unknown> = {}
-      const known = new Set(['enabled', 'announceToAgent', 'maxSessions', 'shell', 'term', 'colorTerm', 'cwd', 'reconnectGraceSec', 'sshHosts', 'hostKeys', 'tunnels', 'shellIntegration', 'sftpStyle', 'persistence', 'startup', 'endOnPageClose', 'statsEnabled', 'sftpLimits', 'allowProxyCommand', 'assistEnabled', 'assistProvider', 'assistModel', 'terminalFontFamily', 'terminalFontSize', 'terminalCursorStyle', 'terminalCursorBlink', 'terminalLineHeight', 'sidebarHostAlign'])
+      const known = new Set(['enabled', 'announceToAgent', 'maxSessions', 'shell', 'term', 'colorTerm', 'cwd', 'reconnectGraceSec', 'sshHosts', 'hostKeys', 'tunnels', 'shellIntegration', 'sftpStyle', 'persistence', 'startup', 'endOnPageClose', 'statsEnabled', 'sftpLimits', 'allowProxyCommand', 'assistEnabled', 'assistProvider', 'assistModel', 'terminalFontFamily', 'terminalFontSize', 'terminalCursorStyle', 'terminalCursorBlink', 'terminalLineHeight', 'sidebarHostAlign', 'downloadMode', 'downloadDir', 'notifyOnTransferDone'])
       for (const key of Object.keys(input)) {
         if (!known.has(key)) return { error: '未知配置项: ' + key }
       }
@@ -5186,6 +5247,21 @@ const plugin = definePlugin<Config>({
         const validated = validateTunnels(input.tunnels, bookNames)
         if (validated.error !== undefined) return { error: validated.error }
         patch.tunnels = validated.tunnels
+      }
+      if (input.notifyOnTransferDone !== undefined) {
+        if (typeof input.notifyOnTransferDone !== 'boolean') return { error: 'notifyOnTransferDone 必须是布尔值' }
+        patch.notifyOnTransferDone = input.notifyOnTransferDone
+      }
+      if (input.downloadMode !== undefined) {
+        if (input.downloadMode !== 'auto' && input.downloadMode !== 'browser') return { error: 'downloadMode 必须是 auto 或 browser' }
+        patch.downloadMode = input.downloadMode
+      }
+      if (input.downloadDir !== undefined) {
+        if (typeof input.downloadDir !== 'string') return { error: 'downloadDir 必须是字符串' }
+        const dir = input.downloadDir.trim()
+        // 空串 = 回到宿主默认（这是真实意图，不是「不修改」）；非空必须能落成绝对路径
+        if (dir !== '' && !isAbsolute(expandHome(dir))) return { error: 'downloadDir 必须是绝对路径（或用 ~ 开头）' }
+        patch.downloadDir = dir
       }
       if (input.sftpLimits !== undefined) {
         if (typeof input.sftpLimits !== 'object' || input.sftpLimits === null || Array.isArray(input.sftpLimits)) return { error: 'sftpLimits 必须是对象' }
@@ -6016,7 +6092,8 @@ const plugin = definePlugin<Config>({
                   writeJson(res, 400, { error: parsed.error ?? '无效的 SSH 连接规格' })
                   return
                 }
-                const job = sftpManager.startTransfer(parsed.spec, direction, localPath, remotePath)
+                // unique（0.41.3）：下载撞名自动 `name (1)`，由宿主挑（客户端判会有 TOCTOU）
+                const job = sftpManager.startTransfer(parsed.spec, direction, localPath, remotePath, { unique: body.unique === true })
                 writeJson(res, 200, { ok: true, job })
                 return
               }

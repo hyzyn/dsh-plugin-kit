@@ -97,7 +97,10 @@ import { closePanelSummary } from './close-guard.js'
 import { bulkClosePlan, panelTabCount } from './tab-bulk.js'
 import { canHideFromAgent, hiddenMenuKey, isHiddenFromAgentSpec, withHiddenFromAgent } from './tab-hidden.js'
 import { planStartup, startupCardOptions } from './startup-intent.js'
+import { HOST_DOWNLOAD_MIN_MB, isLoopbackHost, joinLocalPath, pickDownloadSink, savePathLabel } from './download-plan.js'
 import { planResume } from './download-resume.js'
+import { TRANSFER_MAX_PARALLEL, planDownloadBudget } from './transfer-budget.js'
+import { rateSample, transferPercent, transferSizeText } from './transfer-view.js'
 import { dirsToCreate, filterEntries, planDrop } from './sftp-view.js'
 import { eventOwnsStatus, needsStatusResync, statusForTab } from './status-line.js'
 import { SEARCH_CLOSED_DISPLAY, nextSearchOpen, searchDisplayFor } from './search-state.js'
@@ -391,10 +394,21 @@ const I18N_ZH = {
   'btn.ok': '确定',
   'btn.confirm': '确认?',
   'btn.cancelTransfer': '取消传输',
+  'panel.transferTitle': '文件传输',
+  'meta.savePath': '保存到 {path}',
+  'btn.hide': '收起',
+  'status.transferRunning': '{count} 个进行中',
   'msg.downloadCanceled': '已取消下载 {name}',
   'msg.downloadResuming': '连接中断，从 {offset} 处续传 {name}…',
   'error.downloadFailed': '下载失败',
+  'error.downloadParallel': '同时下载最多 {max} 笔：等一笔传完再点下一个',
+  'error.downloadBudget': '同时在途下载已占 {used}，再加这个会超过下载上限（{limit}）：等一笔传完，或在设置里调大「下载上限」',
   'msg.downloaded': '已下载 {name}（{size}）',
+  'msg.downloadedTo': '已下载到 {path}',
+  'msg.transferDone': '已下载 {name}',
+  'msg.transferDoneTo': '已下载 {name} → {path}',
+  'msg.transferFail': '下载失败：{name}',
+  'msg.transferNotifyTitle': '终端 · 文件传输',
   'error.downloadTooBig': '文件超过下载上限（{size}）：请用双栏 ⇦ 直传或终端 scp/rsync',
   'msg.canceled': '已取消',
   'btn.upload': '上传',
@@ -404,7 +418,6 @@ const I18N_ZH = {
   'error.uploadFailed': '上传失败',
   'error.networkError': '网络错误',
   'error.uploadCountExceeded': '文件数超过上限（{max}）：本次 {count} 个，请分批上传',
-  'status.overLimit': '超限',
   'error.uploadTooBig': '文件超过上传上限（{size}）：{name}，请用双栏 ⇨ 直传或终端 scp/rsync',
   'error.uploadTotalTooBig': '文件总大小超过上传上限：请分批上传（或用双栏 ⇨ 直传）',
   'msg.uploadCanceled': '已取消上传（已传 {done}/{total} 个）',
@@ -493,7 +506,17 @@ const I18N_ZH = {
   'field.downloadLimit': '下载上限 (MB)',
   'field.uploadLimit': '上传上限 (MB)',
   'field.uploadCountLimit': '批量文件数上限',
-  'hint.sftpLimits': '浏览器侧保护：单个文件超过上限时中止下载/上传（大文件请用双栏 ⇨/⇦ 直传或终端 scp/rsync，不占浏览器内存）；文件数上限针对一次批量/拖拽上传；保存即热生效',
+  'hint.sftpLimits': '浏览器侧保护：下载上限同时管「单个文件」与「同时在途的总大小」（可同时下多笔，但各自整份进内存，超了就拒绝新的一笔或中止）；上传上限按单个文件、文件数上限按一次批量/拖拽上传；大文件请用双栏 ⇨/⇦ 直传或终端 scp/rsync（不占浏览器内存）；保存即热生效',
+  'field.downloadMode': '大文件下载通道',
+  'option.downloadModeAuto': '自动 — 本机宿主且 ≥ 32MB 时交给宿主直传（默认）',
+  'option.downloadModeBrowser': '总是浏览器 — 与旧版一致（整份进内存）',
+  'hint.downloadMode': '宿主直传由宿主进程读 SFTP、直接写本机盘，浏览器内存不涨；远程托管的宿主自动回落到浏览器通道',
+  'field.downloadDir': '下载保存目录',
+  'placeholder.downloadDir': '留空使用 {path}',
+  'placeholder.downloadDirEmpty': '留空使用宿主默认目录（~/Downloads）',
+  'hint.downloadDir': '只影响「宿主直传」的落点；必须是绝对路径（可用 ~ 开头）。同名文件自动改成 name (1).ext，不覆盖；保存即热生效',
+  'check.notifyTransferDone': '传输完成后提醒（应用内轻提示 + 页面不可见时的系统通知）',
+  'hint.notifyTransferDone': '系统通知需要你在浏览器 / 系统里允许（第一次开始下载时会问一次）；关掉后连权限都不会去要',
   'section.session': '会话',
   'field.startup': '打开面板时',
   'option.startupLocal': '本机终端 — 直接开一个（默认，与旧版一致）',
@@ -917,10 +940,21 @@ const I18N_EN = {
   'btn.ok': 'OK',
   'btn.confirm': 'Confirm?',
   'btn.cancelTransfer': 'Cancel transfer',
+  'panel.transferTitle': 'File transfers',
+  'meta.savePath': 'Saving to {path}',
+  'btn.hide': 'Hide',
+  'status.transferRunning': '{count} in progress',
   'msg.downloadCanceled': 'Download canceled: {name}',
   'msg.downloadResuming': 'Connection dropped — resuming {name} from {offset}…',
   'error.downloadFailed': 'Download failed',
+  'error.downloadParallel': 'At most {max} downloads at once; wait for one to finish',
+  'error.downloadBudget': 'Downloads in flight already hold {used}; adding this file would exceed the download limit ({limit}) — wait for one to finish, or raise “Download limit” in settings',
   'msg.downloaded': 'Downloaded {name} ({size})',
+  'msg.downloadedTo': 'Downloaded to {path}',
+  'msg.transferDone': 'Downloaded {name}',
+  'msg.transferDoneTo': 'Downloaded {name} → {path}',
+  'msg.transferFail': 'Download failed: {name}',
+  'msg.transferNotifyTitle': 'Terminal · file transfer',
   'error.downloadTooBig': 'The file exceeds the download limit ({size}); use dual-pane ⇦ direct transfer or scp/rsync in the terminal',
   'msg.canceled': 'Canceled',
   'btn.upload': 'Upload',
@@ -930,7 +964,6 @@ const I18N_EN = {
   'error.uploadFailed': 'Upload failed',
   'error.networkError': 'Network error',
   'error.uploadCountExceeded': 'Too many files (limit {max}): {count} this time — upload in batches',
-  'status.overLimit': 'Over the limit',
   'error.uploadTooBig': 'The file exceeds the upload limit ({size}): {name} — use dual-pane ⇨ direct transfer or scp/rsync in the terminal',
   'error.uploadTotalTooBig': 'The total size exceeds the upload limit: upload in batches (or use dual-pane ⇨ direct transfer)',
   'msg.uploadCanceled': 'Upload canceled ({done}/{total} done)',
@@ -1019,7 +1052,17 @@ const I18N_EN = {
   'field.downloadLimit': 'Download limit (MB)',
   'field.uploadLimit': 'Upload limit (MB)',
   'field.uploadCountLimit': 'Batch file count limit',
-  'hint.sftpLimits': 'Browser-side guard: a single file over the limit aborts the download/upload (for large files use dual-pane ⇨/⇦ direct transfer or scp/rsync in the terminal; they do not consume browser memory); the file count limit applies to one batch/drag upload; applies live on save',
+  'hint.sftpLimits': 'Browser-side guard: the download limit covers both a single file and the total size of downloads in flight (several may run at once, but each is held in memory whole — exceeding it refuses a new one or aborts); the upload limit is per file and the count limit per batch/drag upload; for large files use dual-pane ⇨/⇦ direct transfer or scp/rsync in the terminal (they do not consume browser memory); applies live on save',
+  'field.downloadMode': 'Large-file download channel',
+  'option.downloadModeAuto': 'Auto — hand ≥ 32 MB downloads to the host when it is local (default)',
+  'option.downloadModeBrowser': 'Always browser — same as before (whole file in memory)',
+  'hint.downloadMode': 'The host channel reads SFTP in the host process and writes straight to local disk, so browser memory stays flat; a remotely hosted host falls back to the browser channel automatically',
+  'field.downloadDir': 'Download directory',
+  'placeholder.downloadDir': 'Empty uses {path}',
+  'placeholder.downloadDirEmpty': 'Empty uses the host default (~/Downloads)',
+  'hint.downloadDir': 'Only affects where the host channel saves; must be an absolute path (a leading ~ works). Existing names become name (1).ext instead of being overwritten; applies live on save',
+  'check.notifyTransferDone': 'Notify when a transfer finishes (in-app hint + a system notification while the page is hidden)',
+  'hint.notifyTransferDone': 'The system notification needs your browser / OS permission (asked once, when the first transfer starts); turning this off stops even the permission prompt',
   'section.session': 'Sessions',
   'field.startup': 'When the panel opens',
   'option.startupLocal': 'Local terminal — open one directly (default, same as before)',
@@ -5477,6 +5520,32 @@ let startupPending = false
 /** SFTP 传输限制缓存（0 = 不限）：跟随 config 快照，浏览器侧执行。 */
 let sftpLimitsCache = { maxDownloadMb: 1024, maxUploadMb: 2048, maxUploadFiles: 1000 }
 /**
+ * 下载默认落点（0.41.3，宿主算好随 config 下发）：大文件走宿主直传时拿它拼 `localPath`。
+ * 空串 = 还没拿到快照 / 老宿主 —— 那种情况一律退回浏览器通道（见 `pickDownloadSink`）。
+ */
+let downloadDirCache = ''
+/** 下载通道策略（0.41.4）：'auto' 按体积与本机判定；'browser' 强制浏览器 Blob。 */
+let downloadModeCache = 'auto'
+/** 传输完成提醒（0.41.6）：默认开；关掉后连通知权限都不会去要。 */
+let notifyOnTransferDoneCache = true
+/*
+ * 宿主是不是就在本机（loopback）。**不能看 `location.host`**：桌面版页面 origin 是
+ * `dsh-app://app`，host 是 `app`，看 location 会把本机宿主误判成远程 —— 那正是 ws-url.js
+ * 记过的教训（D61）。真实宿主基址只认宿主注入的 `__DSH_TRANSPORT__.streamBaseUrl`。
+ * 懒算一次：preload 的注入时机在模块求值之后，早算会拿到 undefined。
+ */
+let hostLocalCache
+const hostIsLocal = () => {
+  if (hostLocalCache !== undefined) return hostLocalCache
+  try {
+    const base = globalThis.__DSH_TRANSPORT__?.streamBaseUrl ?? document.baseURI
+    hostLocalCache = isLoopbackHost(new URL(base, document.baseURI).hostname)
+  } catch {
+    hostLocalCache = false
+  }
+  return hostLocalCache
+}
+/**
  * SFTP 列表是否显示隐藏文件（`.` 开头）：**只用 localStorage 记，不进宿主配置**
  * （0.25.0）。理由与 sftpStyle 不同：这是「这次看不看得到」，不是插件行为配置；
  * 塞进配置会让每个窗口的临时切换都变成一次 settings 写入。跨窗口共享才有意义，
@@ -5691,6 +5760,18 @@ function syncSshHostsCache(config) {
   }
   if (config !== null && typeof config === 'object' && typeof config.sftpLimits === 'object' && config.sftpLimits !== null) {
     sftpLimitsCache = { ...sftpLimitsCache, ...config.sftpLimits }
+  }
+  if (config !== null && typeof config === 'object' && typeof config.downloadDirResolved === 'string' && config.downloadDirResolved !== '') {
+    downloadDirCache = config.downloadDirResolved
+  } else if (config !== null && typeof config === 'object' && typeof config.downloadDir === 'string' && config.downloadDir !== '') {
+    // 老宿主 / 极早期快照：没有解析后的那个键时退回覆盖值（空串 = 不知道，走浏览器通道）
+    downloadDirCache = config.downloadDir
+  }
+  if (config !== null && typeof config === 'object' && (config.downloadMode === 'auto' || config.downloadMode === 'browser')) {
+    downloadModeCache = config.downloadMode
+  }
+  if (config !== null && typeof config === 'object' && typeof config.notifyOnTransferDone === 'boolean') {
+    notifyOnTransferDoneCache = config.notifyOnTransferDone
   }
   if (config !== null && typeof config === 'object' && Number.isInteger(config.maxSessions) && config.maxSessions >= 1) {
     maxSessionsCache = config.maxSessions
@@ -7920,10 +8001,7 @@ function openSftpDual(spec, label, ownerKey) {
     Promise.resolve()
       .then(task)
       .catch((error) => {
-        // 传输任务失败也要让进度条着色（正常终态由任务内 done/reset 处理）
-        if (error === null || typeof error !== 'object' || error.name !== 'TransferCanceledError') {
-                    progress.fail(t('status.failed'))
-        }
+        // 行自己的着色由各条传输路径负责（它们各自持有句柄）；这里只落状态行
         setDialogStatus(String(error && error.message ? error.message : error), 'error')
       })
       .finally(() => {
@@ -8074,9 +8152,10 @@ function openSftpDual(spec, label, ownerKey) {
                     setDialogStatus(t('error.transferDirsNotReady'), 'error')
           return
         }
-        progress.reset()
-        progress.pulse(0)
                 runJoint(t('msg.transferring', { name: entry.name }), async () => {
+          // 卡片在任务真的开跑后才出现：runJoint 被互斥挡住时不留一张空卡
+          const job = progress.begin({ name: entry.name, direction: kind === 'local' ? 'up' : 'down' })
+          job.pulse(0)
           const res = await fetch('/api/dsh-tty/local-fs/transfer', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -8090,21 +8169,26 @@ function openSftpDual(spec, label, ownerKey) {
           })
           const data = await res.json().catch(() => ({}))
           if (!res.ok || data.ok !== true) {
-                        progress.fail(t('error.transferFailed'))
+                        job.fail(t('error.transferFailed'))
             throw new Error(String(data.error || 'HTTP ' + res.status))
           }
           const jobId = data.job?.id
           if (typeof jobId !== 'string' || jobId === '') {
-                        progress.fail(t('error.transferFailed'))
+                        job.fail(t('error.transferFailed'))
                         throw new Error(t('error.noTaskId'))
           }
-          const outcome = await trackTransfer(jobId, entry.name)
+          let outcome
+          try {
+            outcome = await trackTransfer(job, jobId, entry.name, setDialogStatus)
+          } catch (error) {
+            job.fail(t('status.failed'))
+            throw error
+          }
           if (outcome === 'canceled') {
-            progress.reset()
+            job.dismiss()
                         setDialogStatus(t('msg.transferCanceled', { name: entry.name }))
           } else {
-                        progress.done(t('status.done'))
-            setTimeout(() => progress.reset(), 1500)
+                        job.done(t('status.done'))
                         setDialogStatus(t('msg.transferred', { name: entry.name }))
           }
           await other.loadDir(other.path)
@@ -8350,31 +8434,126 @@ function openSftpDual(spec, label, ownerKey) {
   }
 
   /** 远程文件浏览器下载（双栏里保留；整传用 ⇦ 走服务端直传）。断线自动从已收字节续传（0.25.0）。 */
-    const downloadRemoteEntry = (entry, full) => panes.remote.runTask(t('msg.downloading', { name: entry.name }), async () => {
-    progress.reset()
-    let blob
-    try {
-      blob = await downloadWithResume({
-        makeBody: (offset) => ({ ...spec, path: full, ...(offset > 0 ? { offset } : {}) }),
-        onProgress: (loaded, total) => progress.set(loaded, total),
-        maxMb: sftpLimitsCache.maxDownloadMb,
-        registerCancel: (cancel) => progress.setCancel(cancel),
-        onResume: (offset) => setDialogStatus(t('msg.downloadResuming', { name: entry.name, offset: formatBytes(offset) || String(offset) + ' B' }), 'busy'),
+    /*
+     * 远程文件下载（0.41.2）：**不占 busy 锁**——可以同时下好几个文件，每个一根传输行。
+     * 只在结构性操作（重命名 / 删除 / 服务端直传）进行中时拒绝：那些会动到正在下的文件。
+     */
+    /**
+     * 双栏的大文件下载同样走宿主直传（0.41.3）：落点按宿主下发的 `downloadDir`，
+     * 与单窗体共用同一套 `trackTransfer` 与「保存到」行。字节不进 renderer。
+     */
+    const startHostDownload = (entry, full) => {
+      const target = joinLocalPath(downloadDirCache, entry.name)
+      const job = progress.begin({ name: entry.name, direction: 'down' })
+      let currentPath = target
+      const showPath = (path) => {
+        if (typeof path !== 'string' || path === '') return
+        currentPath = path
+        const label = savePathLabel('', path)
+        job.setPath(t('meta.savePath', { path: label.text }), label.full)
+      }
+      showPath(target)
+      setDialogStatus(t('msg.downloading', { name: entry.name }), 'busy')
+      void (async () => {
+        try {
+          const res = await fetch('/api/dsh-tty/local-fs/transfer', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: 'start',
+              direction: 'down',
+              unique: true,
+              ...spec,
+              localPath: target,
+              remotePath: full,
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || data.ok !== true) {
+            job.fail(t('error.downloadFailed'))
+            setDialogStatus(String(data.error || 'HTTP ' + res.status), 'error')
+            return
+          }
+          const jobId = data.job?.id
+          if (typeof jobId !== 'string' || jobId === '') {
+            job.fail(t('error.downloadFailed'))
+            setDialogStatus(t('error.noTaskId'), 'error')
+            return
+          }
+          if (typeof data.job?.localPath === 'string') showPath(data.job.localPath)
+          let outcome
+          try {
+            outcome = await trackTransfer(job, jobId, entry.name, setDialogStatus, showPath)
+          } catch (error) {
+            job.fail(t('status.failed'))
+            setDialogStatus(String(error && error.message ? error.message : error), 'error')
+            return
+          }
+          if (outcome === 'canceled') {
+            job.dismiss()
+            setDialogStatus(t('msg.downloadCanceled', { name: entry.name }))
+            return
+          }
+          job.done(t('status.done'))
+          setDialogStatus(t('msg.downloadedTo', { path: currentPath }))
+        } catch (error) {
+          job.fail(t('error.downloadFailed'))
+          setDialogStatus(String(error && error.message ? error.message : error), 'error')
+        }
+      })()
+    }
+
+    const downloadRemoteEntry = (entry, full) => {
+      if (panes.remote.busy || jointBusy) return
+      ensureNotifyPermission()
+      const sink = pickDownloadSink({
+        sizeBytes: Number(entry.size) || 0,
+        hostLocal: hostIsLocal(),
+        mode: downloadModeCache,
+        thresholdMb: HOST_DOWNLOAD_MIN_MB,
       })
-    } catch (error) {
-      if (isCanceled(error)) {
-        progress.reset()
-                setDialogStatus(t('msg.downloadCanceled', { name: entry.name }))
+      if (sink === 'host' && downloadDirCache !== '') {
+        startHostDownload(entry, full)
         return
       }
-            progress.fail(t('error.downloadFailed'))
-      throw error
-    }
-                progress.done(t('status.done'))
-    triggerBlobDownload(blob, entry.name)
-    setTimeout(() => progress.reset(), 1500)
+      const inflight = progress.inflight()
+      const budget = planDownloadBudget({
+        maxMb: sftpLimitsCache.maxDownloadMb,
+        inflightBytes: inflight.bytes,
+        inflightCount: inflight.count,
+        sizeBytes: Number(entry.size) || 0,
+      })
+      if (!budget.allowed) {
+        setDialogStatus(downloadBudgetMessage(budget), 'error')
+        return
+      }
+      setDialogStatus(t('msg.downloading', { name: entry.name }), 'busy')
+      const job = progress.begin({ name: entry.name, direction: 'down', reserveBytes: budget.reserveBytes })
+      void (async () => {
+        let blob
+        try {
+          blob = await downloadWithResume({
+            makeBody: (offset) => ({ ...spec, path: full, ...(offset > 0 ? { offset } : {}) }),
+            onProgress: (loaded, total) => job.set(loaded, total),
+            maxMb: sftpLimitsCache.maxDownloadMb,
+            registerCancel: (cancel) => job.setCancel(cancel),
+            onResume: (offset) => setDialogStatus(t('msg.downloadResuming', { name: entry.name, offset: formatBytes(offset) || String(offset) + ' B' }), 'busy'),
+          })
+        } catch (error) {
+          if (isCanceled(error)) {
+            job.dismiss()
+            setDialogStatus(t('msg.downloadCanceled', { name: entry.name }))
+            return
+          }
+          job.fail(t('error.downloadFailed'))
+          setDialogStatus(String(error && error.message ? error.message : error), 'error')
+          return
+        }
+        job.done(t('status.done'))
+        triggerBlobDownload(blob, entry.name)
         setDialogStatus(t('msg.downloaded', { name: entry.name, size: formatBytes(blob.size) || String(blob.size) + ' B' }))
-  })
+      })()
+    }
 
     const localWrap = buildPane('local', t('meta.local'))
     const remoteWrap = buildPane('remote', t('meta.remote'))
@@ -8391,59 +8570,9 @@ function openSftpDual(spec, label, ownerKey) {
 
   const foot = document.createElement('div')
   foot.className = 'tt_sftpFoot'
-  const progress = makeProgressBar()
-  foot.appendChild(progress.el)
+  const progress = makeTransferProgress()
   foot.appendChild(status)
   card.appendChild(foot)
-
-  /**
-   * 轮询一个服务端直传任务直到终态（0.12.0）：每 400ms 拉一次 job 快照，
-   * 有 total 就显示真实百分比（否则不定进度 + 当前文件名）；期间 ✕ 打到
-   * /transfer cancel 上。返回 'done' | 'canceled'；error 直接 throw
-   * （runJoint 的 catch 会落到状态行，无需这里挂着红色进度条等调用方）。
-   * 轮询而非 WebSocket：传输是低频、单次的，轮询的复杂度代价在这里更低。
-   */
-  const trackTransfer = async (jobId, label) => {
-    let canceling = false
-    progress.setCancel(() => {
-      if (canceling) return
-      canceling = true
-      void fetch('/api/dsh-tty/local-fs/transfer', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'cancel', job: jobId }),
-      }).catch(() => {})
-    })
-    try {
-      for (;;) {
-        await new Promise((resolve) => setTimeout(resolve, 400))
-        const res = await fetch('/api/dsh-tty/local-fs/transfer', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ action: 'status', job: jobId }),
-        })
-        const data = await res.json().catch(() => ({}))
-        if (!res.ok || data.ok !== true) {
-          if (canceling) return 'canceled'
-          throw new Error(String(data.error || 'HTTP ' + res.status))
-        }
-        const job = data.job
-                if (job === null || typeof job !== 'object') throw new Error(t('error.invalidTaskState'))
-        if (job.state === 'running') {
-          const name = typeof job.current === 'string' && job.current !== '' ? job.current : label
-                    setDialogStatus(t('msg.transferring', { name }), 'busy')
-          if (Number.isFinite(job.total) && job.total > 0) progress.set(Number(job.bytes) || 0, job.total)
-          else progress.pulse(Number(job.bytes) || 0)
-          continue
-        }
-        if (job.state === 'canceled') return 'canceled'
-                if (job.state !== 'done') throw new Error(String(job.error || t('error.transferFailed')))
-        return 'done'
-      }
-    } finally {
-      progress.setCancel(null)
-    }
-  }
 
   /**
    * 拖拽上传（0.25.0）：**只有远端栏**接（丢到本机栏等于把文件放到它已经在的地方）。
@@ -8513,6 +8642,7 @@ function openSftpDual(spec, label, ownerKey) {
    * 强行共用会把两套状态缠在一起；真正共享的是 `uploadItem` 这一层（XHR 与取消）。
    */
   const uploadInto = async (pane, items) => {
+    ensureNotifyPermission()
     const limits = sftpLimitsCache
     if (limits.maxUploadFiles > 0 && items.length > limits.maxUploadFiles) {
       setDialogStatus(t('error.uploadCountExceeded', { max: limits.maxUploadFiles, count: items.length }), 'error')
@@ -8541,39 +8671,37 @@ function openSftpDual(spec, label, ownerKey) {
           body: JSON.stringify({ ...spec, path: joinChild(pane.path, dir), parents: true }),
         }).catch(() => {})
       }
-      progress.reset()
+      // 批次共用一份取消开关：✕ 中断在途那一个，剩下的直接跳过（半截文件由服务端删）
       const cancelRef = { stopped: false, abort: null }
-      progress.setCancel(() => cancelRef.abort?.())
       let uploaded = 0
-      try {
-        let index = 0
-        for (const item of items) {
-          if (cancelRef.stopped) break
-          index += 1
-          cancelRef.abort = null
-          try {
-            await uploadItem(item.file, joinChild(pane.path, item.relPath), {
-              spec,
-              label: `${String(index)}/${String(items.length)} ${item.relPath}`,
-              cancelRef,
-              onProgress: (loaded, total) => (Number.isFinite(total) && total > 0 ? progress.set(loaded, total) : progress.pulse(loaded)),
-              onLabel: (name) => setDialogStatus(t('msg.uploadingName', { name }), 'busy'),
-            })
-            uploaded += 1
-          } catch (error) {
-            if (isCanceled(error) || cancelRef.stopped) break
-            throw error
-          }
+      let currentJob = null
+      let index = 0
+      for (const item of items) {
+        if (cancelRef.stopped) break
+        index += 1
+        cancelRef.abort = null
+        currentJob = progress.begin({ name: item.relPath, direction: 'up' })
+        currentJob.setCancel(() => cancelRef.abort?.())
+        try {
+          await uploadItem(item.file, joinChild(pane.path, item.relPath), {
+            spec,
+            label: `${String(index)}/${String(items.length)} ${item.relPath}`,
+            cancelRef,
+            onProgress: (loaded, total) => (Number.isFinite(total) && total > 0 ? currentJob.set(loaded, total) : currentJob.pulse(loaded)),
+            onLabel: (name) => setDialogStatus(t('msg.uploadingName', { name }), 'busy'),
+          })
+          uploaded += 1
+        } catch (error) {
+          if (isCanceled(error) || cancelRef.stopped) break
+          currentJob.fail(t('error.uploadFailed'))
+          throw error
         }
-      } finally {
-        progress.setCancel(null)
       }
       if (cancelRef.stopped) {
-        progress.reset()
+        currentJob?.dismiss()
         setDialogStatus(t('msg.uploadCanceled', { done: uploaded, total: items.length }))
       } else {
-        progress.done(t('status.allDone'))
-        setTimeout(() => progress.reset(), 1500)
+        currentJob?.done(t('status.allDone'))
         setDialogStatus(t('msg.uploadDoneCount', { count: items.length }))
       }
       await pane.loadDir(pane.path)
@@ -8662,20 +8790,20 @@ function mountSftpSurface(card, title, height, ownerKey) {
 }
 
 /**
- * 在途传输的取消按钮（0.12.0）：进度条在传输期间把它登记到这里，
- * closeSftpDialog 关窗体时顺手触发——关掉对话框不该留下「看不见但还在
- * 写远端/本机」的传输。
+ * 在途传输的取消句柄（0.12.0，0.41.0 改成函数）：传输期间由当前 SFTP 窗体的
+ * `makeTransferProgress` 登记，closeSftpDialog 关窗体时顺手触发——关掉对话框
+ * 不该留下「看不见但还在写远端/本机」的传输。
  */
 let sftpCancelHook = null
 
 function cancelActiveTransfer() {
-  const btn = sftpCancelHook
+  const hook = sftpCancelHook
   sftpCancelHook = null
-  if (btn === null) return
+  if (typeof hook !== 'function') return
   try {
-    btn.click()
+    hook()
   } catch {
-    /* 按钮已随 DOM 移除 */
+    /* 任务已结束 / 行已退场 */
   }
 }
 
@@ -8816,168 +8944,547 @@ function joinRemotePath(dir, name) {
   return dir.endsWith('/') ? dir + name : dir + '/' + name
 }
 
+/* ================================ 文件传输 ================================ */
+
+/** 通知权限只在一个会话里问一次（浏览器会在第二次直接无视 requestPermission）。 */
+let notifyPermissionAsked = false
+
 /**
- * 传输进度条（0.11.0；0.12.0 加取消按钮）：状态行右侧的细条 + 百分比。
- * 返回受控对象：
- *   el —— 挂到 foot（status 前）的容器
- *   set(loaded, total, label) —— 更新进度（total 未知时显示文本不定进度）
- *   pulse(label) —— 总字节未知的忙碌态（如服务端直传）
- *   done(label) / fail(label) —— 终态着色
- *   reset() —— 隐藏并复位（下一次传输前调用）
- *   setCancel(handler) —— 显示 ✕ 取消按钮；传 null 隐藏（传输结束自动隐藏）
- * 进度只做视觉反馈，不阻塞调用方；label 可带「文件 i/n · 名字」。
+ * 首次开始传输时申请通知权限（0.41.6）。
+ *
+ * 必须在**用户手势**里调：点击 ⬇ / 上传就是一个手势；等到传输结束再问会被浏览器直接无视。
+ * 关掉提醒（`notifyOnTransferDone=false`）时连问都不问——不给「我关了它还在弹权限框」的体验。
  */
-function makeProgressBar() {
+function ensureNotifyPermission() {
+  if (notifyPermissionAsked || notifyOnTransferDoneCache !== true) return
+  notifyPermissionAsked = true
+  try {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'default') return
+    void Notification.requestPermission().catch(() => {})
+  } catch {
+    /* 老浏览器没有 Notification */
+  }
+}
+
+/**
+ * 一次传输结束（完成或失败）的提醒（0.41.6）。
+ *
+ * 两层：
+ *   - **应用内轻提示**：始终有（`showToast`），窗口回来后能看见；
+ *   - **系统通知**：只在页面不可见（最小化 / 切到别的标签 / 别的窗口）且已授权时补一条——
+ *     否则它会和页面里那条 toast 重复，纯噪音。
+ */
+function notifyTransferFinished(detail) {
+  const ok = detail?.ok === true
+  const name = typeof detail?.name === 'string' && detail.name !== '' ? detail.name : ''
+  const path = typeof detail?.path === 'string' ? detail.path : ''
+  const toastText = ok
+    ? (path !== '' ? t('msg.transferDoneTo', { name, path }) : t('msg.transferDone', { name }))
+    : t('msg.transferFail', { name })
+  showToast(toastText, ok ? 'info' : 'error')
+  if (notifyOnTransferDoneCache !== true) return
+  if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') return
+  try {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return
+    new Notification(t('msg.transferNotifyTitle'), { body: toastText, tag: 'dsh-tty-transfer' })
+  } catch {
+    /* 通知被系统拒绝：应用内那条已经够了 */
+  }
+}
+
+
+/**
+ * 记录保留条数上限：超了先挤掉最早的**已完成**行（在途的一行都不动）。
+ * 完成的行**不再自动退场**（0.41.1：用户要的是「下载记录保留」，4 秒消失等于没记录），
+ * 只由这里封顶、或用户自己清空。
+ */
+const TRANSFER_HISTORY_MAX = 30
+
+/**
+ * 传输中心（0.41.0）：面板头部「+」后面那枚传输按钮 + 它下方的「文件传输」浮层。
+ *
+ * 为什么是**列表**而不是一行：一次拖进来的文件夹会展开成 N 个文件（串行上传），
+ * 下载也可以一个接一个点——一次传输一根行、行随任务出现、完成后退场，
+ * 用户才看得到「还有几个在跑、哪个失败了」。
+ *
+ * 为什么挂在面板头部：「+」是面板级动作的家，传输按钮挨着它，浮层从按钮下方展开
+ * （而不是压在文件列表右下角盖住行尾的 ⋯ 操作）。SFTP 退回居中弹窗时面板头部被
+ * 背景遮罩盖住，浮层改为贴在那张弹窗的右上角（见 relocate）。
+ *
+ * 出口：
+ *   entry —— 插到面板头部「+」之后的按钮（没有任务时 hidden）
+ *   add({ name, direction }) —— 新开一行，返回 job 句柄
+ */
+function makeTransferCenter() {
+  const entry = document.createElement('button')
+  entry.type = 'button'
+  entry.className = 'tt_xferEntry'
+  entry.hidden = true
+  entry.innerHTML = ICON_DOWNLOAD
+  entry.title = t('panel.transferTitle')
+  entry.setAttribute('aria-label', t('panel.transferTitle'))
+
+  const pop = document.createElement('div')
+  pop.className = 'tt_xferCard'
+  pop.hidden = true
+  const head = document.createElement('div')
+  head.className = 'tt_xferHead'
+  const title = document.createElement('span')
+  title.className = 'tt_xferTitle'
+  title.textContent = t('panel.transferTitle')
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = 'tt_xferClose'
+  closeBtn.title = t('btn.hide')
+  closeBtn.innerHTML = ICON_CLOSE_SM
+  head.appendChild(title)
+  head.appendChild(closeBtn)
+  const list = document.createElement('div')
+  list.className = 'tt_xferList'
+  pop.appendChild(head)
+  pop.appendChild(list)
+
+  /*
+   * 浮层挂 body：**懒挂**（第一次有任务时）——模块求值时机可能早于 <body>，
+   * 早挂会在 document.body 为 null 的地方直接炸掉整个 bundle。
+   */
+  let mounted = false
+  const ensureMounted = () => {
+    if (mounted) return
+    mounted = true
+    document.body.appendChild(pop)
+  }
+
+  const jobs = []
+  let open = false
+
+  const runningCount = () => jobs.filter((job) => job.running()).length
+
+  const remove = (job) => {
+    const index = jobs.indexOf(job)
+    if (index === -1) return
+    jobs.splice(index, 1)
+    job.el.remove()
+    sync()
+  }
+
+  /** 浮层定位：默认贴在传输按钮下方；SFTP 走居中弹窗时贴那张弹窗的右上角。 */
+  const relocate = () => {
+    const width = pop.offsetWidth
+    const modal = document.querySelector('.tt_sshBackdrop > .tt_sftpCard, .tt_sshBackdrop > .tt_sftpDualCard')
+    let left
+    let top
+    if (modal !== null) {
+      const rect = modal.getBoundingClientRect()
+      left = rect.right - width - 16
+      top = rect.top + 56
+    } else {
+      const rect = entry.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        left = rect.left
+        top = rect.bottom + 6
+      } else {
+        // 面板不可见（最小化 / 已关闭）：落在右下角，别把卡片顶到视口外
+        left = window.innerWidth - width - 16
+        top = window.innerHeight - pop.offsetHeight - 16
+      }
+    }
+    const maxLeft = Math.max(8, window.innerWidth - width - 8)
+    const maxTop = Math.max(8, window.innerHeight - pop.offsetHeight - 8)
+    pop.style.left = Math.round(Math.min(Math.max(8, left), maxLeft)) + 'px'
+    pop.style.top = Math.round(Math.min(Math.max(8, top), maxTop)) + 'px'
+  }
+
+  const sync = () => {
+    const busy = runningCount()
+    entry.hidden = jobs.length === 0
+    if (busy > 0) entry.dataset.active = ''
+    else delete entry.dataset.active
+    entry.title = busy > 0 ? t('panel.transferTitle') + ' · ' + t('status.transferRunning', { count: busy }) : t('panel.transferTitle')
+    if (jobs.length === 0) {
+      open = false
+      pop.hidden = true
+      return
+    }
+    pop.hidden = !open
+    if (open) relocate()
+  }
+
+  /** 收起浮层：只隐藏，**不动记录**（下载记录要留着，用户自己再点开还在）。 */
+  const hide = () => {
+    open = false
+    sync()
+  }
+  entry.addEventListener('click', () => {
+    if (open) {
+      hide()
+      return
+    }
+    delete entry.dataset.done
+    open = true
+    sync()
+  })
+  closeBtn.addEventListener('click', hide)
+  /*
+   * 点空白处自动折叠（0.41.1）：捕获阶段挂一份 document 监听，**先判「这一下是不是
+   * 落在浮层或入口里」**（conventions § 客户端半体 ③：document 上的监听必须限定在
+   * 自己的 DOM 内，否则会接走别的卡片的点击）。
+   */
+  document.addEventListener('pointerdown', (event) => {
+    if (!open) return
+    const target = event.target
+    if (target instanceof Node && (pop.contains(target) || entry.contains(target))) return
+    hide()
+  }, true)
+  // Esc 同理：浮层开着时先收浮层，别让它顺手把整个终端面板最小化（面板的 Esc 在冒泡阶段）
+  document.addEventListener('keydown', (event) => {
+    if (!open || event.key !== 'Escape') return
+    event.stopPropagation()
+    hide()
+  }, true)
+  window.addEventListener('resize', () => {
+    if (open) relocate()
+  })
+
+  return {
+    entry,
+    add(options) {
+      ensureMounted()
+      const job = createTransferJob(
+        options,
+        () => remove(job),
+        (detail) => {
+          /*
+           * 浮层关着的时候在入口上留一个未读点（0.41.6）：否则「下完了」这件事
+           * 只在展开的列表里才看得见——用户最小化再回来时正是这种状态。
+           */
+          if (!open) entry.dataset.done = ''
+          notifyTransferFinished(detail)
+        },
+      )
+      jobs.push(job)
+      list.appendChild(job.el)
+      // 新任务来就把列表摊开（用户刚点的下载，得看得见进度），并滚到最新那一条
+      open = true
+      sync()
+      list.scrollTop = list.scrollHeight
+      while (jobs.length > TRANSFER_HISTORY_MAX) {
+        const finished = jobs.find((item) => !item.running())
+        if (finished === undefined) break
+        remove(finished)
+      }
+      return job
+    },
+  }
+}
+
+/**
+ * 并发下载被预算拦下时给状态行的那句话（单窗体与双栏共用同一份口径）。
+ * 返回空串表示不该拦——调用方据此决定要不要开新的一笔。
+ */
+function downloadBudgetMessage(plan) {
+  if (plan.allowed === true) return ''
+  if (plan.reason === 'count') return t('error.downloadParallel', { max: TRANSFER_MAX_PARALLEL })
+  return t('error.downloadBudget', {
+    used: formatBytes(plan.usedBytes) || '0 B',
+    limit: formatBytes(plan.limitBytes) || '0 B',
+  })
+}
+
+/**
+ * 一根传输行：图标 / 文件名 / 尺寸 + 速率 / 发丝进度轨 / 取消 ✕。
+ *
+ * 值全部走 client-src/transfer-view.js 的纯函数（速率平滑、百分比夹取、尺寸文案），
+ * 这里只管 DOM 与状态。终态（done）留 TRANSFER_LINGER_MS 再退场；取消/失败由调用方
+ * dismiss 或留着让人看见（在途行不会自动消失）。
+ */
+function createTransferJob(options, onDispose, onSettled) {
+  const opts = options !== null && typeof options === 'object' ? options : {}
   const el = document.createElement('div')
-  el.className = 'tt_sftpProgress'
+  el.className = 'tt_xferRow'
+  const iconEl = document.createElement('span')
+  iconEl.className = 'tt_xferIcon'
+  iconEl.dataset.dir = 'down'
+  iconEl.innerHTML = ICON_DOWNLOAD
+  const main = document.createElement('div')
+  main.className = 'tt_xferMain'
+  const nameEl = document.createElement('div')
+  nameEl.className = 'tt_xferName'
+  const meta = document.createElement('div')
+  meta.className = 'tt_xferMeta'
+  const sizeEl = document.createElement('span')
+  sizeEl.className = 'tt_xferSize'
+  const rateEl = document.createElement('span')
+  rateEl.className = 'tt_xferRate'
+  meta.appendChild(sizeEl)
+  meta.appendChild(rateEl)
   const track = document.createElement('div')
-  track.className = 'tt_sftpTrack'
-  const fill = document.createElement('div')
-  fill.className = 'tt_sftpFill'
+  track.className = 'tt_xferTrack'
+  const fill = document.createElement('i')
+  fill.className = 'tt_xferFill'
   track.appendChild(fill)
-  const pct = document.createElement('span')
-  pct.className = 'tt_sftpPct'
-  pct.textContent = ''
-  // 取消按钮（传输期间可见）：点了就中断在途请求，服务端随之清理半截文件
+  main.appendChild(nameEl)
+  main.appendChild(meta)
+  main.appendChild(track)
+  /*
+   * 「保存到 …」（0.41.3）：宿主直传的下载才落在这台机器上，用户必须看得到落点
+   * （不显示的话，文件"下完就找不到了"是必然投诉）。懒建——Blob 通道没有这一行。
+   */
+  let pathEl = null
+  let lastPath = ''
+  const setPath = (text, full) => {
+    if (typeof full === 'string' && full !== '') lastPath = full
+    if (typeof text !== 'string' || text === '') return
+    if (pathEl === null) {
+      pathEl = document.createElement('div')
+      pathEl.className = 'tt_xferPath'
+      main.insertBefore(pathEl, track)
+    }
+    pathEl.textContent = text
+    pathEl.title = typeof full === 'string' && full !== '' ? full : text
+  }
   const cancelBtn = document.createElement('button')
   cancelBtn.type = 'button'
-  cancelBtn.className = 'tt_sftpCancel'
-    cancelBtn.title = t('btn.cancelTransfer')
+  cancelBtn.className = 'tt_xferCancel'
+  cancelBtn.hidden = true
+  cancelBtn.title = t('btn.cancelTransfer')
   cancelBtn.innerHTML = ICON_CLOSE_SM
-  cancelBtn.style.display = 'none'
-  let onCancel = null
-  cancelBtn.addEventListener('click', (event) => {
-    event.stopPropagation()
-    const handler = onCancel
-    if (handler === null) return
-    cancelBtn.disabled = true
-    handler()
-  })
-  el.appendChild(track)
-  el.appendChild(pct)
+  el.appendChild(iconEl)
+  el.appendChild(main)
   el.appendChild(cancelBtn)
-  const setText = (text) => { pct.textContent = text }
-  // 效率：文本去重（同文本不重复写 DOM）+ 宽度只按整数百分比更新
-  let lastText = ''
-  let lastWidth = -1
-  const setTextOnce = (text) => {
-    if (text !== lastText) {
-      lastText = text
-      pct.textContent = text
-    }
-  }
-  const setWidth = (percent) => {
-    const rounded = Math.round(percent)
-    if (rounded !== lastWidth) {
-      lastWidth = rounded
-      fill.style.width = rounded + '%'
-    }
-  }
+
+  let state = 'running'
+  let onCancel = null
+  let sample = null
+  let lastTotal = 0
+
   const hideCancel = () => {
     onCancel = null
-    // 关对话框 / 最小化时也调它：保证不留「看不见但还在写远端」的传输
-    if (sftpCancelHook === cancelBtn) sftpCancelHook = null
-    cancelBtn.style.display = 'none'
+    cancelBtn.hidden = true
     cancelBtn.disabled = false
   }
-  const api = {
+  const cancel = () => {
+    if (state !== 'running' || onCancel === null) return
+    cancelBtn.disabled = true
+    const handler = onCancel
+    onCancel = null
+    handler()
+  }
+  cancelBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    cancel()
+  })
+
+  const setName = (label) => {
+    const text = typeof label === 'string' ? label : ''
+    if (text === '') return
+    nameEl.textContent = text
+    nameEl.title = text
+  }
+  const applyDirection = (direction) => {
+    const dir = direction === 'up' ? 'up' : 'down'
+    iconEl.dataset.dir = dir
+    iconEl.innerHTML = dir === 'up' ? ICON_UPLOAD : ICON_DOWNLOAD
+  }
+
+  setName(opts.name)
+  applyDirection(opts.direction)
+
+  const job = {
     el,
-    reset() {
-      delete el.dataset.active
-      delete el.dataset.state
-      lastText = ''
-      lastWidth = -1
-      this._last = undefined
-      this._lastAt = 0
-      this._rate = undefined
-      fill.style.width = '0%'
-      pct.textContent = ''
-      hideCancel()
-    },
-    /** 挂上取消动作（显示 ✕）；传 null 收起按钮。终态自动收起。 */
-    setCancel(handler) {
-      if (handler === null || handler === undefined) {
-        hideCancel()
+    running: () => state === 'running',
+    name: setName,
+    /** 落点（宿主机上的绝对路径）；`full` 给 title，`text` 是省略后的显示文本 */
+    setPath,
+    /** 已传 / 总量都明确：真实百分比 + 实时速率；total 未知时退化成不定进度。 */
+    set(loaded, total) {
+      if (state !== 'running') return
+      sample = rateSample(sample, loaded, Date.now())
+      if (Number.isFinite(total) && total > 0) lastTotal = total
+      sizeEl.textContent = transferSizeText(loaded, total)
+      rateEl.textContent = formatRate(sample.rate)
+      const percent = transferPercent(loaded, total)
+      if (percent === null) {
+        el.dataset.pulse = ''
+        fill.style.width = ''
         return
       }
-      onCancel = handler
-      // 登记到全局钩子：对话框被关掉时能顺手把在途传输一起收掉
-      sftpCancelHook = cancelBtn
-      cancelBtn.disabled = false
-      cancelBtn.style.display = ''
+      delete el.dataset.pulse
+      fill.style.width = String(Math.round(percent)) + '%'
     },
-    /**
-     * loaded/total 都明确：真实百分比 + 实时速率（bytes/s）。
-     * 速率按调用间隔滑动平均（EMA），高频 chunk 不抖动。
-     */
-    set(loaded, total) {
-      el.dataset.active = ''
-      delete el.dataset.state
-      const now = Date.now()
-      if (this._last !== undefined && now > this._lastAt) {
-        const inst = (loaded - this._last) / ((now - this._lastAt) / 1000)
-        this._rate = this._rate === undefined ? inst : this._rate * 0.7 + inst * 0.3
-      }
-      this._last = loaded
-      this._lastAt = now
-      if (Number.isFinite(total) && total > 0) {
-        const percent = Math.min(100, Math.max(0, (loaded / total) * 100))
-        setWidth(percent)
-        const rate = this._rate !== undefined && this._rate >= 0 ? formatRate(this._rate) : ''
-        setTextOnce(Math.round(percent) + '%' + (rate !== '' ? ' · ' + rate : ''))
-      } else {
-        fill.style.width = ''
-        const rate = this._rate !== undefined && this._rate >= 0 ? formatRate(this._rate) : ''
-        setTextOnce(formatBytes(loaded) + (rate !== '' ? ' · ' + rate : ''))
-      }
-    },
-    /** 总量未知（无 content-length）：走不定进度（条纹动画）+ 已传字节 + 速率。 */
+    /** 总量未知（无 content-length / 服务端直传）：不定进度 + 已传字节 + 速率。 */
     pulse(loaded) {
-      el.dataset.active = ''
-      delete el.dataset.state
-      fill.style.width = '45%'
-      fill.style.transition = 'none'
-      setTimeout(() => { fill.style.transition = 'width .15s linear' }, 30)
-      const now = Date.now()
-      if (this._last !== undefined && now > this._lastAt) {
-        const inst = (loaded - this._last) / ((now - this._lastAt) / 1000)
-        this._rate = this._rate === undefined ? inst : this._rate * 0.7 + inst * 0.3
-      }
-      this._last = loaded
-      this._lastAt = now
-      const rate = this._rate !== undefined && this._rate >= 0 ? formatRate(this._rate) : ''
-      setTextOnce((Number.isFinite(loaded) ? formatBytes(loaded) : '…') + (rate !== '' ? ' · ' + rate : ''))
+      if (state !== 'running') return
+      el.dataset.pulse = ''
+      sample = rateSample(sample, loaded, Date.now())
+      sizeEl.textContent = transferSizeText(loaded, 0)
+      rateEl.textContent = formatRate(sample.rate)
+      fill.style.width = ''
     },
     done(label) {
-      el.dataset.active = ''
+      if (state !== 'running') return
+      state = 'done'
       el.dataset.state = 'done'
+      delete el.dataset.pulse
       fill.style.width = '100%'
-      lastWidth = 100
+      // 收尾仍报总量（「传了多少」比「100%」有用）；副文案换成终态词
+      if (lastTotal > 0) sizeEl.textContent = transferSizeText(lastTotal, lastTotal)
+      rateEl.textContent = label !== undefined && label !== '' ? label : t('status.done')
+      // 记录保留：完成的行留在列表里（不自动退场），只收起这一行的取消按钮
       hideCancel()
-            setTextOnce(label !== undefined && label !== '' ? label : t('status.done'))
+      onSettled?.({ ok: true, name: nameEl.textContent, path: lastPath })
     },
     fail(label) {
-      el.dataset.active = ''
+      if (state !== 'running') return
+      state = 'error'
       el.dataset.state = 'error'
+      delete el.dataset.pulse
+      rateEl.textContent = label !== undefined && label !== '' ? label : t('status.failed')
+      // 失败的行留在列表里（让人看见并点 ✕ 收起），不自动退场
       hideCancel()
-            setTextOnce(label !== undefined && label !== '' ? label : t('status.failed'))
+      onSettled?.({ ok: false, name: nameEl.textContent, path: lastPath })
     },
-    /** 文本状态（兼容仅文案提示）。 */
-    text(text) {
-      delete el.dataset.state
-      if (text === undefined || text === '') {
-        el.dataset.active = ''
-        lastText = ''
-        pct.textContent = ''
-      } else {
-        el.dataset.active = ''
-        fill.style.width = ''
-        lastWidth = -1
-        setTextOnce(text)
+    /** 调用方主动收尾（取消）：立刻退场——取消掉的传输不该留在下载记录里。 */
+    dismiss() {
+      hideCancel()
+      onDispose()
+    },
+    setCancel(handler) {
+      onCancel = typeof handler === 'function' ? handler : null
+      cancelBtn.hidden = onCancel === null || state !== 'running'
+      cancelBtn.disabled = false
+    },
+    cancel,
+  }
+  return job
+}
+
+/** 传输中心是**面板级单例**：一行列表给整个面板用（同一次会话只有一块面板）。 */
+const transferCenter = makeTransferCenter()
+
+/**
+ * 一次传输会话（每张 SFTP 卡片一份）：把调用方的 begin/set/pulse/done/fail 映射到
+ * 传输中心里的**当前那一行**。方法名沿用 0.11.0 的进度条，调用方改动最小。
+ *
+ * 关窗体时的取消句柄也在这里登记（`sftpCancelHook`）：一个窗体同一时刻只有一个在途任务，
+ * 关窗体只要取消「当前这一行」就够；列表里已完成的行随 DOM 一起没。
+ */
+/**
+ * 轮询一个服务端直传任务直到终态（0.12.0；0.41.3 提到模块级，单文件下载也用它）：
+ * 每 400ms 拉一次 job 快照，有 total 就显示真实百分比（否则不定进度 + 当前文件名）；
+ * 期间 ✕ 打到 `/transfer cancel` 上。返回 'done' | 'canceled'；error 直接 throw。
+ *
+ * 状态行由 `onStatus(text, kind)` 注入——单窗体与双栏各有自己的状态行，轮询逻辑只有这一份。
+ * `onPath` 可选：宿主把撞名的实际落点（`name (1).ext`）放在 job 快照里，客户端拿它更新行。
+ * 轮询而非 WebSocket：传输是低频、单次的，轮询的复杂度代价在这里更低。
+ */
+async function trackTransfer(job, jobId, label, onStatus, onPath) {
+  let canceling = false
+  job.setCancel(() => {
+    if (canceling) return
+    canceling = true
+    void fetch('/api/dsh-tty/local-fs/transfer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'cancel', job: jobId }),
+    }).catch(() => {})
+  })
+  try {
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const res = await fetch('/api/dsh-tty/local-fs/transfer', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'status', job: jobId }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || data.ok !== true) {
+        if (canceling) return 'canceled'
+        throw new Error(String(data.error || 'HTTP ' + res.status))
+      }
+      const task = data.job
+      if (task === null || typeof task !== 'object') throw new Error(t('error.invalidTaskState'))
+      if (typeof onPath === 'function' && typeof task.localPath === 'string' && task.localPath !== '') {
+        onPath(task.localPath)
+      }
+      if (task.state === 'running') {
+        const name = typeof task.current === 'string' && task.current !== '' ? task.current : label
+        job.name(name)
+        onStatus(t('msg.transferring', { name }), 'busy')
+        if (Number.isFinite(task.total) && task.total > 0) job.set(Number(task.bytes) || 0, task.total)
+        else job.pulse(Number(task.bytes) || 0)
+        continue
+      }
+      if (task.state === 'canceled') return 'canceled'
+      if (task.state !== 'done') throw new Error(String(task.error || t('error.transferFailed')))
+      return 'done'
+    }
+  } finally {
+    job.setCancel(null)
+  }
+}
+
+/**
+ * 一次传输会话（每张 SFTP 卡片一份）：`begin()` 开一行并返回**这一行的句柄**。
+ *
+ * 0.41.2 起后台可以同时跑多个传输（下载不再占 busy 锁），所以进度 / 取消都打在句柄上，
+ * 不再共用一个 `current`——否则第二个下载会把进度写进第一个的行里（两行数字互相跳）。
+ *
+ * 关窗体时按窗体取消：`live` 里还挂着的那几根行的 ✕ 全部触发（`sftpCancelHook` 是一个
+ * 「取消这一卡片所有在途任务」的句柄，不是某一根行）。
+ */
+function makeTransferProgress() {
+  /*
+   * 在途任务表：job → **预留字节**（来自 SFTP 列表的 `entry.size`）。
+   * 并发下载的「内存预算」就靠这张表算——每个下载整份进内存，串行时峰值是一个文件，
+   * 并发后是各自之和，只看单文件上限等于没有保护（见 client-src/transfer-budget.js）。
+   */
+  const live = new Map()
+  const cancelAll = () => {
+    for (const job of [...live.keys()]) job.cancel()
+  }
+  const retire = (job) => {
+    live.delete(job)
+    if (live.size === 0 && sftpCancelHook === cancelAll) sftpCancelHook = null
+  }
+  const inflight = () => {
+    let bytes = 0
+    for (const reserve of live.values()) bytes += reserve
+    return { count: live.size, bytes }
+  }
+  return {
+    /** 当前在途：`{ count, bytes }`——调用方先算预算再决定要不要开新的一笔。 */
+    inflight,
+    begin(options) {
+      const job = transferCenter.add(options)
+      const reserve = Number.isFinite(options?.reserveBytes) && options.reserveBytes > 0 ? options.reserveBytes : 0
+      live.set(job, reserve)
+      // 登记到窗体级：关对话框时把这张卡片里所有在途任务一起收掉
+      sftpCancelHook = cancelAll
+      return {
+        name: (label) => job.name(label),
+        /** 落点（宿主直传的「保存到 …」行；Blob 通道不调它） */
+        setPath: (text, full) => job.setPath(text, full),
+        set: (loaded, total) => job.set(loaded, total),
+        pulse: (loaded) => job.pulse(loaded),
+        done(label) {
+          retire(job)
+          job.done(label)
+        },
+        fail(label) {
+          retire(job)
+          job.fail(label)
+        },
+        /** 取消 / 放弃：这一行立刻退场（不留终态记录）。 */
+        dismiss() {
+          retire(job)
+          job.dismiss()
+        },
+        setCancel: (handler) => job.setCancel(handler),
+        cancel: () => job.cancel(),
       }
     },
   }
-  return api
 }
 
 /**
@@ -9350,8 +9857,7 @@ function openSftpBrowser(specInput, ownerSid) {
   foot.className = 'tt_sftpFoot'
   const status = document.createElement('div')
   status.className = 'tt_sftpStatus'
-  const progress = makeProgressBar()
-  foot.appendChild(progress.el)
+  const progress = makeTransferProgress()
   foot.appendChild(status)
   card.appendChild(foot)
 
@@ -9545,33 +10051,130 @@ function openSftpBrowser(specInput, ownerSid) {
     }
   }
 
-  const downloadEntry = (entry, full) => runTask(t('msg.downloading', { name: entry.name }), async () => {
-    progress.reset()
-    let blob
-    try {
-      // 断线自动从已收字节续传（0.25.0）：宿主侧 openDownload 早就支持 offset，此前面板没接
-      blob = await downloadWithResume({
-        makeBody: (offset) => ({ ...spec, path: full, ...(offset > 0 ? { offset } : {}) }),
-        onProgress: (loaded, total) => progress.set(loaded, total),
-        maxMb: sftpLimitsCache.maxDownloadMb,
-        registerCancel: (cancel) => progress.setCancel(cancel),
-        onResume: (offset) => setDialogStatus(t('msg.downloadResuming', { name: entry.name, offset: formatBytes(offset) || String(offset) + ' B' }), 'busy'),
-      })
-    } catch (error) {
-      if (isCanceled(error)) {
-        // 取消不是失败：灰色文案 + 留在目录里（服务端已回收读流）
-        progress.reset()
-                setDialogStatus(t('msg.downloadCanceled', { name: entry.name }))
+  /*
+   * 文件下载（0.41.2）：**不占 busy 锁**——可以同时点好几个文件，每个一根传输行。
+   * 只在结构性操作（上传 / 重命名 / 删除 / 新建目录）进行中时拒绝：那些会动到正在下的文件。
+   */
+  /**
+   * 大文件下载走**宿主直传**（0.41.3）：宿主进程读 SFTP、写本机盘，字节不进 renderer。
+   * 与双栏 ⇦ 共用同一条 job 通道与 `trackTransfer`——进度 / 取消 / 半截清理都是同一份实现。
+   * 因此它**不占浏览器内存**：并发预算（`planDownloadBudget`）对它不适用，只在选路时判一次。
+   */
+  const startHostDownload = (entry, full) => {
+    const target = joinLocalPath(downloadDirCache, entry.name)
+    const job = progress.begin({ name: entry.name, direction: 'down' })
+    let currentPath = target
+    const showPath = (path) => {
+      if (typeof path !== 'string' || path === '') return
+      currentPath = path
+      const label = savePathLabel('', path)
+      job.setPath(t('meta.savePath', { path: label.text }), label.full)
+    }
+    showPath(target)
+    setDialogStatus(t('msg.downloading', { name: entry.name }), 'busy')
+    void (async () => {
+      try {
+        const res = await fetch('/api/dsh-tty/local-fs/transfer', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            action: 'start',
+            direction: 'down',
+            unique: true,
+            ...spec,
+            localPath: target,
+            remotePath: full,
+          }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || data.ok !== true) {
+          job.fail(t('error.downloadFailed'))
+          setDialogStatus(String(data.error || 'HTTP ' + res.status), 'error')
+          return
+        }
+        const jobId = data.job?.id
+        if (typeof jobId !== 'string' || jobId === '') {
+          job.fail(t('error.downloadFailed'))
+          setDialogStatus(t('error.noTaskId'), 'error')
+          return
+        }
+        if (typeof data.job?.localPath === 'string') showPath(data.job.localPath)
+        let outcome
+        try {
+          outcome = await trackTransfer(job, jobId, entry.name, setDialogStatus, showPath)
+        } catch (error) {
+          job.fail(t('status.failed'))
+          setDialogStatus(String(error && error.message ? error.message : error), 'error')
+          return
+        }
+        if (outcome === 'canceled') {
+          job.dismiss()
+          setDialogStatus(t('msg.downloadCanceled', { name: entry.name }))
+          return
+        }
+        job.done(t('status.done'))
+        setDialogStatus(t('msg.downloadedTo', { path: currentPath }))
+      } catch (error) {
+        job.fail(t('error.downloadFailed'))
+        setDialogStatus(String(error && error.message ? error.message : error), 'error')
+      }
+    })()
+  }
+
+  const downloadEntry = (entry, full) => {
+    if (state.busy) return
+    ensureNotifyPermission()
+    // 选路先于预算：宿主直传不占 renderer 内存，不受 Blob 通道那套预算约束
+    const sink = pickDownloadSink({
+      sizeBytes: Number(entry.size) || 0,
+      hostLocal: hostIsLocal(),
+      mode: downloadModeCache,
+      thresholdMb: HOST_DOWNLOAD_MIN_MB,
+    })
+    if (sink === 'host' && downloadDirCache !== '') {
+      startHostDownload(entry, full)
+      return
+    }
+    const inflight = progress.inflight()
+    const budget = planDownloadBudget({
+      maxMb: sftpLimitsCache.maxDownloadMb,
+      inflightBytes: inflight.bytes,
+      inflightCount: inflight.count,
+      sizeBytes: Number(entry.size) || 0,
+    })
+    if (!budget.allowed) {
+      setDialogStatus(downloadBudgetMessage(budget), 'error')
+      return
+    }
+    setDialogStatus(t('msg.downloading', { name: entry.name }), 'busy')
+    const job = progress.begin({ name: entry.name, direction: 'down', reserveBytes: budget.reserveBytes })
+    void (async () => {
+      let blob
+      try {
+        // 断线自动从已收字节续传（0.25.0）：宿主侧 openDownload 早就支持 offset，此前面板没接
+        blob = await downloadWithResume({
+          makeBody: (offset) => ({ ...spec, path: full, ...(offset > 0 ? { offset } : {}) }),
+          onProgress: (loaded, total) => job.set(loaded, total),
+          maxMb: sftpLimitsCache.maxDownloadMb,
+          registerCancel: (cancel) => job.setCancel(cancel),
+          onResume: (offset) => setDialogStatus(t('msg.downloadResuming', { name: entry.name, offset: formatBytes(offset) || String(offset) + ' B' }), 'busy'),
+        })
+      } catch (error) {
+        if (isCanceled(error)) {
+          // 取消不是失败：灰色文案 + 留在目录里（服务端已回收读流）
+          job.dismiss()
+          setDialogStatus(t('msg.downloadCanceled', { name: entry.name }))
+          return
+        }
+        job.fail(t('error.downloadFailed'))
+        setDialogStatus(String(error && error.message ? error.message : error), 'error')
         return
       }
-            progress.fail(t('error.downloadFailed'))
-      throw error
-    }
-                progress.done(t('status.done'))
-    triggerBlobDownload(blob, entry.name)
-    setTimeout(() => progress.reset(), 1500)
-        setDialogStatus(t('msg.downloaded', { name: entry.name, size: formatBytes(blob.size) || String(blob.size) + ' B' }))
-  })
+      job.done(t('status.done'))
+      triggerBlobDownload(blob, entry.name)
+      setDialogStatus(t('msg.downloaded', { name: entry.name, size: formatBytes(blob.size) || String(blob.size) + ' B' }))
+    })()
+  }
 
   /**
    * 单个文件上传（XHR 流式 + 进度 + 可取消）。cancelRef 由批次共享：
@@ -9585,24 +10188,27 @@ function openSftpBrowser(specInput, ownerSid) {
    * 这里只负责三件本窗体特有的事：目标路径按 `state.path + relPath` 拼、进度打到
    * 本窗体的进度条、状态行写 `i/n 文件名`。
    */
-  const uploadOne = (file, relPath, index, total, cancelRef) => uploadItem(file, joinRemotePath(state.path, relPath), {
-    spec,
-    label: (total > 1 ? String(index) + '/' + String(total) + ' ' : '') + relPath,
-    cancelRef,
-    onProgress: (loaded, uploadTotal) => {
-      if (Number.isFinite(uploadTotal) && uploadTotal > 0) progress.set(loaded, uploadTotal)
-      else progress.pulse(loaded)
-    },
-    onLabel: (name) => setDialogStatus(t('msg.uploadingName', { name }), 'busy'),
-    onDone: () => {
-      if (total === 1) progress.done(t('msg.uploadDone'))
-    },
-  }).catch((error) => {
-    // 失败着色本该在调用方，但单窗体这批的契约是「uploadOne 内部已 fail 着色」
-    // （见 uploadFiles 的 finally 注释），所以在这里补上——取消不算失败。
-    if (!isCanceled(error)) progress.fail(t('error.uploadFailed'))
-    throw error
-  })
+  const uploadOne = (job, file, relPath, index, total, cancelRef) => {
+    // 批次共享的取消开关：✕ 中断在途那个 XHR（`cancelRef.abort` 由 uploadItem 每次重挂）
+    job.setCancel(() => cancelRef.abort?.())
+    return uploadItem(file, joinRemotePath(state.path, relPath), {
+      spec,
+      label: (total > 1 ? String(index) + '/' + String(total) + ' ' : '') + relPath,
+      cancelRef,
+      onProgress: (loaded, uploadTotal) => {
+        if (Number.isFinite(uploadTotal) && uploadTotal > 0) job.set(loaded, uploadTotal)
+        else job.pulse(loaded)
+      },
+      onLabel: (name) => setDialogStatus(t('msg.uploadingName', { name }), 'busy'),
+      onDone: () => {
+        if (total === 1) job.done(t('msg.uploadDone'))
+      },
+    }).catch((error) => {
+      // 失败着色打在**这一根行**上（批次里前面已完成的行不受影响）
+      if (!isCanceled(error)) job.fail(t('error.uploadFailed'))
+      throw error
+    })
+  }
 
   /**
    * 上传一批条目（选择器或拖入，relPath 保留文件夹层级）：文件夹拖入时先
@@ -9612,24 +10218,23 @@ function openSftpBrowser(specInput, ownerSid) {
    * 0.12.0：整批可取消——✕ 中断在途那一个，剩下的直接跳过（半截文件由
    * 服务端删除）。
    */
-  const uploadFiles = async (items) => runTask(t('msg.uploading'), async () => {
+  const uploadFiles = async (items) => {
+    ensureNotifyPermission()
+    return runTask(t('msg.uploading'), async () => {
     const limits = sftpLimitsCache
     // 拖拽收集途中已按 File 数/单文件上限拦截；这里兜底校验（file input 路径）
     if (limits.maxUploadFiles > 0 && items.length > limits.maxUploadFiles) {
       setDialogStatus(t('error.uploadCountExceeded', { max: limits.maxUploadFiles, count: items.length }), 'error')
-      progress.fail(t('status.overLimit'))
       return
     }
     const maxBytes = limits.maxUploadMb > 0 ? limits.maxUploadMb * 1024 * 1024 : 0
     const tooBig = items.find((item) => maxBytes > 0 && (item.file?.size ?? 0) > maxBytes)
     if (tooBig !== undefined) {
       setDialogStatus(t('error.uploadTooBig', { size: formatBytes(maxBytes), name: String(tooBig.relPath ?? '') }), 'error')
-      progress.fail(t('status.overLimit'))
       return
     }
     if (items._limitExceeded === true) {
       setDialogStatus(t('error.uploadTotalTooBig'), 'error')
-      progress.fail(t('status.overLimit'))
       return
     }
     const dirs = new Set()
@@ -9641,19 +10246,20 @@ function openSftpBrowser(specInput, ownerSid) {
       dirs.add(dir)
       await api('mkdir', { path: joinRemotePath(state.path, dir), parents: true }).catch(() => {})
     }
-    progress.reset()
-    // 批次共享的取消句柄：uploadOne 登记当前 XHR 的 abort，✕ 触发它
+    // 批次共享的取消开关：uploadOne 每次把当前 XHR 的 abort 挂上，✕ 触发它
     const cancelRef = { stopped: false, abort: null }
-    progress.setCancel(() => cancelRef.abort?.())
     let index = 0
     let uploaded = 0
+    let currentJob = null
     try {
       for (const item of items) {
         if (cancelRef.stopped) break
         index += 1
         cancelRef.abort = null
+        // 每个文件一根新行（批次串行，列表里同时只会在传那一个）
+        currentJob = progress.begin({ name: item.relPath, direction: 'up' })
         try {
-          await uploadOne(item.file, item.relPath, index, items.length, cancelRef)
+          await uploadOne(currentJob, item.file, item.relPath, index, items.length, cancelRef)
           uploaded += 1
         } catch (error) {
           if (isCanceled(error) || cancelRef.stopped) break
@@ -9661,20 +10267,20 @@ function openSftpBrowser(specInput, ownerSid) {
         }
       }
     } finally {
-      // 真错误也收起 ✕（uploadOne 内部已 fail 着色；这里的 finally 防遗漏）
-      progress.setCancel(null)
+      cancelRef.abort = null
     }
     if (cancelRef.stopped) {
-      progress.reset()
+      currentJob?.dismiss()
       setDialogStatus(t('msg.uploadCanceled', { done: uploaded, total: items.length }))
       await loadDir(state.path)
       return
     }
-    progress.done(t('status.allDone'))
-    setTimeout(() => progress.reset(), 1500)
+    // 批次收尾：最后一根行标成「全部完成」（单文件时 uploadOne 内部已经 done 过，这里是空操作）
+    currentJob?.done(t('status.allDone'))
     setDialogStatus(t('msg.uploadDoneCount', { count: items.length }))
     await loadDir(state.path)
-  })
+    })
+  }
 
   refreshBtn.addEventListener('click', () => {
     void runTask(t('list.loading'), () => loadDir(state.path))
@@ -10385,6 +10991,12 @@ function openModal() {
       openAddMenu(tabAddEl)
     })
   }
+  /*
+   * 传输按钮（0.41.0）：紧跟在「+」之后——面板级动作都住在这一侧，而标签区还在滚动
+   * 容器里（见上一条）。没有任务时它自己 hidden，标签栏因此不会平白多一颗按钮。
+   */
+  const tabbarWrapEl = modalEl.querySelector('.tt_tabbar')
+  if (tabbarWrapEl !== null) tabbarWrapEl.appendChild(transferCenter.entry)
   tabMoreEl = modalEl.querySelector('.tt_tabMore')
   if (tabMoreEl !== null) {
     tabMoreEl.innerHTML = ICON_MORE
@@ -11258,7 +11870,7 @@ function TtySettingsCard(props) {
    * 现算的守卫在 `test/config-roundtrip.test.ts` 的「整份快照回提交必须 200」那条——它直接
    * 读本文件的这份清单，两边不可能各写一份。
    */
-  const NON_CONFIG_KEYS = new Set(['toolsRegistered', 'platform', 'shellIntegrationSupported', 'allowProxyCommandGranted', 'allowProxyCommandGrantSource', 'allowProxyCommandGrantedAt'])
+  const NON_CONFIG_KEYS = new Set(['toolsRegistered', 'platform', 'shellIntegrationSupported', 'allowProxyCommandGranted', 'allowProxyCommandGrantSource', 'allowProxyCommandGrantedAt', 'downloadDirResolved'])
   const toPayload = (source) => {
     const body = {}
     for (const [key, value] of Object.entries(source || {})) {
@@ -12737,6 +13349,55 @@ function TtySettingsCard(props) {
                       ] }),
                     ] }),
                     jsx('span', { className: 'tt_cardHint', children: t('hint.sftpLimits') }),
+                  ],
+                }),
+                jsxs('div', {
+                  className: 'tt_cardField',
+                  children: [
+                    jsx('span', { className: 'tt_cardLabel', children: t('field.downloadMode') }),
+                    jsxs('select', {
+                      className: 'tt_cardInput',
+                      value: form.downloadMode === 'browser' ? 'browser' : 'auto',
+                      onChange: (event) => set('downloadMode', event.target.value),
+                      children: [
+                        jsx('option', { value: 'auto', children: t('option.downloadModeAuto') }),
+                        jsx('option', { value: 'browser', children: t('option.downloadModeBrowser') }),
+                      ],
+                    }),
+                    jsx('span', { className: 'tt_cardHint', children: t('hint.downloadMode') }),
+                  ],
+                }),
+                jsxs('div', {
+                  className: 'tt_cardField',
+                  children: [
+                    jsxs('label', { className: 'tt_sshRow', children: [
+                      jsx('input', {
+                        className: 'tt_cardCheckbox',
+                        type: 'checkbox',
+                        checked: form.notifyOnTransferDone !== false,
+                        onChange: (event) => set('notifyOnTransferDone', event.target.checked),
+                      }),
+                      jsx('span', { className: 'tt_cardLabel', children: t('check.notifyTransferDone') }),
+                    ] }),
+                    jsx('span', { className: 'tt_cardHint', children: t('hint.notifyTransferDone') }),
+                  ],
+                }),
+                jsxs('div', {
+                  className: 'tt_cardField',
+                  children: [
+                    jsx('span', { className: 'tt_cardLabel', children: t('field.downloadDir') }),
+                    jsx('input', {
+                      className: 'tt_cardInput',
+                      type: 'text',
+                      spellcheck: false,
+                      autocomplete: 'off',
+                      value: typeof form.downloadDir === 'string' ? form.downloadDir : '',
+                      placeholder: typeof form.downloadDirResolved === 'string' && form.downloadDirResolved !== ''
+                        ? t('placeholder.downloadDir', { path: form.downloadDirResolved })
+                        : t('placeholder.downloadDirEmpty'),
+                      onChange: (event) => set('downloadDir', event.target.value),
+                    }),
+                    jsx('span', { className: 'tt_cardHint', children: t('hint.downloadDir') }),
                   ],
                 }),
                 sectionTitle(t('section.session')),

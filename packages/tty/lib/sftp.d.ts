@@ -1,6 +1,20 @@
 import type { ReadStream, WriteStream } from 'ssh2';
 import type { HostKeyStore, SshSpec } from './ssh.js';
 /**
+ * 这条连接现在能不能被空闲回收（导出仅供单测）。
+ *
+ * **判据是「连接上有没有活着的流」，不只是「上次 acquire 是多久以前」**——0.41.5 的用户现场
+ * 就是只看后者：一个 659 MB 的下载只 acquire 一次、流要流好几分钟，而 120s 的回收定时器
+ * 在传输中途把连接掐了，客户端看到的是「下载失败：No response from server」。
+ * 把 `active > 0` 当成不可回收，等于把「空闲」的定义从「最近一次调用」拉回到「真的没事干」。
+ */
+export declare function isConnectionReapable(input: {
+    now: number;
+    lastUsed: number;
+    active: number;
+    idleMs?: number;
+}): boolean;
+/**
  * remove 的路径护栏（0.19.0，纵深防御）：递归删除按账号权限生效、无二次确认、
  * 无干跑——根目录 / home / 纯相对跳跃段一次调用就是整树删除。挂在 SftpManager
  * 层而非只在 agent 工具层，loopback 上的构造请求（面板路由透传原始 path）同样
@@ -194,8 +208,19 @@ export declare class SftpManager {
      * 与传输本体同一套符号链接规则（子项跳过）+ 取消检查——统计也会走环。
      */
     private estimateBytes;
+    /**
+     * 下载目标撞名时挑一个不覆盖已有文件的路径（0.41.3）：
+     * `name` 存在就试 `name (1)`、`name (2)`…，扩展名放在编号之后（`.env` 这类点开头不拆）。
+     * 100 次还撞就抛错——那说明目录里同名文件已经很可疑，不该继续加编号。
+     *
+     * 判「已存在」用 `lstat` 而不是 `stat`：**悬空的符号链接**也得算占用
+     * （`createWriteStream` 会顺着链接写到别处去）。
+     */
+    uniqueLocalPath(target: string): Promise<string>;
     /** 开一个可取消的直传任务（路由 /transfer 的 start 分支）。 */
-    startTransfer(spec: SshSpec, direction: 'up' | 'down', localPath: string, remotePath: string): SftpTransferJob;
+    startTransfer(spec: SshSpec, direction: 'up' | 'down', localPath: string, remotePath: string, options?: {
+        unique?: boolean;
+    }): SftpTransferJob;
     /** 任务快照（路由 /transfer?job=<id> 轮询）。 */
     getTransfer(id: string): SftpTransferJob | undefined;
     /** 中止任务（路由 /transfer 的 cancel 分支）；已终态的任务返回 undefined。 */
@@ -203,6 +228,11 @@ export declare class SftpManager {
     /** 取（或建立）该 spec 的 SFTP 通道；连接断开的旧条目在此处自动重建。 */
     private acquire;
     private ensureSweeper;
+    /**
+     * 登记「这条连接被一条流占用」，返回流关闭时要调的释放函数（0.41.5）。
+     * 返回值幂等：'close' / 'error' 各来一次也不会把计数减成负的。
+     */
+    private retain;
     private close;
     private realpath;
     /** stat 的静默版：路径不存在等错误一律回 null（mkdir -p 的逐级探测用）。 */

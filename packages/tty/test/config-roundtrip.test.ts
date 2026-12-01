@@ -384,6 +384,66 @@ describe('/config 的终端外观：字体栈 / 光标 / 行高', () => {
 
 /* ---------------- 启动行为（0.40.0 / issue #29） ---------------- */
 
+describe('/config 的下载通道（0.41.4）：downloadMode / downloadDir', () => {
+  /*
+   * 这两项决定「大文件下到哪」：`downloadMode` 显式选浏览器通道时要真的生效，`downloadDir`
+   * 是宿主直传的落点覆盖。判错一次的后果是用户以为改了、文件却下到别处（静默）。
+   */
+  it('默认：auto + 空覆盖，解析后是宿主 ~/Downloads', async () => {
+    const h = mount()
+    const res = await h.callPath(CONFIG_PATH, 'GET')
+    const cfg = configOf(res.json)
+    expect(cfg.downloadMode).toBe('auto')
+    expect(cfg.downloadDir).toBe('')
+    expect(String(cfg.downloadDirResolved)).toMatch(/[\\/]Downloads$/)
+  })
+
+  it('往返：mode=browser 与目录覆盖都落到快照（且解析值是绝对路径）', async () => {
+    const h = mount()
+    const res = await h.callPath(CONFIG_PATH, 'POST', { downloadMode: 'browser', downloadDir: '~/dsh-downloads' })
+    expect(res.status, String(res.json.error ?? '')).toBe(200)
+    const cfg = configOf(res.json)
+    expect(cfg.downloadMode).toBe('browser')
+    expect(cfg.downloadDir).toBe('~/dsh-downloads')
+    expect(String(cfg.downloadDirResolved)).toMatch(/[\\/]dsh-downloads$/)
+    expect(String(cfg.downloadDirResolved).startsWith('~')).toBe(false)
+  })
+
+  it('清空目录覆盖 = 回到宿主默认（空串是真实意图，不是「不修改」）', async () => {
+    const h = mount({ downloadDir: '/tmp/custom-downloads' })
+    const res = await h.callPath(CONFIG_PATH, 'POST', { downloadDir: '' })
+    expect(res.status, String(res.json.error ?? '')).toBe(200)
+    const cfg = configOf(res.json)
+    expect(cfg.downloadDir).toBe('')
+    expect(String(cfg.downloadDirResolved)).toMatch(/[\\/]Downloads$/)
+  })
+
+  it('传输完成提醒（0.41.6）：默认开，关掉后真的关掉', async () => {
+    const on = mount()
+    const first = await on.callPath(CONFIG_PATH, 'GET')
+    expect(configOf(first.json).notifyOnTransferDone).toBe(true)
+    const off = await on.callPath(CONFIG_PATH, 'POST', { notifyOnTransferDone: false })
+    expect(off.status, String(off.json.error ?? '')).toBe(200)
+    expect(configOf(off.json).notifyOnTransferDone).toBe(false)
+    const back = await on.callPath(CONFIG_PATH, 'POST', { notifyOnTransferDone: true })
+    expect(configOf(back.json).notifyOnTransferDone).toBe(true)
+  })
+
+  it('未知 mode / 相对目录被点名拒绝（不是静默夹回去）', async () => {
+    const h = mount()
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ downloadMode: 'host' }, 'downloadMode'],
+      [{ downloadDir: 'relative/path' }, 'downloadDir'],
+      [{ downloadDir: 42 }, 'downloadDir'],
+    ]
+    for (const [patch, key] of cases) {
+      const res = await h.callPath(CONFIG_PATH, 'POST', patch)
+      expect(res.status, key).toBe(400)
+      expect(String(res.json.error), key).toContain(key)
+    }
+  })
+})
+
 describe('/config 的 startup：默认 local，三档都原样往返', () => {
   /*
    * 宿主**只存不解析**：`book:` 前缀 / 裸条目名 / 条目是否存在都由客户端判

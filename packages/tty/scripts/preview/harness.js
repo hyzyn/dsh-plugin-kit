@@ -210,6 +210,31 @@
     return item
   }
   /**
+   * 传输场景的开场：面板 → SSH 标签（prod-web-01）→ SFTP 文件列表。
+   * 返回 `startDownload(i)`：点第 i 个可下载文件行尾的 ⬇（行内动作的 title 是
+   * 「下载 <名字>」/「Download <名字>」，双语都能命中——见文件头的定位约定）。
+   */
+  const openSftpForTransfer = async () => {
+    await openPanel()
+    await clickAdd()
+    await clickMenuItem('prod-web-01')
+    await waitFor(() => tabs().length === 2)
+    await sleep(200)
+    const sftpBtn = qa('.tt_connAct').find((b) => b.textContent.includes('SFTP'))
+    sftpBtn.click()
+    await waitFor(() => q('.tt_sftpCard'))
+    await waitFor(() => qa('.tt_sftpRow').length > 1)
+    await sleep(250)
+    const downloadTitle = (row) => [...row.querySelectorAll('.tt_sftpAct')].find((act) => /^(下载|Download) /.test(act.title))
+    return async (index) => {
+      const files = qa('.tt_sftpRow').filter((row) => downloadTitle(row) !== undefined)
+      const target = files[index % files.length]
+      if (target === undefined) throw new Error('列表里没有可下载的文件行')
+      downloadTitle(target).click()
+      await sleep(150)
+    }
+  }
+  /**
    * SSH 连接对话框「头尾固定」的公共断言（0.31.0）：
    * 标题钉在卡片上缘、底部动作行钉在下缘，**只有中段滚**——此前是整张卡片
    * `overflow-y: auto`，滚一下就两头都不见了（底部按钮初始根本不在视口里）。
@@ -2158,6 +2183,80 @@
         return problems.length > 0 ? problems.join('；') : null
       }
     },
+    /*
+     * 设置卡片：下载通道（0.41.4）。两项都要「改了 → 保存 → 真的进了 /config」，
+     * 因为这两项决定大文件落在哪：模式没生效会让人以为「自动」坏了，目录没生效会把文件
+     * 下到 ~/Downloads 而用户以为改到了别处（静默）。
+     */
+    async 'settings-download'() {
+      const host = document.createElement('div')
+      host.id = 'preview-settings'
+      host.style.cssText = 'position:fixed;inset:24px 24px 24px 260px;overflow:auto;z-index:2000;background:var(--dsw-alias-bg-base);padding:8px;border-radius:16px'
+      document.body.appendChild(host)
+      const list = document.createElement('ul')
+      list.style.cssText = 'display:flex;flex-direction:column;gap:12px;margin:0;padding:0'
+      host.appendChild(list)
+      const tty = cards.find((c) => c.spec.key === 'tty')
+      if (tty === undefined) throw new Error('未注册 tty 设置卡片')
+      window.ReactDOM.createRoot(list).render(window.React.createElement(tty.Component))
+      await waitFor(() => q('.tt_card'), 3000)
+      q('.tt_cardHeader').click()
+      await waitFor(() => q('.tt_cardBody'), 4000)
+      await sleep(400)
+
+      const fieldOf = (label) => {
+        const el = qa('.tt_cardLabel').find((node) => says(node, label))
+        return el === undefined ? null : el.closest('.tt_cardField')
+      }
+      const modeField = fieldOf('大文件下载通道') || fieldOf('Large-file download channel')
+      const dirField = fieldOf('下载保存目录') || fieldOf('Download directory')
+      const modeSelect = modeField === null ? null : modeField.querySelector('select')
+      const dirInput = dirField === null ? null : dirField.querySelector('input[type=text]')
+      const modeBefore = modeSelect === null ? null : modeSelect.value
+      const modeOptions = modeSelect === null ? 0 : modeSelect.options.length
+      const dirPlaceholder = dirInput === null ? '' : dirInput.placeholder
+
+      // ① 切到「总是浏览器」并保存 → payload 里要有 downloadMode=browser
+      if (modeSelect !== null) {
+        modeSelect.value = 'browser'
+        modeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+        await sleep(120)
+      }
+      // ② 填目录并一起保存
+      if (dirInput !== null) {
+        const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+        desc.set.call(dirInput, '/tmp/preview-downloads')
+        dirInput.dispatchEvent(new Event('input', { bubbles: true }))
+        await sleep(120)
+      }
+      const saveBtn = qa('.tt_cardSave').find((el) => saysExact(el, '保存', 'Save')) ?? qa('.tt_cardSave')[qa('.tt_cardSave').length - 1]
+      if (saveBtn !== undefined) saveBtn.click()
+      await sleep(900)
+      const posts = window.__mockConfigPosts || []
+      const posted = posts.length > 0 ? posts[posts.length - 1] : null
+      const modeAfter = modeSelect === null ? null : modeSelect.value
+      const dirAfter = dirInput === null ? null : dirInput.value
+
+      window.__previewAssert = () => {
+        if (modeField === null) return '设置卡片里没有「大文件下载通道」'
+        if (dirField === null) return '设置卡片里没有「下载保存目录」'
+        if (modeOptions < 2) return '下载通道只有 ' + String(modeOptions) + ' 个选项'
+        if (modeBefore !== 'auto') return '下载通道默认应为 auto，实测 ' + String(modeBefore)
+        if (!dirPlaceholder.includes('/Users/preview/Downloads')) {
+          return '目录占位符没显示宿主下发的默认值：' + JSON.stringify(dirPlaceholder)
+        }
+        if (posted === null) return '夹具失效：保存没有发出 /config 请求'
+        if (posted.downloadMode !== 'browser') return 'payload 里没有 downloadMode=browser：' + JSON.stringify(posted.downloadMode)
+        if (posted.downloadDir !== '/tmp/preview-downloads') return 'payload 里没有 downloadDir：' + JSON.stringify(posted.downloadDir)
+        if (modeAfter !== 'browser') return '保存成功后下载通道弹回去了：' + String(modeAfter)
+        if (dirAfter !== '/tmp/preview-downloads') return '保存成功后目录弹回去了：' + String(dirAfter)
+        return null
+      }
+      window.__previewAssert.data = { modeBefore, modeOptions, dirPlaceholder, posted: posted === null ? null : { downloadMode: posted.downloadMode, downloadDir: posted.downloadDir } }
+      // 截图：把这一栏滚到视野里
+      if (dirField !== null) dirField.scrollIntoView({ block: 'center' })
+      await sleep(200)
+    },
     /* SFTP 单窗体（0.16.0 起挂进右侧挂载位，终端保持可见） */
     async sftp() {
       await openPanel()
@@ -2187,6 +2286,409 @@
       await waitFor(() => qa('.tt_sftpRow').length > 2)
       await sleep(250)
       window.__previewAssert = sftpSurfaceAssert()
+    },
+    /*
+     * 文件传输（0.41.0）：入口在面板头部「+」之后，浮层里一次传输一行。
+     *
+     * 走**真实**的下载路径：mock-host 对 /sftp/download 回一个慢速 ReadableStream
+     * （content-length + 定时分块），所以尺寸 / 速率 / 进度轨都是 fetchBlobWithProgress
+     * 真算出来的，不是摆拍。
+     */
+    async 'sftp-transfer'() {
+      // 总量给 12MB：截图窗口里就能看到一条有宽度的进度轨（690MB 时 0.07% 会取整成 0）
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 12 * 1024 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      await startDownload(0)
+      await waitFor(() => q('.tt_xferCard') !== null && q('.tt_xferCard').hidden === false, 4000)
+      // 等「真的有进度」再截图：首次采样只有基准（没有速率），第一块数据到之前速率是空的
+      await waitFor(() => {
+        const rate = q('.tt_xferRate')
+        const fill = q('.tt_xferFill')
+        return rate !== null && /\/s$/.test(rate.textContent)
+          && fill !== null && fill.getBoundingClientRect().width > 0
+      }, 4000)
+      await sleep(200)
+
+      window.__previewAssert = () => {
+        const problems = []
+        const card = q('.tt_xferCard')
+        const entry = q('.tt_xferEntry')
+        const add = q('.tt_tabAdd')
+        if (entry === null) return '面板头部没有传输按钮'
+        if (entry.hidden === true) problems.push('有在途传输时传输按钮仍是收起的')
+        if (entry.dataset.active === undefined) problems.push('有在途传输时传输按钮没有进行中的标记')
+        if (add !== null && add.nextElementSibling !== entry) problems.push('传输按钮没有紧跟在「+」之后')
+        if (card === null || card.hidden === true) return '下载在途时「文件传输」浮层没有展开'
+        const rows = qa('.tt_xferRow')
+        if (rows.length !== 1) problems.push('在途时应当正好一行，实际 ' + String(rows.length))
+        const title = q('.tt_xferTitle')
+        if (title === null || title.textContent.trim() !== '文件传输') {
+          problems.push('浮层标题不是「文件传输」：' + String(title === null ? '' : title.textContent))
+        }
+        const name = q('.tt_xferName')
+        if (name === null || name.textContent.trim() === '') problems.push('文件名没显示出来')
+        const size = q('.tt_xferSize')
+        if (size === null || !/\d/.test(size.textContent) || !size.textContent.includes('/')) {
+          problems.push('尺寸不是「已传 / 总量」：' + String(size === null ? '' : size.textContent))
+        }
+        const rate = q('.tt_xferRate')
+        if (rate === null || !/\/s$/.test(rate.textContent)) {
+          problems.push('速率没出来：' + String(rate === null ? '' : rate.textContent))
+        }
+        const cancel = q('.tt_xferCancel')
+        if (cancel === null || cancel.hidden === true) problems.push('在途时没有行内取消 ✕')
+        const fill = q('.tt_xferFill')
+        const width = fill === null ? 0 : fill.getBoundingClientRect().width
+        if (!(width > 0)) problems.push('进度轨没有宽度（百分比没画出来）')
+        if (card !== null) {
+          const rect = card.getBoundingClientRect()
+          if (rect.right > window.innerWidth + 1) problems.push('浮层越出视口右边')
+          if (rect.left < -1) problems.push('浮层越出视口左边')
+          if (rect.top < 0) problems.push('浮层顶到视口外')
+          if (rect.width < 240) problems.push('浮层太窄：' + Math.round(rect.width) + 'px')
+          // 入口在上、浮层在下：位置关系不能反（反了就是浮层盖住了头部）
+          const anchor = entry.getBoundingClientRect()
+          if (anchor.height > 0 && rect.top < anchor.top) problems.push('浮层没有展开在入口下方')
+        }
+        return problems.length === 0 ? null : problems.join('；')
+      }
+      window.__previewAssert.data = {
+        title: q('.tt_xferTitle') === null ? '' : q('.tt_xferTitle').textContent,
+        name: q('.tt_xferName') === null ? '' : q('.tt_xferName').textContent,
+        size: q('.tt_xferSize') === null ? '' : q('.tt_xferSize').textContent,
+        rate: q('.tt_xferRate') === null ? '' : q('.tt_xferRate').textContent,
+      }
+    },
+    /*
+     * 传输的取消（0.41.0 把进度条改成行列表后必须仍然成立）：
+     *   ① 行内 ✕ 真的停掉在途任务（状态行转「已取消下载」）；
+     *   ② 关窗体（挂载位的 ✕）把在途任务一起收掉——不留看不见的写远端。
+     * 这两条是 refactor 最容易悄悄弄丢的出口，所以钉在预览里而不是只靠肉眼。
+     */
+    async 'sftp-transfer-cancel'() {
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 12 * 1024 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      const waitRunning = () => waitFor(() => {
+        const rate = q('.tt_xferRate')
+        return q('.tt_xferRow') !== null && rate !== null && /\/s$/.test(rate.textContent)
+      }, 6000)
+      await startDownload(0)
+      await waitRunning()
+      // ① 行内 ✕
+      q('.tt_xferCancel').click()
+      await waitFor(() => qa('.tt_xferRow').length === 0, 5000)
+      const statusAfterCancel = q('.tt_sftpStatus') === null ? '' : q('.tt_sftpStatus').textContent
+      // ② 再开一笔，然后关窗体
+      await startDownload(1)
+      await waitRunning()
+      q('.tt_dockPaneClose').click()
+      await sleep(800)
+      const rowsAfterClose = qa('.tt_xferRow').length
+      const popHidden = q('.tt_xferCard') === null ? true : q('.tt_xferCard').hidden
+      const entryHidden = q('.tt_xferEntry') === null ? true : q('.tt_xferEntry').hidden
+      window.__previewAssert = () => {
+        const problems = []
+        if (!/已取消下载|Canceled download/.test(statusAfterCancel)) {
+          problems.push('行内 ✕ 之后状态行没有说「已取消下载」：' + statusAfterCancel)
+        }
+        if (rowsAfterClose !== 0) problems.push('关窗体后还有 ' + String(rowsAfterClose) + ' 行传输没退场')
+        if (popHidden !== true) problems.push('没有传输了浮层还开着')
+        if (entryHidden !== true) problems.push('没有传输了头部入口还挂着')
+        return problems.length === 0 ? null : problems.join('；')
+      }
+    },
+    /* 传输浮层的兜底定位（0.41.0）：SFTP 退回居中弹窗时，浮层贴那张弹窗的右上角 */
+    async 'sftp-transfer-modal'() {
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 12 * 1024 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      await SCENARIOS['docker-dock']()
+      const sftpBtn = qa('.tt_connAct').find((b) => b.textContent.includes('SFTP'))
+      sftpBtn.click()
+      await waitFor(() => q('.tt_sshBackdrop .tt_sftpCard'), 5000)
+      await waitFor(() => qa('.tt_sshBackdrop .tt_sftpRow').length > 1, 5000)
+      await sleep(250)
+      const downloadTitle = (row) => [...row.querySelectorAll('.tt_sftpAct')].find((act) => /^(下载|Download) /.test(act.title))
+      const files = qa('.tt_sshBackdrop .tt_sftpRow').filter((row) => downloadTitle(row) !== undefined)
+      if (files.length === 0) throw new Error('弹窗里没有可下载的文件行')
+      downloadTitle(files[0]).click()
+      await waitFor(() => q('.tt_xferCard') !== null && q('.tt_xferCard').hidden === false, 4000)
+      await waitFor(() => {
+        const rate = q('.tt_xferRate')
+        const fill = q('.tt_xferFill')
+        return rate !== null && /\/s$/.test(rate.textContent)
+          && fill !== null && fill.getBoundingClientRect().width > 0
+      }, 4000)
+      await sleep(150)
+
+      window.__previewAssert = () => {
+        const card = q('.tt_xferCard')
+        const modal = q('.tt_sshBackdrop > .tt_sftpCard')
+        if (card === null || card.hidden === true) return '弹窗形态下传输浮层没有展开'
+        if (modal === null) return 'SFTP 没有退回居中弹窗（场景前提不成立）'
+        const c = card.getBoundingClientRect()
+        const m = modal.getBoundingClientRect()
+        const problems = []
+        if (c.left < m.left - 1 || c.right > m.right + 1) problems.push('浮层没有落在弹窗的横向范围内')
+        if (c.top < m.top - 1 || c.bottom > m.bottom + 1) problems.push('浮层没有落在弹窗的纵向范围内')
+        if (Math.abs(m.right - 16 - c.right) > 2) problems.push('浮层没有贴弹窗右上角（差 ' + Math.round(m.right - 16 - c.right) + 'px）')
+        // 命中测试：浮层不能被弹窗遮罩盖在下面（z-index 低于 .tt_sshBackdrop 时几何仍对、肉眼却看不到）
+        const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2)
+        if (hit === null || !card.contains(hit)) problems.push('浮层被弹窗遮罩盖住了（elementFromPoint 命中的不是它）')
+        return problems.length === 0 ? null : problems.join('；')
+      }
+    },
+    /*
+     * 多个文件 + 下载记录（0.41.0 / 0.41.1）：第一笔传完后立刻开第二笔——列表里同时有
+     * 「已完成」和「在途」两行；完成的行**不自动退场**（旧的 4 秒退场窗口过后仍在）；
+     * 点空白处 / Esc 只收起浮层、记录保留，入口还在（点一下能再摊开）。
+     */
+    async 'sftp-transfer-list'() {
+      // 第一笔（.env）1.5MB ≈ 1.9s 传完；第二笔 12MB ≈ 15s——等记录的 4.5 秒里它还在跑
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 12 * 1024 * 1024, totals: { '.env': 1536 * 1024 }, chunk: 96 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      await startDownload(0)
+      await waitFor(() => qa('.tt_xferRow[data-state=done]').length === 1, 8000)
+      await startDownload(1)
+      await waitFor(() => qa('.tt_xferRow').length === 2, 4000)
+      await waitFor(() => {
+        const rows = qa('.tt_xferRow')
+        const running = rows.find((row) => row.dataset.state === undefined)
+        const rate = running === undefined ? null : running.querySelector('.tt_xferRate')
+        return rate !== null && /\/s$/.test(rate.textContent)
+      }, 6000)
+      const rowsToAssert = qa('.tt_xferRow')
+      if (rowsToAssert.length !== 2) throw new Error('应当同时有 2 行，实际 ' + String(rowsToAssert.length))
+
+      // ① 记录保留：等过旧的 4 秒退场窗口，完成的行必须还在
+      await sleep(4500)
+      const doneRowsAfterWait = qa('.tt_xferRow[data-state=done]').length
+
+      // ② 点空白处自动折叠：浮层隐藏 / 记录保留 / 入口还在；点入口能再摊开
+      const outside = q('.tt_term') !== null ? q('.tt_term') : document.body
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }))
+      await sleep(120)
+      const hiddenAfterOutside = q('.tt_xferCard').hidden
+      const rowsAfterOutside = qa('.tt_xferRow').length
+      const entry = q('.tt_xferEntry')
+      const entryShown = entry !== null && entry.hidden === false
+      if (entry !== null) entry.click()
+      await sleep(120)
+      const reopenedAfterClick = q('.tt_xferCard').hidden === false
+
+      // ③ Esc 只收浮层，不把终端面板最小化
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await sleep(150)
+      const hiddenAfterEsc = q('.tt_xferCard').hidden
+      const panelStillOpen = isMinimized() === false
+      // 截图前再摊开（这张图要看的就是「多条记录」）
+      if (entry !== null) entry.click()
+      await sleep(150)
+
+      window.__previewAssert = () => {
+        const problems = []
+        const rows = qa('.tt_xferRow')
+        if (rows.length !== 2) return '应当同时有 2 行（一条完成 + 一条在途），实际 ' + String(rows.length)
+        const done = rows.filter((row) => row.dataset.state === 'done')
+        const running = rows.filter((row) => row.dataset.state === undefined)
+        if (done.length !== 1) problems.push('完成的行不是 1 条：' + String(done.length))
+        if (running.length !== 1) problems.push('在途的行不是 1 条：' + String(running.length))
+        if (done[0] !== undefined) {
+          const rate = done[0].querySelector('.tt_xferRate')
+          if (rate === null || rate.textContent.trim() === '') problems.push('完成的行没有终态文案')
+          const width = done[0].querySelector('.tt_xferFill').getBoundingClientRect().width
+          const track = done[0].querySelector('.tt_xferTrack').getBoundingClientRect().width
+          if (!(width >= track - 1)) problems.push('完成的行进度轨没有走满')
+          if (done[0].querySelector('.tt_xferCancel').hidden !== true) problems.push('完成的行还挂着取消 ✕')
+        }
+        const names = rows.map((row) => (row.querySelector('.tt_xferName') || {}).textContent || '')
+        if (new Set(names).size !== 2) problems.push('两行的文件名相同：' + names.join(' / '))
+        if (doneRowsAfterWait !== 1) problems.push('完成的行过一会儿就消失了（记录没保留）')
+        if (hiddenAfterOutside !== true) problems.push('点空白处没把浮层折叠')
+        if (rowsAfterOutside !== 2) problems.push('折叠时把记录删了：' + String(rowsAfterOutside) + ' 行')
+        if (entryShown !== true) problems.push('折叠后头部入口不见了（没法再点开记录）')
+        if (reopenedAfterClick !== true) problems.push('点入口没能再摊开记录')
+        if (hiddenAfterEsc !== true) problems.push('Esc 没收起浮层')
+        if (panelStillOpen !== true) problems.push('Esc 收浮层时顺手把终端面板最小化了')
+        return problems.length === 0 ? null : problems.join('；')
+      }
+      window.__previewAssert.data = { rows: qa('.tt_xferRow').length, doneRowsAfterWait, hiddenAfterOutside, entryShown }
+    },
+    /*
+     * 同时下载多个文件（0.41.2）：下载不再占 busy 锁，两个文件各一根行、各自进度；
+     * 取消其中一根**不影响**另一根（这是「每根行一个句柄」的回归点——共用 current 时
+     * 第二个下载会把进度写进第一行、取消也会掐错人）。
+     */
+    async 'sftp-transfer-parallel'() {
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 12 * 1024 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      await startDownload(0)
+      await startDownload(1)
+      await waitFor(() => qa('.tt_xferRow').length === 2, 5000)
+      // 两行都要有自己的速率（共用 current 时只有一行会更新）
+      await waitFor(() => qa('.tt_xferRow').every((row) => {
+        const rate = row.querySelector('.tt_xferRate')
+        return rate !== null && /\/s$/.test(rate.textContent)
+      }), 6000)
+      await sleep(200)
+      const rows = qa('.tt_xferRow')
+      const names = rows.map((row) => row.querySelector('.tt_xferName').textContent)
+      const distinctNames = new Set(names).size === 2
+      const bothRunning = rows.every((row) => row.dataset.state === undefined)
+      const bothWithCancel = rows.every((row) => row.querySelector('.tt_xferCancel').hidden === false)
+      // 取消第一根：第二根必须继续跑
+      rows[0].querySelector('.tt_xferCancel').click()
+      await sleep(500)
+      const after = qa('.tt_xferRow')
+      const survivor = after.length === 1 ? after[0] : null
+      const survivorName = survivor === null ? '' : survivor.querySelector('.tt_xferName').textContent
+      const survivorRunning = survivor !== null && survivor.dataset.state === undefined
+      const survivorRate = survivor === null ? '' : survivor.querySelector('.tt_xferRate').textContent
+      // 截图要看到「两笔同时在跑」：再开一笔（取消掉的那笔已被收走）
+      await startDownload(2)
+      await waitFor(() => qa('.tt_xferRow').length === 2, 5000)
+      await waitFor(() => qa('.tt_xferRow').every((row) => {
+        const rate = row.querySelector('.tt_xferRate')
+        return rate !== null && /\/s$/.test(rate.textContent)
+      }), 6000)
+      await sleep(150)
+
+      window.__previewAssert = () => {
+        const problems = []
+        if (distinctNames !== true) problems.push('两行的文件名相同：' + names.join(' / '))
+        if (bothRunning !== true) problems.push('同时打开的两个下载里有一行不是「进行中」')
+        if (bothWithCancel !== true) problems.push('同时打开的两个下载里有一行没有取消 ✕')
+        if (after.length !== 1) problems.push('取消一行后行数变成 ' + String(after.length) + '（另一行被误杀）')
+        if (survivorRunning !== true) problems.push('取消一行后另一行停止了')
+        if (!/\/s$/.test(survivorRate)) problems.push('取消一行后另一行的速率断了：' + survivorRate)
+        if (survivorName === names[0] && names[0] !== names[1]) problems.push('留下来的那行是被取消的那一行')
+        return problems.length === 0 ? null : problems.join('；')
+      }
+      window.__previewAssert.data = { names, survivorName, survivorRate }
+    },
+    /*
+     * 并发下载的内存预算（0.41.2；0.41.3 起这条预算只管**浏览器通道**）。
+     *
+     * 大文件在本机宿主上已经走宿主直传（不占 renderer 内存，见 sftp-download-host-sink），
+     * 所以预算真正还管着的场景是**远程托管的宿主**：页面与宿主不在同一台机器上，宿主直传会把
+     * 文件写到服务器，必须回浏览器 Blob 通道——那时「两笔 600MB 在 1GB 上限下」才成立。
+     * 场景把 transport 基址改成一个非 loopback 地址来模拟这种部署。
+     */
+    async 'sftp-transfer-budget'() {
+      window.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://203.0.113.7:3082' }
+      window.__PREVIEW_SFTP_FILES = [
+        { name: 'backup-a.tar', isDir: false, size: 600 * 1024 * 1024, mtime: 1757300000000 },
+        { name: 'backup-b.tar', isDir: false, size: 600 * 1024 * 1024, mtime: 1757300000000 },
+        { name: 'notes.txt', isDir: false, size: 812, mtime: 1757300000000 },
+      ]
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 12 * 1024 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      await startDownload(0)
+      await waitFor(() => qa('.tt_xferRow').length === 1, 5000)
+      await sleep(200)
+      await startDownload(1)
+      await sleep(300)
+      const rows = qa('.tt_xferRow').length
+      const status = q('.tt_sftpStatus') === null ? '' : q('.tt_sftpStatus').textContent
+
+      window.__previewAssert = () => {
+        const problems = []
+        if (rows !== 1) problems.push('第二笔大文件没有被拦下：' + String(rows) + ' 行')
+        if (!/(下载上限|download limit)/i.test(status)) problems.push('状态行没说明被下载上限拦下：' + status)
+        return problems.length === 0 ? null : problems.join('；')
+      }
+      window.__previewAssert.data = { rows, status }
+    },
+    /*
+     * 大文件走宿主直传（0.41.3）：条目 ≥ 32MB + 本机宿主 → 不再把整份文件读进 renderer。
+     * 这里验四件事：① 真的调了宿主任务（`/local-fs/transfer` start）；② 行上显示落点；
+     * ③ 进度来自 job 轮询；④ 取消会退场，且**再下一次撞名会自动 ` (1)`**（unique 走宿主）。
+     */
+    async 'sftp-download-host-sink'() {
+      window.__PREVIEW_SFTP_FILES = [
+        { name: 'backup-big.tar', isDir: false, size: 600 * 1024 * 1024, mtime: 1757300000000 },
+        { name: 'notes.txt', isDir: false, size: 812, mtime: 1757300000000 },
+      ]
+      // 600MB / 每 120ms 一块 6MB：截图窗口里一直在跑
+      window.__PREVIEW_HOST_TRANSFER = { total: 600 * 1024 * 1024, chunk: 6 * 1024 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      await startDownload(0)
+      await waitFor(() => qa('.tt_xferRow').length === 1, 5000)
+      await waitFor(() => q('.tt_xferPath') !== null, 5000)
+      await waitFor(() => {
+        const rate = q('.tt_xferRate')
+        return rate !== null && /\/s$/.test(rate.textContent)
+      }, 6000)
+      const transfers = window.__mockTransfers || new Map()
+      const hostJobs = [...transfers.values()].map((item) => item.job)
+      const hostPath = hostJobs.length === 1 ? hostJobs[0].localPath : ''
+      const rowPath = q('.tt_xferPath') === null ? '' : q('.tt_xferPath').textContent
+      const rowTitle = q('.tt_xferPath') === null ? '' : q('.tt_xferPath').getAttribute('title')
+      const jobRunning = hostJobs.length === 1 && hostJobs[0].state === 'running'
+      // 取消：行退场 + 宿主任务 canceled
+      q('.tt_xferCancel').click()
+      await waitFor(() => qa('.tt_xferRow').length === 0, 5000)
+      const canceledState = hostJobs[0] === undefined ? '' : hostJobs[0].state
+      const statusAfterCancel = q('.tt_sftpStatus') === null ? '' : q('.tt_sftpStatus').textContent
+      // 再下一次：撞名 → ` (1)`
+      await startDownload(0)
+      await waitFor(() => qa('.tt_xferRow').length === 1, 5000)
+      await waitFor(() => q('.tt_xferPath') !== null, 5000)
+      const secondPath = q('.tt_xferPath') === null ? '' : q('.tt_xferPath').getAttribute('title')
+      await waitFor(() => {
+        const rate = q('.tt_xferRate')
+        return rate !== null && /\/s$/.test(rate.textContent)
+      }, 6000)
+
+      window.__previewAssert = () => {
+        const problems = []
+        if (hostJobs.length !== 1) problems.push('没有建宿主直传任务（' + String(hostJobs.length) + ' 个，说明走了浏览器 Blob）')
+        if (!hostPath.endsWith('/Users/preview/Downloads/backup-big.tar')) problems.push('宿主任务落点不对：' + hostPath)
+        if (!rowPath.includes('backup-big.tar')) problems.push('行上没有显示保存落点：' + rowPath)
+        if (!rowTitle.endsWith('backup-big.tar')) problems.push('落点行 title 不是完整路径：' + rowTitle)
+        if (!jobRunning) problems.push('宿主任务没在跑（行上的进度就不会动）')
+        if (canceledState !== 'canceled') problems.push('取消后宿主任务状态不是 canceled：' + canceledState)
+        if (!/(已取消下载|Canceled download)/i.test(statusAfterCancel)) problems.push('取消后状态行没说已取消：' + statusAfterCancel)
+        if (!secondPath.endsWith('backup-big (1).tar')) problems.push('撞名没有自动加编号：' + secondPath)
+        return problems.length === 0 ? null : problems.join('；')
+      }
+      window.__previewAssert.data = { hostPath, rowPath, secondPath }
+    },
+    /*
+     * 传输完成的提醒（0.41.6）：应用内 toast + 入口未读点。
+     *
+     * 用户现场是「最小化再回来，什么提示都没有」——所以这里验：完成时**有 toast**；
+     * 浮层收着时完成 → 入口出现未读点，点开就清掉。
+     */
+    async 'sftp-transfer-notify'() {
+      window.__PREVIEW_SFTP_FILES = [
+        { name: 'small.env', isDir: false, size: 1536 * 1024, mtime: 1757300000000 },
+      ]
+      window.__PREVIEW_SLOW_DOWNLOAD = { total: 1536 * 1024, chunk: 96 * 1024, everyMs: 120 }
+      const startDownload = await openSftpForTransfer()
+      await startDownload(0)
+      await waitFor(() => qa('.tt_xferRow').length === 1, 5000)
+      // 在途时收起浮层：完成时用户看不到列表，只有「提醒」
+      q('.tt_xferEntry').click()
+      await waitFor(() => q('.tt_xferCard').hidden === true, 3000)
+      await waitFor(() => qa('.tt_xferRow[data-state=done]').length === 1, 20000)
+      await sleep(200)
+      const toasts = qa('.tt_toast').map((el) => el.textContent.trim())
+      const entryEl = q('.tt_xferEntry')
+      const hasUnread = entryEl !== null && entryEl.dataset.done !== undefined
+      entryEl.click()
+      await sleep(150)
+      const dotCleared = entryEl.dataset.done === undefined
+      const reopened = q('.tt_xferCard').hidden === false
+
+      window.__previewAssert = () => {
+        const problems = []
+        if (!toasts.some((text) => /已下载|Downloaded/.test(text))) problems.push('完成时没有 toast：' + JSON.stringify(toasts))
+        if (!toasts.some((text) => /small\.env/.test(text))) problems.push('toast 里没有文件名：' + JSON.stringify(toasts))
+        if (!hasUnread) problems.push('浮层收着完成时，入口没有未读点')
+        if (!dotCleared) problems.push('点开入口后未读点没清掉')
+        if (!reopened) problems.push('点入口没打开浮层')
+        return problems.length === 0 ? null : problems.join('；')
+      }
+      window.__previewAssert.data = { toasts, hasUnread, dotCleared }
     },
     /* 挂载位跟着标签切（0.18.4）
        复现：标签 A（prod-web-01）开 SFTP 文件浏览 → 切到标签 B（staging-db）→ 面板

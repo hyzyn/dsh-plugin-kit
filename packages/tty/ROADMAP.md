@@ -39,6 +39,10 @@
 > 不崩。**CI 上那条「跳过 W8」的临时处置已撤并验过**（windows 腿 W8a/W8b PASS、`12/12 PASS`，
 > 见该条目内的 2026-10-13 一节）。
 
+- **大文件下载（宿主直传）的 M3** —— M1（选路 + 落点 + 撞名编号 + 「保存到」行）与 M2（设置卡片
+  `downloadMode` / `downloadDir`、派生键 `downloadDirResolved`）已落，见 [§ 已完成](#已完成落点--门槛) 的
+  0.41.3 / 0.41.4。**仍缺**：`.part` 临时文件 + `offset` 续传（宿主 `openDownload` 已支持 offset）、
+  可选多读流并行、行上直接改这一次的目录。
 - **机器级资源的 profile 维度（D60）** —— 复制 profile 会把固定端口（webserver / 隧道
   `localPort`）一并拷走，且 tmux socket（`-L dsh-tty`）全 profile 共用。**2026-10-06 部分落地**：
   tmux socket 与运行时资产目录已按 profile 隔离（见 [§ 已完成](#已完成落点--门槛)）。
@@ -309,6 +313,155 @@ agent 工具的档位分类表（`tty_run` / `tty_send` / `tty_open` / `tunnel_s
 [docs/permission-tier-plan.md](../../docs/permission-tier-plan.md)，本文不复述。
 
 ## 已完成（落点 + 门槛）
+
+### 2026-12-01（0.41.6）：传输结束的提醒（用户反馈「下载完没有提醒吗」）
+
+**诉求**：`/api` 那边下完只有列表里那行变「完成」+ 状态行一句话；窗口最小化 / 切走回来时，
+没有任何主动提示（用户是在「失败」状态上发现这一点的）。
+
+**落点**：
+- **应用内 toast**：任何一笔传输进入 done / fail 都弹一条（`showToast`，4 秒自动消失）——
+  成功带落点（宿主直传时）、失败带文件名；
+- **系统通知**：只在页面**不可见**（`document.visibilityState === 'hidden'`）且已授权时补一条
+  （`new Notification`，`tag` 固定以合并多条），否则会与页面里的 toast 重复成噪音；
+- **入口未读点**：浮层收着时完成 → 头部传输按钮右上角一颗绿点（`[data-done]`），点开就清；
+- **通知权限**：在**用户手势**里问一次（点击 ⬇ / 上传时，`ensureNotifyPermission`）——
+  等到传输结束再问会被浏览器直接无视；关掉提醒时连问都不问；
+- 新配置 `notifyOnTransferDone`（默认 `true`）+ 设置卡片勾选（「传输完成后提醒」）+ i18n 中英。
+
+**门槛**：`test/config-roundtrip.test.ts` 新增 1 条（默认开 / 关掉 / 打开三档往返）；
+preview 场景 `sftp-transfer-notify`（完成时**有 toast 且带文件名**、浮层收着时入口出现未读点、
+点开后清掉）；全仓闸门 + i18n 全绿。
+
+### 2026-12-01（0.41.5）：修「大文件下到一半失败」与残留半截文件（用户现场）
+
+**现场**（用户截图 + 磁盘证据）：659 MB 的 `tcmls-service-onpremise.tar` 走宿主直传，行停
+「190 MB / 659 MB · 失败」，状态行 `下载失败（…）：No response from server`；他还把窗口最小化了一会儿。
+`~/Downloads` 里躺着 `tcmls-service-onpremise (1).tar`（**190 MB**，2026-12-01 09:29）——正是失败那一刻的残骸
+（`(1)` 是因为完整的 659 MB 同名文件已经在那儿了）。
+
+**根因（两个，都在宿主侧）**：
+1. **空闲回收掐断了在途传输**：`SFTP_IDLE_MS = 120_000` 的回收定时器只看 `lastUsed`，而 `lastUsed`
+   只在 `acquire()` 时刷新——一条下载只 acquire 一次、流要流好几分钟，于是**传输进行到 120s 后连接被
+   回收定时器关掉**，ssh2 抛 `No response from server`。最小化窗口只是让客户端轮询变稀（进度不动），
+   不是原因。
+2. **失败时不清半截本机文件**：`downloadToLocal` 只在 `signal.aborted`（用户取消）时删目标文件，
+   断线 / 服务端无响应的失败会留下一个**与真文件同名的残缺文件**——用户很可能把它当成下好的包。
+
+**落点**：
+- `src/sftp.ts`：`RuntimeConn` 增加 `active`（这条连接上活着的流数）+ `retain(spec)`（流建立时 +1、
+  流 `close` 时 -1 并把 `lastUsed` 重置到那一刻）；`openDownload` / `openUpload`（两处）都占住连接；
+  回收判据抽成 `isConnectionReapable({ now, lastUsed, active, idleMs })`——**`active > 0` 一律不回收**，
+  「空闲」的定义从「最近一次调用」改回「真的没事干」；
+- `downloadToLocal` 的 catch：**取消与失败都删掉半截本机文件**再抛（删除安全：目标要么是 unique 出的
+  新名字、要么本来就会被覆盖而截断）。
+
+**门槛**：`test/sftp.test.ts` 新增 4 条——判据（active 压过一切 / 空闲边界与可覆盖阈值）、
+「开着的下载流把 `active` 置 1、流关闭归 0」、以及「下载中途 `stream.emit('error')` → 任务 `error`
+且**目标文件不存在**」（夹具的假读流现在保留实例，才能模拟中途出错）；
+全仓闸门 + 真机复测（同一份 659 MB：跑过 150s 仍在传，取消后残骸被删）。
+
+### 2026-11-30（0.41.4）：下载通道落成设置项（M2）
+
+**诉求**：M1 把「大文件走宿主直传」做成默认行为，但用户没有开关、也改不了落点——真要在别的目录
+（比如外接盘）存就没办法。
+
+**落点**：
+- 宿主：`Config` 新增 `downloadMode`（`auto` / `browser`）与 `downloadDir`（覆盖，空 = 默认）——
+  schema / 构造 / `apply` / `normalizePatch` 四处同步；**`downloadDir` 校验成绝对路径**
+  （`~` 展开后判 `isAbsolute`，相对路径 400 点名），空串是「回到默认」这个真实意图而不是「不修改」；
+  快照里拆成两个键：`downloadDir`（原始覆盖，卡片编辑它）与 `downloadDirResolved`
+  （解析后的绝对路径，下载用；派生键写进客户端否定清单，否则整表保存会 400——D91 同族守卫当场验证）。
+- 客户端：设置卡片「SFTP 文件传输」段加「大文件下载通道」下拉与「下载保存目录」输入
+  （占位符显示宿主下发的默认路径），`downloadModeCache` 参与 `pickDownloadSink` 的选路。
+- 没有 `host` 这一档：远程托管的宿主上强制宿主直传 = 把文件写到服务器上，不该给这个按钮。
+
+**门槛**：`test/config-roundtrip.test.ts` 新增 5 条（默认 auto + 解析落点 / mode 与目录往返 /
+清空目录回默认 / 未知 mode 400 / 相对目录 400）；preview 场景 `settings-download`（两项控件存在、
+默认值正确、占位符是宿主下发的路径、改成 `browser` + `/tmp/preview-downloads` 后**保存 payload 里
+真的带着它们**且保存后不弹回）；全仓闸门 + i18n 全绿。
+
+### 2026-11-30（0.41.3）：大文件下载走宿主直传（借 Tabby 的「transfer + 平台 sink」分层）
+
+**诉求**：0.41.2 放开并发之后，用户连问两次「下载机制是否最优」「会不会占用过大」——答案是
+**机制本身不是最优**：单文件 ⬇ 只有 `fetch → chunks[] → Blob → <a download>` 一条路，内存 O(文件大小)，
+1 GB 上限与并发预算都只是补丁。对照 Tabby（`tabby-core/src/api/platform.ts` 的
+`FileDownload { write(buffer) }` + `PlatformService.startDownload`）：它的下载是**平台 sink**——
+Electron 端原生保存框 + `fs.open` 逐块写盘（内存 O(256KB)），Web 端同样是 Blob。
+
+**落点（M1）**：
+- 新纯模块 `client-src/download-plan.js`：`pickDownloadSink({ sizeBytes, hostLocal, mode, thresholdMb })`
+  —— `hostLocal` 由**宿主注入的 transport 基址**是否 loopback 判定（不看 `location.host`：桌面版页面
+  origin 是 `dsh-app://app`，D61 的教训）；≥ `HOST_DOWNLOAD_MIN_MB`（32）且本机宿主 → `host`，
+  远程宿主 / 未给大小 / 小文件 → `browser`。`joinLocalPath` 认 Windows 的 `\`；`savePathLabel` 出
+  省略后的显示文本 + 完整路径（给 title）；
+- 客户端：单窗体与双栏的 ⬇ 都按 sink 分流；`trackTransfer` 从双栏闭包提到模块级（状态行改为回调注入，
+  顺带支持 `onPath`）；传输行新增「保存到 …」一行（懒建，只有宿主直传才显示）；
+- 宿主：`SftpManager.uniqueLocalPath`（撞名 `name (1).ext`，`lstat` 判占用——悬空符号链接也算）+
+  `startTransfer(..., { unique })`；`/local-fs/transfer` 的 start 分支透传 `unique`；config 快照新增
+  `downloadDir`（`~/Downloads`，客户端不再猜宿主 home）。**没有新增路由、没有新增凭证面**——
+  复用的就是双栏 ⇦ 那条服务端直传（job 进度 / 取消 / 删半截文件都是同一份实现）。
+- 客户端的 `NON_CONFIG_KEYS` 否定清单补 `downloadDir`（派生字段，回提交会被宿主 400——D91 同族守卫当场抓到）。
+
+**门槛**：
+- `test/download-plan.test.ts`（13 条：loopback 四种写法、阈值边界、远程宿主、未知大小、显式模式、
+  Windows 路径、省略文案）；
+- `test/sftp.test.ts` 的 `uniqueLocalPath`（5 条：空目录 / 撞一次 / 连撞 / 无扩展名与点开头 /
+  悬空符号链接）；
+- preview：`sftp-download-host-sink`（600MB 条目 → 真的建宿主任务、行上落点正确、进度来自 job、
+  取消后任务 canceled + 行退场、**再下一次撞名自动 ` (1)`**）；`sftp-transfer-budget` 改成
+  **远程宿主**形态（页面与宿主不同机 → 回浏览器通道 → 1 GB 预算拦下第二笔），把「预算只管浏览器通道」
+  这条边界钉住；
+- 全仓闸门（typecheck / build / test 4344 / aggregate）+ i18n + readme-facts 全绿，`client.js` 已重建。
+
+### 2026-11-30（0.41.0）：文件传输改成「头部入口 + 浮层列表」
+
+**诉求**（用户两次反馈）：先把 0.11.0 状态行右侧那条细进度条换成参考样式的卡片（图标 + 文件名 +
+尺寸 / 速率 + 取消）；随后指出「可能会下载多个文件」，问是不是该放到面板头部「+」后面——一条细条
+既显示不了多笔传输，压在下方的卡片也会盖住文件列表行尾的操作。
+
+**落点**（`client-src/index.js` + `client-src/tty.css` + 新纯模块 `client-src/transfer-view.js`）：
+- **入口**：面板头部「+」之后一枚传输按钮（`transferCenter.entry`，面板重建时重挂、没有任务时
+  `hidden` 且不占位），进行中带强调色与「N 个进行中」的 title；
+- **浮层**：`position: fixed` 的「文件传输」卡片，位置由 JS 计算——默认贴按钮下方；SFTP 退回居中
+  对话框时改贴那张卡片的右上角（`z-index: 1450`，压过 `.tt_sshBackdrop` 的 1400）；
+- **一行一次传输**：方向图标 / 文件名 / 已传 / 总量 + 实时速率 / 发丝进度轨 / ✕；批量上传逐文件成行；
+- **下载记录保留（0.41.1，用户反馈）**：完成的行**不自动退场**——0.41.0 是留 4 秒后消失，用户原话
+  「这个下载记录可以保留」，那 4 秒等于没记录。改成只由 `TRANSFER_HISTORY_MAX`（30）封顶，超了先挤掉
+  最早的已完成行（在途的一行都不动）；取消（`dismiss`）仍然立刻退场——取消掉的传输不该进记录；
+- **点空白处 / Esc 折叠（0.41.1，用户反馈）**：document 上的 `pointerdown`（捕获阶段）先判落点是否在
+  浮层或入口内（客户端硬规矩 ③），否则收起；Esc 同样只收浮层并 `stopPropagation`，不顺手把终端面板
+  最小化（面板的 Esc 在冒泡阶段）。收起**只隐藏、不动记录**：头部入口还在，点一下记录原样回来；
+- **同时下载多个文件（0.41.2，用户反馈「现在不允许同时下载多个文件吗」）**：此前下载走 `runTask` /
+  `pane.runTask`，第一笔就把整张卡片置忙，第二笔直接被丢掉（列表长得像能排队，实际上只有一个能跑）。
+  改成下载**不占 busy 锁**（只在有上传 / 重命名 / 删除这类会动目标文件的操作时拒绝），并把
+  `makeTransferProgress` 从「一个 current」改成 **`begin()` 返回每根行自己的句柄**——否则第二笔会把
+  进度写进第一笔的行、取消也会掐错人。`sftpCancelHook` 随之变成「取消这一卡片全部在途任务」；
+- **并发预算（0.41.2，用户追问「这样会不会导致占用过大」）**：每个下载整份进内存，串行时峰值是一个
+  文件、并发后是各自之和——只留单文件上限等于没有保护。新增 `client-src/transfer-budget.js`（纯函数 +
+  8 条单测）：在途总字节（按 SFTP 列表里的 `entry.size` **开跑前**预留）不超过 `maxDownloadMb`
+  （0 = 不限，语义从「单文件上限」升格为「同时在途上限」，设置卡片 hint 已改写），在途笔数不超过
+  `TRANSFER_MAX_PARALLEL`（6，对齐浏览器同源连接上限）。被拦下的那一笔不建行，理由写在状态行；
+  `makeTransferProgress` 的 live 表从 Set 改成 Map（job → 预留字节）供算预算；
+- **取消语义不变**：行内 ✕ → 上传断 XHR / 下载 `AbortController` / 双栏向宿主 cancel；关窗体仍走
+  `sftpCancelHook`（0.41.0 从「按钮」改成「函数」，一个窗体一个在途任务）。批次上传「先登记取消、
+  再逐个 begin」的顺序由 `makeTransferProgress` 的 pendingCancel 兜住；
+- **值计算抽成纯模块**（客户端硬规矩 ②）：`rateSample`（EMA 平滑、时钟回拨 / 续传倒退不产生负速率）、
+  `transferPercent`（总量未知返回 null、超界夹取）、`transferSizeText`（0 字节写 `0 B`）；
+- **i18n**：`xfer.title` / `xfer.hide` / `xfer.running`（zh/en 各 3 条）。
+
+**门槛**：
+- `test/transfer-view.test.ts`（12 条：速率首采样 / 平滑 / 时钟回拨 / 倒退、百分比未知与超界、尺寸文案）；
+- preview 场景 4 条：`sftp-transfer`（在途时的形状 + 入口紧跟「+」+ 浮层在入口下方）、
+  `sftp-transfer-list`（一条完成 + 一条在途、完成行进度满格且不留 ✕、**过 4.5 秒记录仍在**、
+  点空白处折叠 / 入口可再摊开 / Esc 收浮层但不最小化面板）、`sftp-transfer-parallel`（两笔同时跑、
+  各有各的速率与 ✕、取消一笔另一笔照跑）、`sftp-transfer-budget`（两笔 600MB 在 1GB 上限下，
+  第二笔开跑前被拒 + 状态行说明原因）、`sftp-transfer-modal`
+  （退回居中弹窗时贴卡片右上角 + `elementFromPoint` 命中测试，防止被遮罩盖住「几何对、肉眼看不到」）、
+  `sftp-transfer-cancel`（行内 ✕ 与关窗体两条出口都真的停掉在途任务）；
+- 夹具补了**慢速下载**：mock-host 对 `/sftp/download` 回真实 `Response`（ReadableStream +
+  `content-length`，120ms 一块）并**响应 AbortSignal**——否则取消在夹具里永远取消不掉；
+- 全仓闸门（typecheck / build / test / aggregate）+ `client-lint` 全绿，`client.js` 已重建。
 
 ### 2026-11-27（0.40.0）：打开面板时的启动行为（`startup`：local / ask / 连接簿条目 → [issue #29](https://github.com/hyzyn/dsh-plugin-kit/issues/29)）
 

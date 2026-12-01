@@ -20,7 +20,7 @@ import { Client } from 'ssh2'
 import type { ReadStream, SFTPWrapper, WriteStream } from 'ssh2'
 import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir as fsMkdir, readdir as fsReaddir, rm as fsRm, stat as fsStat } from 'node:fs/promises'
+import { lstat as fsLstat, mkdir as fsMkdir, readdir as fsReaddir, rm as fsRm, stat as fsStat } from 'node:fs/promises'
 import { basename, dirname, join as pathJoin } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -31,6 +31,20 @@ import type { HostKeyStore, ProxyCommandDial, SshSpec } from './ssh.js'
 const SFTP_IDLE_MS = 120_000
 /** 扫描周期。 */
 const SFTP_SWEEP_MS = 30_000
+
+/**
+ * 这条连接现在能不能被空闲回收（导出仅供单测）。
+ *
+ * **判据是「连接上有没有活着的流」，不只是「上次 acquire 是多久以前」**——0.41.5 的用户现场
+ * 就是只看后者：一个 659 MB 的下载只 acquire 一次、流要流好几分钟，而 120s 的回收定时器
+ * 在传输中途把连接掐了，客户端看到的是「下载失败：No response from server」。
+ * 把 `active > 0` 当成不可回收，等于把「空闲」的定义从「最近一次调用」拉回到「真的没事干」。
+ */
+export function isConnectionReapable(input: { now: number; lastUsed: number; active: number; idleMs?: number }): boolean {
+  if (Number(input.active) > 0) return false
+  const idleMs = Number.isFinite(input.idleMs) ? Number(input.idleMs) : SFTP_IDLE_MS
+  return input.now - input.lastUsed > idleMs
+}
 
 /** 分片孤儿回收阈值：比这更老的 `.dsh-part-*` 视为崩溃残留，下次上传同目录时顺手清理。 */
 const STALE_PART_MS = 24 * 60 * 60 * 1000
@@ -188,6 +202,8 @@ interface RuntimeConn {
   proxy: ProxyCommandDial | null
   sftp: SFTPWrapper
   lastUsed: number
+  /** 这条连接上还活着的流数（下载 / 上传）。> 0 时回收定时器不许动它。 */
+  active: number
 }
 
 function signatureOf(spec: SshSpec): string {
@@ -386,6 +402,9 @@ export class SftpManager {
     const stream = options?.offset !== undefined && options.offset > 0
       ? sftp.createReadStream(target, { start: options.offset })
       : sftp.createReadStream(target)
+    // 在途期间占住连接：否则 120s 的回收定时器会在传输中途把它掐掉（0.41.5 用户现场）
+    const release = this.retain(spec)
+    stream.once('close', release)
     return { stream, size }
   }
 
@@ -403,6 +422,7 @@ export class SftpManager {
     const target = path.trim()
     if (append) {
       const stream = sftp.createWriteStream(target, { flags: 'a' })
+      stream.once('close', this.retain(spec))  // retain 先占住、返回值是关闭时的释放函数
       const done = this.streamDone(stream, () => {}, target)
       done.catch(() => {})
       return { stream, done, writePath: target }
@@ -413,6 +433,7 @@ export class SftpManager {
     // 新分片不受影响）；readdir/unlink 失败静默——清理是尽力而为。
     void this.reapStaleParts(sftp, target)
     const stream = sftp.createWriteStream(partPath, { flags: 'w' })
+    stream.once('close', this.retain(spec))
     const done = new Promise<void>((resolve, reject) => {
       let settled = false
       const dropPart = (): void => {
@@ -615,13 +636,16 @@ export class SftpManager {
     try {
       await this.pipeCounted(stream, createWriteStream(localPath), options)
     } catch (error) {
-      // 取消：pipeline 已收尾（本机写流随之关闭），此时删半截文件才安全
-      if (options?.signal?.aborted === true) {
-        await fsRm(localPath, { force: true }).catch(() => {
-          /* 半截文件清理是尽力而为 */
-        })
-        throw new TransferCanceledError()
-      }
+      /*
+       * 取消**与失败**都要删掉半截本机文件（0.41.5，用户现场）：此前只在取消时清，
+       * 断线 / 服务端无响应的失败会留下一个与真文件同名的残缺文件——用户很容易把它
+       * 当成下好的包（他截图里下一个同名文件直接变成了 `… (1).tar`，就是前一次的残骸）。
+       * 删除是安全的：下载目标要么是 unique 出的新名字，要么本来就要被覆盖（已被截断）。
+       */
+      await fsRm(localPath, { force: true }).catch(() => {
+        /* 半截文件清理是尽力而为 */
+      })
+      if (options?.signal?.aborted === true) throw new TransferCanceledError()
       throw new Error(`下载失败（${label}）: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
@@ -718,8 +742,36 @@ export class SftpManager {
     }
   }
 
+  /**
+   * 下载目标撞名时挑一个不覆盖已有文件的路径（0.41.3）：
+   * `name` 存在就试 `name (1)`、`name (2)`…，扩展名放在编号之后（`.env` 这类点开头不拆）。
+   * 100 次还撞就抛错——那说明目录里同名文件已经很可疑，不该继续加编号。
+   *
+   * 判「已存在」用 `lstat` 而不是 `stat`：**悬空的符号链接**也得算占用
+   * （`createWriteStream` 会顺着链接写到别处去）。
+   */
+  async uniqueLocalPath(target: string): Promise<string> {
+    const dir = dirname(target)
+    const name = basename(target)
+    const dot = name.lastIndexOf('.')
+    const stem = dot > 0 ? name.slice(0, dot) : name
+    const ext = dot > 0 ? name.slice(dot) : ''
+    for (let index = 0; index < 100; index += 1) {
+      const candidate = index === 0 ? target : pathJoin(dir, `${stem} (${String(index)})${ext}`)
+      const taken = await fsLstat(candidate).then(() => true).catch(() => false)
+      if (!taken) return candidate
+    }
+    throw new Error(`目标目录里同名文件太多，已停止: ${target}`)
+  }
+
   /** 开一个可取消的直传任务（路由 /transfer 的 start 分支）。 */
-  startTransfer(spec: SshSpec, direction: 'up' | 'down', localPath: string, remotePath: string): SftpTransferJob {
+  startTransfer(
+    spec: SshSpec,
+    direction: 'up' | 'down',
+    localPath: string,
+    remotePath: string,
+    options?: { unique?: boolean },
+  ): SftpTransferJob {
     const job: SftpTransferJob = {
       id: randomUUID(),
       direction,
@@ -732,7 +784,7 @@ export class SftpManager {
     }
     const controller = new AbortController()
     this.jobs.set(job.id, { job, cancel: () => controller.abort() })
-    const options: SftpTransferOptions = {
+    const transferOptions: SftpTransferOptions = {
       signal: controller.signal,
       onFile: (name) => {
         job.current = name
@@ -743,9 +795,12 @@ export class SftpManager {
     }
     void (async () => {
       try {
-        job.total = await this.estimateBytes(spec, direction, localPath, remotePath, options)
-        if (direction === 'up') await this.uploadFromLocal(spec, localPath, remotePath, options)
-        else await this.downloadToLocal(spec, remotePath, localPath, options)
+        if (options?.unique === true && direction === 'down') {
+          job.localPath = await this.uniqueLocalPath(localPath)
+        }
+        job.total = await this.estimateBytes(spec, direction, job.localPath, remotePath, transferOptions)
+        if (direction === 'up') await this.uploadFromLocal(spec, localPath, remotePath, transferOptions)
+        else await this.downloadToLocal(spec, remotePath, job.localPath, transferOptions)
         job.state = 'done'
       } catch (error) {
         job.state = controller.signal.aborted ? 'canceled' : 'error'
@@ -858,7 +913,7 @@ export class SftpManager {
       throw error
     }
     this.logger.info(`[dsh-tty] sftp ${target} 就绪`)
-    const rt: RuntimeConn = { spec, signature, conn, bastion, proxy, sftp, lastUsed: Date.now() }
+    const rt: RuntimeConn = { spec, signature, conn, bastion, proxy, sftp, lastUsed: Date.now(), active: 0 }
     this.conns.set(signature, rt)
     return sftp
   }
@@ -868,14 +923,32 @@ export class SftpManager {
     this.sweeper = setInterval(() => {
       const now = Date.now()
       for (const [signature, rt] of [...this.conns.entries()]) {
-        if (now - rt.lastUsed > SFTP_IDLE_MS) {
-          this.logger.info(`[dsh-tty] sftp ${sshTarget(rt.spec)} 空闲回收`)
-          this.conns.delete(signature)
-          this.close(rt)
-        }
+        // 在途传输占着这条连接：它不是「空闲」，不管 lastUsed 多旧都不许回收（0.41.5）
+        if (!isConnectionReapable({ now, lastUsed: rt.lastUsed, active: rt.active })) continue
+        this.logger.info(`[dsh-tty] sftp ${sshTarget(rt.spec)} 空闲回收`)
+        this.conns.delete(signature)
+        this.close(rt)
       }
     }, SFTP_SWEEP_MS)
     this.sweeper.unref?.()
+  }
+
+  /**
+   * 登记「这条连接被一条流占用」，返回流关闭时要调的释放函数（0.41.5）。
+   * 返回值幂等：'close' / 'error' 各来一次也不会把计数减成负的。
+   */
+  private retain(spec: SshSpec): () => void {
+    const rt = this.conns.get(signatureOf(spec))
+    if (rt === undefined) return () => {}
+    rt.active += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      rt.active = Math.max(0, rt.active - 1)
+      // 流刚结束：把空闲计时从这一刻重新算，避免「收尾后立刻被回收」
+      rt.lastUsed = Date.now()
+    }
   }
 
   private close(rt: RuntimeConn): void {

@@ -129,6 +129,15 @@ export interface Config {
     endOnPageClose?: boolean;
     /** SFTP 传输限制（0 = 不限）。 */
     sftpLimits?: Partial<SftpLimits>;
+    /**
+     * 下载通道策略（0.41.4）：`auto`（默认，按体积与本机判定）/ `browser`（强制走浏览器 Blob）。
+     * 没有 `host` 一档：远程托管的宿主上强制宿主直传等于把文件写到服务器上，不该给这个按钮。
+     */
+    downloadMode?: 'auto' | 'browser';
+    /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`。必须是绝对路径。 */
+    downloadDir?: string;
+    /** 传输完成后提醒（0.41.6，默认开）：应用内始终有轻提示，系统通知只在页面不可见时补一条。 */
+    notifyOnTransferDone?: boolean;
     /** 服务器状态条（0.17.0）：是否采集并推送会话资源指标（CPU/内存/磁盘/uptime/TCP/网速/温度）。默认开。 */
     statsEnabled?: boolean;
     /**
@@ -189,6 +198,11 @@ export interface SftpLimits {
  * `applyPatch` 热应用（见 @hyzyn/dsh-kit 的 settingsEntryScope）。
  */
 export declare const Config: z;
+/**
+ * 下载落点的最终绝对路径（0.41.4）：用户覆盖优先，空则宿主默认 `~/Downloads`。
+ * 导出给单测；`expandHome` 让「~/Downloads」这种写法也能落成绝对路径。
+ */
+export declare function resolveDownloadDir(override: string | undefined): string;
 /**
  * 会话退出后的**只读保留策略**（D77）。
  *
@@ -526,6 +540,12 @@ declare class LiveConfig {
     persistSessions: string[];
     /** SFTP 传输限制（客户端浏览器侧执行）。 */
     sftpLimits: Required<SftpLimits>;
+    /** 下载通道策略（0.41.4）：auto = 按体积与本机判定；browser = 强制浏览器 Blob。 */
+    downloadMode: 'auto' | 'browser';
+    /** 下载默认落点覆盖（0.41.4）：空串 = 宿主默认 `~/Downloads`（见 resolveDownloadDir）。 */
+    downloadDir: string;
+    /** 传输完成提醒（0.41.6）：默认开。 */
+    notifyOnTransferDone: boolean;
     /** 允许 ProxyCommand（本机命令执行）：默认关（见 Config.allowProxyCommand）。 */
     allowProxyCommand: boolean;
     constructor(init: {
@@ -542,6 +562,9 @@ declare class LiveConfig {
         endOnPageClose?: boolean;
         statsEnabled?: boolean;
         sftpLimits?: Partial<SftpLimits>;
+        downloadMode?: 'auto' | 'browser';
+        downloadDir?: string;
+        notifyOnTransferDone?: boolean;
         allowProxyCommand?: boolean;
         persistSessions?: string[];
         assistEnabled?: boolean;
@@ -569,6 +592,9 @@ declare class LiveConfig {
         endOnPageClose: boolean;
         statsEnabled: boolean;
         sftpLimits?: Partial<SftpLimits>;
+        downloadMode: 'auto' | 'browser';
+        downloadDir: string;
+        notifyOnTransferDone: boolean;
         allowProxyCommand: boolean;
         persistSessions: string[];
         assistEnabled: boolean;
