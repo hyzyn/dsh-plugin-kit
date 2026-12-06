@@ -247,6 +247,303 @@ window.__ModuleLoader__.load({
       return Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : value
     }
 
+    /* ------------------------------------------------------------------ *
+     * 功能页：可下钻的「功能树」
+     *
+     * 用户原话（2026-12-06）：「打开功能界面后，显示的是这个项目的总功能，分别是
+     * 小程序、服务器、数据库、后台程序。我点击小程序后，就会显示小程序里的功能，
+     * 有通讯、界面显示，点击通讯后分为服务器通讯与设备通讯。像这样的，而不是一行
+     * 一行我看不懂的路径。」
+     *
+     * 所以这一页不是「按几个横切类别列符号」，而是**模块 → 功能域 → 子功能 → 文件**
+     * 的下钻。判定全部是规则（特征文件 + 目录 + 文件名），不调模型——交接文档里用户
+     * 拍板过「功能页由插件规则统计，不是 AI 生成」。
+     *
+     * 设计上有一条硬边界：**第三方库和一次性脚本必须先摘出去**。眼疗仪实测 1726 个
+     * 文件里 1382 个是 miniprogram_npm / ST 的 Drivers / FreeRTOS，不收起来的话
+     * 「通讯」这一类会被厂商库塞满，树就没法看了。
+     * ------------------------------------------------------------------ */
+
+    /**
+     * 旁支类别：从「这个项目有哪些功能」的视角看，这些不是功能。
+     *
+     * 判定**按顺序**（见 `sideKindOf`），顺序本身是决策：
+     * - `backup` 最先：备份目录里的测试文件也算备份，不该让它们污染「测试」统计；
+     * - `ide` 次之：`.idea/workspace.xml` 是 IDE 缓存，不是配置也不是功能；
+     * - `thirdParty` 在 `tests` 之前：`node_modules/**\/test/**` 是别人的测试。
+     */
+    const SIDE_RE = {
+      // `\.?backup`：`.backup/` 也曾被漏掉（实测 default-workspace 有 358 个文件躺在
+      // `.backup/` 里，被当成业务模块，占全部业务文件的 1/3）
+      backup: /(^|\/)(\.?backup)[-_0-9a-z.]*\//i,
+      ide: /(^|\/)(\.idea|\.vscode|\.git|\.gradle|\.settings|\.cache|\.next|\.nuxt|\.tmp)\//i,
+      thirdParty: /(^|\/)(node_modules|miniprogram_npm|bower_components|jspm_packages|vendor|third[_-]?party|Drivers|FreeRTOS|\.pnpm|dist|build|out)\//,
+      // 顶层的临时/分析/产物目录：`_box_analysis`、`_s1test`、`asar-out`…
+      // 只认**顶层**（`^`）：`packages/_internal/` 里可能是真业务，不能一刀切。
+      scratch: /^(?:_[^/]+|asar-out|out|obj|target|release|coverage)\//i,
+      // 顶层的隐藏目录（`.graphflow`、`.cache`）。`.idea/.vscode/.git` 已被上面的 ide 规则
+      // 先捕获，这里只兜「认不出来的隐藏目录」。
+      hiddenDir: /^\.[^/]+\//,
+      scripts: /^(scripts|tools)\//,
+      tests: /(^|\/)(__tests__|test|tests|spec|specs|UTest)\/|(test|spec)\.[a-z]+$|_test\.[a-z]+$|\.test\.[a-z]+$/i,
+      docs: /(^|\/)(docs?|documentation)\//i,
+      assets: /\.(png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|mp3|mp4|wav|avi|zip|gz|7z|pdf)$/i,
+      config: /\.(xml|json|yml|yaml|toml|ini|properties|conf|md|txt|ioc|ld|dict)$/i,
+      tooling: /(^|\/)(eslint|prettier|babel|tsconfig|jsconfig|vite|rollup|webpack|postcss|tailwind|jest|vitest|playwright)\.config\.[a-z]+$|(^|\/)\.(eslintrc|prettierrc|babelrc|editorconfig)(\.[a-z]+)?$/i,
+    }
+
+    const SIDE_KINDS = ['thirdParty', 'tests', 'scripts', 'docs', 'assets', 'config', 'backup', 'scratch']
+
+    /** 单个路径 → 旁支类别；是业务代码就返回 undefined。 */
+    function sideKindOf(path) {
+      const value = String(path ?? '')
+      if (value === '') return 'config'
+      if (SIDE_RE.backup.test(value)) return 'backup'
+      if (SIDE_RE.ide.test(value)) return 'config'
+      if (SIDE_RE.thirdParty.test(value)) return 'thirdParty'
+      if (SIDE_RE.scratch.test(value)) return 'scratch'
+      if (SIDE_RE.hiddenDir.test(value)) return 'scratch'
+      // 工具链配置（eslint / vite / tsconfig…）是工程脚手架，不是功能代码
+      if (SIDE_RE.tooling.test(value)) return 'config'
+      if (SIDE_RE.scripts.test(value)) return 'scripts'
+      if (SIDE_RE.tests.test(value)) return 'tests'
+      if (SIDE_RE.docs.test(value)) return 'docs'
+      if (SIDE_RE.assets.test(value)) return 'assets'
+      if (SIDE_RE.config.test(value)) return 'config'
+      return undefined
+    }
+
+    /**
+     * 「容器目录」：单仓库项目常见的 `src/` `packages/` 这类，它本身不是模块，
+     * 需要再下钻一层才看得见模块（`src/api`、`src/ui`、`packages/foo`）。
+     *
+     * 不把它们下钻的话，`src/a.js` 和 `src/b/c.js` 会全挤进一个叫 `src` 的模块。
+     */
+    const CONTAINER_DIRS = new Set([
+      'src', 'source', 'lib', 'libs', 'packages', 'apps', 'modules', 'services',
+      'components', 'includes', 'internal', 'pkg', 'cmd',
+    ])
+    // 注意：**不要**把 `app` / `main` / `code` 这类放进来。它们太常见了，`app/utils/x.js`
+    // 这种路径一被当容器，模块就碎成 `app/utils`、`app/pages/index`——实测踩过，
+    // 结果是「小程序」模块找不到了。
+
+    /**
+     * 模块类型：决定图标与默认显示名（文案在 i18n 的 `summary.module.<kind>`）。
+     *
+     * 判定看**特征文件**而不是目录名——`bust-app-master`、`bustionTJ2-new` 这类目录
+     * 名对人不说明任何事，但 `miniprogram_npm/` + `app.js` 能确定是小程序，
+     * `pom.xml` + `src/main/java` 能确定是 Java 服务端。
+     */
+    function moduleKindOf(paths) {
+      const has = (re) => paths.some((p) => re.test(p))
+      if (has(/(^|\/)app\.json$/i) || has(/(^|\/)miniprogram_npm\//) || (has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//))) {
+        return 'miniapp'
+      }
+      if (has(/(^|\/)pom\.xml$/) || has(/(^|\/)build\.gradle(\.kts)?$/) || has(/(^|\/)src\/main\/java\//)) {
+        return 'server'
+      }
+      // 固件：单看 CMakeLists.txt 不够——眼疗仪是 Keil/MDK 工程，没有 CMakeLists.txt，
+      // 但 `APP/` + `Drivers/`（ST HAL）+ `FreeRTOS/` + `Core/` 的组合只会是嵌入式固件。
+      if (
+        (has(/(^|\/)(Core|APP|Middleware)\//) && has(/(^|\/)(Drivers|FreeRTOS|Board|Libraries|CMSIS)\//))
+        || has(/(^|\/)(stm32|gd32|nrf5?|cmsis)[^/]*\.(h|c)$/i)
+      ) {
+        return 'firmware'
+      }
+      // 一堆 .c/.h 且没有 C++ 特征：多半是嵌入式固件（demo 里 `src/firmware/` 就是这种，
+      // 没有 Drivers/FreeRTOS 可供识别——厂商库被折叠后看不见，只能看代码构成）。
+      const cFiles = paths.filter((p) => /\.(c|h|s)$/i.test(p)).length
+      const cppFiles = paths.filter((p) => /\.(cpp|cc|cxx|hpp)$/i.test(p)).length
+      if (cFiles >= 3 && cppFiles === 0 && cFiles / Math.max(1, paths.length) > 0.6) {
+        return 'firmware'
+      }
+      if (has(/\.(pro|pri|ui|qrc)$/i) || has(/(^|\/)mainwindow\.(cpp|h)$/i)) {
+        return 'desktop'
+      }
+      if (has(/\.sql$/i) || has(/(^|\/)migrations?\//i)) {
+        return 'database'
+      }
+      if (has(/(^|\/)package\.json$/)) return 'library'
+      return 'other'
+    }
+
+    /**
+     * 每个模块类型的功能域规则。`group` 是功能域，`sub` 是可选子功能，
+     * 规则**按顺序**匹配——第一条命中为准，所以越具体的放越前。
+     *
+     * 为什么按目录而不是按文件名：文件名里的 `service` 会把 `ServiceException.java`
+     * 误判成「数据存储」（实测踩过），而 `/service/` 目录名几乎不会错。
+     */
+    const FEATURE_SPEC = {
+      miniapp: [
+        { group: 'comm', sub: 'deviceComm', re: /(ble|bluetooth|handshake|deviceprotocol|firmwaretask|wifiscan|wifiprefs|ota)/i },
+        { group: 'comm', sub: 'serverComm', re: /(^|\/)(api|apis)\/|http|apihost|trendfetch|request/i },
+        { group: 'ui', re: /(^|\/)(pages|components|ec-canvas|canvas|views?)\/|chart|render/i },
+        { group: 'storage', re: /(trendstore|globaldata|wifiremember|storage|store|database)/i },
+        { group: 'config', re: /(^|\/)app\.js$|(^|\/)config\/|(^|\/)utils\/(tool|logger|helper)/i },
+      ],
+      server: [
+        { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
+        { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
+        { group: 'storage', re: /(^|\/)(dao|domain|entity|entities|repository|mapper|service)\//i },
+        { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule)\//i },
+        { group: 'ota', re: /(^|\/)ota\//i },
+        { group: 'entry', re: /(^|\/)[A-Z][A-Za-z0-9]*Application\.java$|(^|\/)main\.java$/ },
+        { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants)\//i },
+      ],
+      firmware: [
+        { group: 'comm', sub: 'deviceComm', re: /(^|\/)(comm|protocol|net|usart|uart|can|ble|wifi|mqtt)/i },
+        { group: 'business', re: /(^|\/)(APP|app|tasks?|logic)\// },
+        { group: 'middleware', re: /(^|\/)Middleware\//i },
+        { group: 'boot', re: /(^|\/)(Core|core)\// },
+        { group: 'ui', re: /(^|\/)(ui|display|screen|lcd|oled|gui)\//i },
+        { group: 'storage', re: /(^|\/)(storage|flash|fs|eeprom|nvm)\//i },
+        { group: 'tests', re: /(^|\/)UTest\//i },
+      ],
+      desktop: [
+        { group: 'entry', re: /(^|\/)main\.(cpp|c|cc)$/i },
+        { group: 'comm', sub: 'serverComm', re: /(client|net|socket|http|mqtt|tcp)/i },
+        { group: 'ui', re: /(mainwindow|dialog|widget|view|form|panel)/i },
+        { group: 'storage', re: /(db|store|config|settings|pref)/i },
+      ],
+      database: [
+        { group: 'schema', re: /(^|\/)(migrations?|schema|tables?)\//i },
+      ],
+      library: [],
+      other: [],
+    }
+
+    /** 某条路径 → 规则命中；没命中返回 undefined（前端归到「其他」）。 */
+    function featureRuleOf(kind, path) {
+      const rules = FEATURE_SPEC[kind] ?? []
+      return rules.find((rule) => rule.re.test(String(path)))
+    }
+
+    /**
+     * 一个路径属于哪个模块。
+     *
+     * 规则按**顶层目录逐个**判断，而不是「整个项目只有一个顶层目录时才下钻」：
+     * `src/firmware/x.c` 与 `miniapp/pages/index.js` 并列时，前者该是 `src/firmware`，
+     * 后者该是 `miniapp`——一旦按全局判断，`src/` 会被整块当成一个模块，firmware
+     * 就被埋进「其他」里了（实测踩过）。
+     */
+    function moduleRootOf(path) {
+      const parts = String(path).split('/')
+      if (parts.length <= 1) return ''
+      const first = parts[0]
+      if (CONTAINER_DIRS.has(first.toLowerCase()) && parts.length > 2) {
+        return parts.slice(0, 2).join('/')
+      }
+      return first
+    }
+
+    /**
+     * 文件列表 → 功能树。纯函数，不碰网络。
+     *
+     * 返回：
+     * ```
+     * {
+     *   modules: [{ root, kind, files, nodes, groups: [{ key, files, nodes, subs: [{ key, files, nodes, items: [{ path, nodes }] }] }] }],
+     *   side: { thirdParty, tests, scripts, docs, config, backup },
+     *   total,       // 业务文件数
+     * }
+     * ```
+     * `items` 有上限（每个子功能最多 40 个文件）：功能页只看「有哪些文件」，
+     * 不列全部——真实项目一个功能域可能有几百个文件。
+     */
+    function buildFunctionTree(files) {
+      const list = Array.isArray(files) ? files : []
+      const side = { thirdParty: 0, tests: 0, scripts: 0, docs: 0, assets: 0, config: 0, backup: 0, scratch: 0 }
+      const business = []
+      const allPaths = []
+      for (const file of list) {
+        const path = String(file?.path ?? '')
+        if (path === '') continue
+        allPaths.push(path)
+        const kind = sideKindOf(path)
+        if (kind !== undefined) { side[kind] += 1; continue }
+        business.push({ path, nodes: Number(file?.nodeCount) || 0 })
+      }
+
+      const groups = new Map()
+      for (const item of business) {
+        const root = moduleRootOf(item.path)
+        const arr = groups.get(root) ?? []
+        arr.push(item)
+        groups.set(root, arr)
+      }
+
+      const roots = [...groups.keys()]
+      const modules = []
+      for (const [root, items] of groups) {
+        /*
+         * 模块类型要拿**全部**路径判（含第三方）：固件正是靠 Drivers/FreeRTOS 认出来的。
+         *
+         * 但要**排除更深模块的路径**：容器目录会让浅模块与深模块并存（`src/index.js`
+         * 归 `src`，`src/api/a.js` 归 `src/api`），不排除的话 `src` 的类型判定会被
+         * `src/api/` 里的 pom.xml / Drivers 污染，一个文件的小模块会显示成「服务端」。
+         */
+        const deeper = roots.filter((other) => other !== root && root !== '' && other.startsWith(root + '/'))
+        const scope = root === ''
+          ? allPaths.filter((p) => !p.includes('/'))
+          : allPaths.filter((p) => p.startsWith(root + '/') && !deeper.some((d) => p.startsWith(d + '/')))
+        const kind = moduleKindOf(scope)
+        modules.push({
+          root,
+          kind,
+          files: items.length,
+          nodes: items.reduce((sum, item) => sum + item.nodes, 0),
+          groups: buildGroupTree(kind, items),
+        })
+      }
+      modules.sort((a, b) => b.files - a.files)
+      return { modules, side, total: business.length }
+    }
+
+    const ITEMS_PER_SUB = 40
+
+    function buildGroupTree(kind, items) {
+      const buckets = new Map()
+      for (const item of items) {
+        const rule = featureRuleOf(kind, item.path)
+        const groupKey = rule === undefined ? 'other' : rule.group
+        const subKey = rule?.sub ?? ''
+        const bySub = buckets.get(groupKey) ?? new Map()
+        const arr = bySub.get(subKey) ?? []
+        arr.push(item)
+        bySub.set(subKey, arr)
+        buckets.set(groupKey, bySub)
+      }
+
+      const out = []
+      for (const [key, bySub] of buckets) {
+        const subs = []
+        for (const [subKey, arr] of bySub) {
+          subs.push({
+            key: subKey,
+            files: arr.length,
+            nodes: arr.reduce((sum, item) => sum + item.nodes, 0),
+            items: [...arr].sort((a, b) => b.nodes - a.nodes).slice(0, ITEMS_PER_SUB),
+          })
+        }
+        // 子功能多的排前面，同数量按文件数
+        subs.sort((a, b) => b.files - a.files)
+        out.push({
+          key,
+          files: subs.reduce((sum, sub) => sum + sub.files, 0),
+          nodes: subs.reduce((sum, sub) => sum + sub.nodes, 0),
+          subs,
+        })
+      }
+      // 「其他」永远最后；其余按文件数降序
+      out.sort((a, b) => {
+        if (a.key === 'other') return 1
+        if (b.key === 'other') return -1
+        return b.files - a.files
+      })
+      return out
+    }
+
     const React = require('react')
     const { jsx, jsxs } = require('react/jsx-runtime')
 
@@ -476,6 +773,194 @@ window.__ModuleLoader__.load({
       'msg.reportCopied': '诊断包已复制到剪贴板。',
       'msg.copyUnavailable': '自动复制不可用（{error}）：诊断包已展开在下方，手动全选复制即可。',
       'error.noClipboard': '当前环境没有 navigator.clipboard（非安全上下文？）',
+      // —— PS1「项目汇总」：左栏项目名单 + 右栏六页签 ——
+      'summary.title': '项目汇总',
+      'summary.search': '搜索项目',
+      'summary.empty': '还没有登记任何项目。在任意项目里用过 codegraph 之后，它会自动出现在这里。',
+      'summary.loading': '正在读取项目列表…',
+      'summary.loadFailed': '读取项目列表失败：{error}',
+      'summary.indexed': '已索引',
+      'summary.notIndexed': '未索引',
+      'summary.selectHint': '从左侧选一个项目，这里会显示它的全部信息。',
+      'summary.settings': '全局设置',
+      'summary.tabOverview': '概览',
+      'summary.tabStructure': '结构',
+      'summary.tabFeatures': '功能',
+      'summary.tabComposition': '构成',
+      'summary.tabQuery': '查询',
+      'summary.tabMaintenance': '维护',
+      'summary.files': '文件',
+      'summary.definitions': '定义',
+      'summary.relations': '关系',
+      'summary.whatIsThis': '这个项目在做什么',
+      'summary.whatTemplate': '这个项目有 {files} 个文件、{defs} 个代码定义，它们之间有 {rels} 条调用与引用关系，主要由 {langs} 写成。',
+      'summary.regenerate': '重新生成描述',
+      'summary.summaryMeta': '更新于 {time} · 由 {model} 生成',
+      'summary.summaryPending': '还没有 AI 描述：这个项目下次有改动时会自动生成，也可以点「重新生成描述」。',
+      'summary.summaryRunning': '正在生成…',
+      'summary.processes': '进程情况',
+      'summary.processesCount': '这个项目当前有 {n} 个 MCP 子进程在运行',
+      'summary.processesNone': '这个项目当前没有常驻进程',
+      'summary.processesHint': '关闭后，这些会话会立即失去 codegraph 工具；下次会话重新打开时会按当时的规则自动挂回来。',
+      'summary.closeProcesses': '关闭进程',
+      'summary.closeConfirm': '确定关闭这 {n} 个进程？',
+      'summary.closeYes': '确认关闭',
+      'summary.closeNo': '取消',
+      'summary.closeDone': '已关闭 {n} 个进程',
+      'summary.mountAt': '{time} 挂载',
+      'summary.closeOne': '关闭',
+      'summary.closeOneConfirm': '确定关闭这个进程？',
+      'summary.confirm': '确定',
+      'summary.cancel': '取消',
+      'summary.edit': '编辑',
+      'summary.save': '保存',
+      'summary.clear': '清除',
+      'summary.manualTag': '手动编辑',
+      'summary.rename': '项目名称',
+      'summary.renameHint': '留空保存 = 恢复目录名。只改显示名，不影响索引、路径与会话匹配。',
+      'summary.resetName': '恢复目录名',
+      'summary.savedOk': '已保存',
+      // —— 结构页 ——
+      'summary.structure.tree': '树',
+      'summary.structure.heat': '热力',
+      'summary.structure.loading': '正在读取文件结构…',
+      'summary.structure.loadFailed': '读取文件结构失败：{error}',
+      'summary.structure.empty': '这个项目没有可展示的文件',
+      'summary.structure.files': '{n} 个文件',
+      'summary.structure.root': '顶层',
+      'summary.structure.note': '按索引里的文件路径聚合，只统计代码文件，不含 node_modules 等排除项。',
+      // —— 功能树 ——
+      'summary.features.loading': '正在归集功能…',
+      'summary.tree.empty': '这个项目没有可归类的业务代码',
+      'summary.tree.noProject': '先在左边选一个项目',
+      'summary.tree.allModules': '全部模块',
+      'summary.tree.rootDir': '项目根目录',
+      'summary.tree.note': '按特征文件、目录和文件名推断，不是 AI 生成。第三方库、测试与脚本默认折叠，不参与功能统计。',
+      'summary.tree.counts': '{files} 个文件 · {nodes} 个定义',
+      'summary.tree.fileCount': '{n} 个文件',
+      'summary.tree.defCount': '{n} 个定义',
+      'summary.tree.fileListHead': '{n} 个文件（列出前 {shown} 个，按定义数排序）',
+      'summary.tree.side': '已折叠：第三方 {third} · 测试 {tests} · 脚本 {scripts} · 文档 {docs} · 资源 {assets} · 配置 {config} · 备份 {backup} · 临时与产物 {scratch}',
+      // 模块类型
+      'summary.module.miniapp': '小程序',
+      'summary.module.server': '服务端',
+      'summary.module.firmware': '设备固件',
+      'summary.module.desktop': '后台程序',
+      'summary.module.database': '数据库',
+      'summary.module.library': '代码库',
+      'summary.module.other': '其他',
+      // 功能域
+      'summary.group.comm': '通讯',
+      'summary.group.ui': '界面显示',
+      'summary.group.storage': '数据存储',
+      'summary.group.api': '对外接口',
+      'summary.group.task': '后台任务',
+      'summary.group.ota': 'OTA 升级',
+      'summary.group.config': '公共与配置',
+      'summary.group.business': '业务逻辑',
+      'summary.group.middleware': '中间件与协议',
+      'summary.group.boot': '启动与主循环',
+      'summary.group.entry': '程序入口',
+      'summary.group.schema': '表结构',
+      'summary.group.tests': '单元测试',
+      'summary.group.other': '其他',
+      // 子功能
+      'summary.sub.deviceComm': '设备通讯',
+      'summary.sub.serverComm': '服务器通讯',
+      'summary.sub.mqttComm': 'MQTT 接入',
+      // —— 构成页 ——
+      'summary.composition.kinds': '符号类型',
+      'summary.composition.hot': '定义最多的文件',
+      'summary.composition.loading': '正在统计…',
+      'summary.composition.empty': '没有可统计的数据',
+      'summary.composition.units': '{n} 个',
+      // —— 查询页 ——
+      'summary.query.byName': '搜索符号',
+      'summary.query.byText': '自然语言探索',
+      'summary.query.placeholder': '符号名，例如 parseFrame',
+      'summary.query.explorePlaceholder': '一句话，例如「串口帧解析的入口在哪」',
+      'summary.query.searching': '搜索中…',
+      'summary.query.empty': '没有匹配结果',
+      'summary.query.hint': '搜到结果后点一行可以看它被谁调用。',
+      'summary.query.exploreFailed': '探索失败：{error}',
+      'summary.query.callers': '被谁调用',
+      'summary.query.callersLoading': '正在查调用方…',
+      'summary.query.noCallers': '没有调用方记录',
+      // —— 维护页 ——
+      'summary.maintenance.loading': '正在读取索引状态…',
+      'summary.maintenance.failed': '读取失败：{error}',
+      'summary.maintenance.sync': '同步',
+      'summary.maintenance.reindex': '重建索引',
+      'summary.maintenance.unlock': '清理锁',
+      'summary.maintenance.uninit': '删除索引',
+      'summary.maintenance.running': '执行中…',
+      'summary.maintenance.done': '完成',
+      'summary.maintenance.noop': '执行完成（没有变化）',
+      'summary.maintenance.error': '失败：{error}',
+      'summary.maintenance.confirmUninit': '确定删除这个项目的索引？删除后要重新建索引才能用。',
+      'summary.maintenance.raw': '原始 JSON',
+      'summary.maintenance.hideRaw': '收起原始 JSON',
+      'summary.maintenance.danger': '以下操作会改变索引，重建可能耗时数分钟。',
+      'summary.structure.languagesShort': '语言',
+      'summary.maintenance.pending': '待同步',
+      'summary.maintenance.parseErrors': '解析失败',
+      'summary.maintenance.state': '索引状态',
+      'summary.maintenance.lastIndexed': '上次索引',
+      'summary.languages': '语言构成',
+      'summary.health': '健康状态',
+      'summary.healthGood': '索引完好',
+      'summary.healthPending': '有 {n} 个文件待同步',
+      'summary.healthParseErrors': '有 {n} 个文件解析失败',
+      'summary.healthIncomplete': '索引状态为「{state}」，建议重建',
+      'summary.healthUnindexed': '尚未建立索引',
+      'summary.indexedAt': '上次索引：{time}',
+      'summary.placeholder': '这一页还在建设中。当前版本先做完了「概览」，其余五页会按同样的数据源逐步补上。',
+      'summary.note': '数字来自 codegraph 索引，按文件与符号统计得到，不是 AI 生成的判断。',
+      // —— 全局设置页 ——
+      'summary.settingsTitle': '全局设置',
+      'summary.settingsHint': '下面这些设置对所有项目生效，不跟着左栏选中的项目变。',
+      'summary.backToProject': '返回项目',
+      'summary.defaultProject': '默认项目',
+      'summary.defaultProjectHint': 'MCP 托管用的目录。跟随关闭、或当前会话目录没有索引时，回落到这里。',
+      'summary.setDefault': '把当前项目设为默认',
+      'summary.defaultSet': '已设为默认项目',
+      'summary.agentSection': 'Agent 集成',
+      'summary.checkFollow': '跟随当前项目',
+      'summary.checkFollowHint': '会话切到已索引项目时，MCP 托管行的目录自动对齐它；会话目录没有索引时回落到默认项目。',
+      'summary.checkAnnounce': '向 agent 公告能力',
+      'summary.checkAnnounceHint': '注入一段说明，告诉模型本机有 Codegraph 这套代码图谱能力。',
+      'summary.checkGuidance': '注入使用指引',
+      'summary.checkGuidanceHint': '注入 CodeGraph 使用指引：何时优先用它、失败时怎么兜底。',
+      'summary.checkPerAgent': 'per-agent MCP 隔离',
+      'summary.checkPerAgentHint': '每个 agent 一个独立 MCP 进程，多项目并行时不再共享目录。',
+      'summary.maxProcs': 'MCP 常驻子进程上限',
+      'summary.maxProcsHint': '常驻几个 MCP 子进程。填 0 = 按需：不常驻，工具每次调用临时启动、用完退出（空闲占 0 进程，单次调用慢约 1 秒）。调小只影响之后的挂载，已在跑的进程不会被强杀。',
+      'summary.maxProcsRecommend': '你的电脑：{cpu} 核 / 可用 {mem} GB → 推荐最多 {rec} 个（默认 {def} 个）。',
+      'summary.maxProcsEffective': '当前生效：{n} 个',
+      'summary.maxProcsOnDemand': '当前：按需模式，不常驻进程',
+      'summary.idleRecycle': '空闲回收时间（分钟）',
+      'summary.idleRecycleHint': '超过这么久没用到 codegraph 工具，就释放该会话的 MCP 进程。下次在那个会话里发消息时按当时的规则自动重挂——但那条消息里模型可能还看不到工具，下一条才恢复。填 0 关闭回收，最低 30 分钟。',
+      'summary.idleRecycleValue': '当前：{n} 分钟',
+      'summary.runtimeSection': '运行状况',
+      'summary.cliOk': 'codegraph CLI 可用',
+      'summary.cliBad': 'codegraph CLI 不可用',
+      'summary.cliProbeAt': '上次探测：{time}',
+      'summary.reprobe': '重新探测',
+      'summary.probing': '探测中…',
+      'summary.probeDone': '已重新探测',
+      'summary.adoption': '采纳率',
+      'summary.adoptionHint': '模型在「探索类调用」里选择 codegraph 的比例。只统计本次宿主运行。',
+      'summary.adoptionValue': '{rate}（{used} / {total}）',
+      'summary.adoptionNone': '本次运行还没有探索类调用',
+      'summary.diagnose': '生成诊断包',
+      'summary.diagnoseHide': '收起诊断包',
+      'summary.saveFailed': '保存失败：{error}',
+      'summary.saved': '已保存',
+      'summary.visibilitySection': '项目可见性',
+      'summary.visibilityHint': '取消勾选的项目不出现在左栏名单里；注册记录和它的索引都不动，随时可以勾回来。',
+      'summary.visibilitySummary': '{total} 个项目，其中 {hidden} 个已隐藏',
+      'summary.backToSettings': '返回设置',
+      'summary.hideProject': '从左栏隐藏',
     }
     const I18N_EN = {
       'card.desc': 'Code graph: index status, symbol search, callers/callees/impact, one-click sync/index.',
@@ -683,6 +1168,194 @@ window.__ModuleLoader__.load({
       'msg.reportCopied': 'Diagnostic bundle copied to the clipboard.',
       'msg.copyUnavailable': 'Auto-copy is unavailable ({error}): the diagnostic bundle is expanded below — select it all and copy manually.',
       'error.noClipboard': 'This environment has no navigator.clipboard (insecure context?)',
+      // —— PS1 "Project summary": project rail + six tabs ——
+      'summary.title': 'Projects',
+      'summary.search': 'Search projects',
+      'summary.empty': 'No projects registered yet. Any project that has used codegraph shows up here automatically.',
+      'summary.loading': 'Reading the project list…',
+      'summary.loadFailed': 'Could not read the project list: {error}',
+      'summary.indexed': 'Indexed',
+      'summary.notIndexed': 'Not indexed',
+      'summary.selectHint': 'Pick a project on the left to see everything about it here.',
+      'summary.settings': 'Global settings',
+      'summary.tabOverview': 'Overview',
+      'summary.tabStructure': 'Structure',
+      'summary.tabFeatures': 'Features',
+      'summary.tabComposition': 'Composition',
+      'summary.tabQuery': 'Query',
+      'summary.tabMaintenance': 'Maintenance',
+      'summary.files': 'Files',
+      'summary.definitions': 'Definitions',
+      'summary.relations': 'Relations',
+      'summary.whatIsThis': 'What this project does',
+      'summary.whatTemplate': 'This project has {files} files and {defs} code definitions, connected by {rels} call and reference relations, mostly written in {langs}.',
+      'summary.regenerate': 'Regenerate description',
+      'summary.summaryMeta': 'Updated {time} · generated by {model}',
+      'summary.summaryPending': 'No AI description yet: it is generated automatically the next time this project changes, or press “Regenerate description”.',
+      'summary.summaryRunning': 'Generating…',
+      'summary.processes': 'Processes',
+      'summary.processesCount': '{n} MCP subprocesses are running for this project',
+      'summary.processesNone': 'No resident process for this project',
+      'summary.processesHint': 'Closing them takes the codegraph tools away from those sessions immediately; the next time a session opens, they are mounted again under the rules in force then.',
+      'summary.closeProcesses': 'Close processes',
+      'summary.closeConfirm': 'Close these {n} processes?',
+      'summary.closeYes': 'Close them',
+      'summary.closeNo': 'Cancel',
+      'summary.closeDone': 'Closed {n} processes',
+      'summary.mountAt': 'mounted {time}',
+      'summary.closeOne': 'Close',
+      'summary.closeOneConfirm': 'Close this process?',
+      'summary.confirm': 'Close it',
+      'summary.cancel': 'Cancel',
+      'summary.edit': 'Edit',
+      'summary.save': 'Save',
+      'summary.clear': 'Clear',
+      'summary.manualTag': 'edited by hand',
+      'summary.rename': 'Project name',
+      'summary.renameHint': 'Save an empty name to fall back to the directory name. Display only — index, path and session matching are unaffected.',
+      'summary.resetName': 'Use directory name',
+      'summary.savedOk': 'Saved',
+      // —— Structure tab ——
+      'summary.structure.tree': 'Tree',
+      'summary.structure.heat': 'Heat',
+      'summary.structure.loading': 'Reading the file structure…',
+      'summary.structure.loadFailed': 'Could not read the file structure: {error}',
+      'summary.structure.empty': 'No files to show for this project',
+      'summary.structure.files': '{n} files',
+      'summary.structure.root': 'top level',
+      'summary.structure.note': 'Aggregated from indexed file paths; code files only, excluded directories omitted.',
+      // —— Function tree ——
+      'summary.features.loading': 'Grouping features…',
+      'summary.tree.empty': 'No business code to classify in this project',
+      'summary.tree.noProject': 'Pick a project on the left first',
+      'summary.tree.allModules': 'All modules',
+      'summary.tree.rootDir': 'project root',
+      'summary.tree.note': 'Inferred from marker files, directories and file names — not AI generated. Third-party code, tests and scripts are folded and excluded from feature counts.',
+      'summary.tree.counts': '{files} files · {nodes} definitions',
+      'summary.tree.fileCount': '{n} files',
+      'summary.tree.defCount': '{n} definitions',
+      'summary.tree.fileListHead': '{n} files (first {shown} listed, sorted by definitions)',
+      'summary.tree.side': 'Folded: third-party {third} · tests {tests} · scripts {scripts} · docs {docs} · assets {assets} · config {config} · backups {backup} · scratch {scratch}',
+      // Module kinds
+      'summary.module.miniapp': 'Mini program',
+      'summary.module.server': 'Server',
+      'summary.module.firmware': 'Device firmware',
+      'summary.module.desktop': 'Desktop app',
+      'summary.module.database': 'Database',
+      'summary.module.library': 'Library',
+      'summary.module.other': 'Other',
+      // Feature groups
+      'summary.group.comm': 'Communication',
+      'summary.group.ui': 'Interface',
+      'summary.group.storage': 'Data storage',
+      'summary.group.api': 'External API',
+      'summary.group.task': 'Background jobs',
+      'summary.group.ota': 'OTA update',
+      'summary.group.config': 'Shared & config',
+      'summary.group.business': 'Business logic',
+      'summary.group.middleware': 'Middleware & protocol',
+      'summary.group.boot': 'Startup & main loop',
+      'summary.group.entry': 'Entry point',
+      'summary.group.schema': 'Schema',
+      'summary.group.tests': 'Unit tests',
+      'summary.group.other': 'Other',
+      // Sub-features
+      'summary.sub.deviceComm': 'Device comms',
+      'summary.sub.serverComm': 'Server comms',
+      'summary.sub.mqttComm': 'MQTT intake',
+      // —— Composition tab ——
+      'summary.composition.kinds': 'Symbol kinds',
+      'summary.composition.hot': 'Files with the most definitions',
+      'summary.composition.loading': 'Counting…',
+      'summary.composition.empty': 'Nothing to count',
+      'summary.composition.units': '{n}',
+      // —— Query tab ——
+      'summary.query.byName': 'Search symbols',
+      'summary.query.byText': 'Natural-language explore',
+      'summary.query.placeholder': 'Symbol name, e.g. parseFrame',
+      'summary.query.explorePlaceholder': 'One sentence, e.g. “where does the serial frame parser start”',
+      'summary.query.searching': 'Searching…',
+      'summary.query.empty': 'No matches',
+      'summary.query.hint': 'Click a row to see who calls it.',
+      'summary.query.exploreFailed': 'Explore failed: {error}',
+      'summary.query.callers': 'Called by',
+      'summary.query.callersLoading': 'Looking up callers…',
+      'summary.query.noCallers': 'No caller records',
+      // —— Maintenance tab ——
+      'summary.maintenance.loading': 'Reading index status…',
+      'summary.maintenance.failed': 'Could not read: {error}',
+      'summary.maintenance.sync': 'Sync',
+      'summary.maintenance.reindex': 'Rebuild index',
+      'summary.maintenance.unlock': 'Clear lock',
+      'summary.maintenance.uninit': 'Delete index',
+      'summary.maintenance.running': 'Running…',
+      'summary.maintenance.done': 'Done',
+      'summary.maintenance.noop': 'Finished (no changes)',
+      'summary.maintenance.error': 'Failed: {error}',
+      'summary.maintenance.confirmUninit': 'Delete this project’s index? It must be rebuilt before codegraph works again.',
+      'summary.maintenance.raw': 'Raw JSON',
+      'summary.maintenance.hideRaw': 'Hide raw JSON',
+      'summary.maintenance.danger': 'These actions change the index; a rebuild can take minutes.',
+      'summary.structure.languagesShort': 'Languages',
+      'summary.maintenance.pending': 'Pending',
+      'summary.maintenance.parseErrors': 'Parse errors',
+      'summary.maintenance.state': 'Index state',
+      'summary.maintenance.lastIndexed': 'Last indexed',
+      'summary.languages': 'Languages',
+      'summary.health': 'Health',
+      'summary.healthGood': 'Index is healthy',
+      'summary.healthPending': '{n} files pending sync',
+      'summary.healthParseErrors': '{n} files failed to parse',
+      'summary.healthIncomplete': 'Index state is "{state}" — a rebuild is recommended',
+      'summary.healthUnindexed': 'No index built yet',
+      'summary.indexedAt': 'Last indexed: {time}',
+      'summary.placeholder': 'This tab is still under construction. The current build finishes "Overview"; the other five follow the same data sources.',
+      'summary.note': 'Numbers come from the codegraph index, counted over files and symbols — not an AI judgement.',
+      // —— Global settings page ——
+      'summary.settingsTitle': 'Global settings',
+      'summary.settingsHint': 'These settings apply to every project; they do not follow the project selected on the left.',
+      'summary.backToProject': 'Back to project',
+      'summary.defaultProject': 'Default project',
+      'summary.defaultProjectHint': 'The directory the MCP managed row uses. It is the fallback when following is off, or when the session directory has no index.',
+      'summary.setDefault': 'Set the current project as default',
+      'summary.defaultSet': 'Default project updated',
+      'summary.agentSection': 'Agent integration',
+      'summary.checkFollow': 'Follow the current project',
+      'summary.checkFollowHint': 'When a session switches to an indexed project, the MCP managed row aligns its directory with it; a session directory without an index falls back to the default project.',
+      'summary.checkAnnounce': 'Announce capabilities to the agent',
+      'summary.checkAnnounceHint': 'Injects a short note telling the model this machine has Codegraph.',
+      'summary.checkGuidance': 'Inject usage guidance',
+      'summary.checkGuidanceHint': 'Injects the CodeGraph usage guidance: when to prefer it and how to fall back when it fails.',
+      'summary.checkPerAgent': 'per-agent MCP isolation',
+      'summary.checkPerAgentHint': 'One separate MCP process per agent, so parallel projects no longer share a directory.',
+      'summary.maxProcs': 'Max resident MCP processes',
+      'summary.maxProcsHint': 'How many MCP subprocesses stay resident. 0 = on demand: nothing stays resident, the tool starts per call and exits afterwards (zero idle processes, about 1 second slower per call). Lowering it only affects future mounts — running processes are not killed.',
+      'summary.maxProcsRecommend': 'Your machine: {cpu} cores / {mem} GB free → up to {rec} recommended ({def} by default).',
+      'summary.maxProcsEffective': 'Effective now: {n}',
+      'summary.maxProcsOnDemand': 'On demand: nothing stays resident',
+      'summary.idleRecycle': 'Idle recycle (minutes)',
+      'summary.idleRecycleHint': 'When the codegraph tools have not been used for this long, the session’s MCP process is released. It is mounted again the next time that session sends a message, under the rules in force then — that message may still not see the tools; the following one will. 0 disables recycling; minimum 30.',
+      'summary.idleRecycleValue': 'Current: {n} minutes',
+      'summary.runtimeSection': 'Runtime',
+      'summary.cliOk': 'codegraph CLI is available',
+      'summary.cliBad': 'codegraph CLI is unavailable',
+      'summary.cliProbeAt': 'Last probe: {time}',
+      'summary.reprobe': 'Reprobe',
+      'summary.probing': 'Probing…',
+      'summary.probeDone': 'Probe finished',
+      'summary.adoption': 'Adoption',
+      'summary.adoptionHint': 'How often the model picks codegraph among exploratory calls. Counted for this host run only.',
+      'summary.adoptionValue': '{rate} ({used} / {total})',
+      'summary.adoptionNone': 'No exploratory calls yet in this run',
+      'summary.diagnose': 'Build diagnostic bundle',
+      'summary.diagnoseHide': 'Hide the diagnostic bundle',
+      'summary.saveFailed': 'Save failed: {error}',
+      'summary.saved': 'Saved',
+      'summary.visibilitySection': 'Project visibility',
+      'summary.visibilityHint': 'Unchecked projects do not appear in the left rail; the registry entry and its index are untouched, and you can check them back at any time.',
+      'summary.visibilitySummary': '{total} projects, {hidden} hidden',
+      'summary.backToSettings': 'Back to settings',
+      'summary.hideProject': 'Hide from the left rail',
     }
     /* ==== dsh-i18n:end ==== */
 
@@ -914,6 +1587,149 @@ window.__ModuleLoader__.load({
       '.cg_tabOn{color:var(--dsw-alias-label-primary);font-weight:600;border-bottom-color:var(--dsw-alias-state-business-primary)}',
       // 面板给个内边距，让内容与页签栏分开；min-height 避免空态时整块塌成一条线。
       '.cg_tabPanel{padding-top:2px;min-height:20px}',
+      // ============ PS1「项目汇总」：两栏布局 ============
+      // 左栏 260px 固定 + 右栏自适应。整页在 `main` 槽里占满，高度交给宿主，内部自滚动。
+      '.cgs_root{display:flex;align-items:stretch;height:100%;min-height:0;color:var(--dsw-alias-label-primary);font-family:var(--dsw-font-family);box-sizing:border-box}',
+      '.cgs_rail{flex:none;width:260px;display:flex;flex-direction:column;gap:10px;padding:14px 12px;border-right:.5px solid var(--dsw-alias-border-l1);box-sizing:border-box;min-width:0}',
+      '.cgs_railTitle{margin:0;font-size:13px;line-height:20px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      // 搜索框走宿主输入档：显式 height + token 圆角（否则与同排控件上下沿差 2px）。
+      '.cgs_search{width:100%;height:30px;box-sizing:border-box;padding:0 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
+      '.cgs_search:focus{border-color:var(--dsw-alias-state-business-primary)}',
+      '.cgs_list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:2px}',
+      '.cgs_item{display:flex;align-items:center;gap:2px;width:100%;box-sizing:border-box;color:var(--dsw-alias-label-primary);background:0 0;border:.5px solid transparent;border-radius:var(--dsw-radius-sm);overflow:hidden}',
+      '.cgs_item:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.cgs_itemOn{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-state-business-primary)}',
+      '.cgs_itemText{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}',
+      '.cgs_itemName{font-size:13px;line-height:20px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.cgs_itemPath{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code)}',
+      // 状态圆点：正圆必须与 corner-shape 成对，否则宿主超椭圆会把它拉变形。
+      '.cgs_dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-label-dimmed)}',
+      '.cgs_dotOn{background:var(--dsw-alias-state-business-primary)}',
+      '.cgs_main{flex:1;min-width:0;display:flex;flex-direction:column;gap:14px;padding:16px 18px;box-sizing:border-box;overflow-y:auto}',
+      '.cgs_head{display:flex;flex-direction:column;gap:3px;min-width:0}',
+      '.cgs_headRow{display:flex;align-items:center;gap:8px;min-width:0}',
+      '.cgs_headTitle{margin:0;font-size:16px;line-height:24px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.cgs_headPath{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);font-family:var(--ds-font-family-code);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.cgs_tabs{display:flex;align-items:center;gap:2px;flex-wrap:wrap;border-bottom:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_tab{color:var(--dsw-alias-label-secondary);background:0 0;border:0;border-bottom:2px solid transparent;padding:5px 10px;font-size:12.5px;line-height:18px;font-family:inherit;cursor:pointer;white-space:nowrap}',
+      '.cgs_tab:hover{color:var(--dsw-alias-label-primary)}',
+      '.cgs_tabOn{color:var(--dsw-alias-label-primary);font-weight:600;border-bottom-color:var(--dsw-alias-state-business-primary)}',
+      // 三个大数字：字号上限受官方排版档位约束（20→28 是最大一档），靠字重与主题色拉开层级。
+      '.cgs_metrics{display:flex;gap:12px;flex-wrap:wrap}',
+      '.cgs_metric{flex:1;min-width:130px;display:flex;flex-direction:column;gap:2px;padding:14px 16px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg)}',
+      '.cgs_metricValue{font-size:20px;line-height:28px;font-weight:600;color:var(--dsw-alias-state-business-primary);font-family:var(--dsw-font-family-brand);font-variant-numeric:tabular-nums}',
+      '.cgs_metricLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_section{display:flex;flex-direction:column;gap:6px;padding:12px 14px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg)}',
+      '.cgs_sectionTitle{margin:0;font-size:13px;line-height:20px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
+      '.cgs_text{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}',
+      '.cgs_muted{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.cgs_chip{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;corner-shape:round;font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_empty{padding:20px 4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_foot{display:flex;align-items:center;gap:8px;padding-top:8px;border-top:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_footBtn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;box-sizing:border-box;color:var(--dsw-alias-label-secondary);background:0 0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);font-size:12px;line-height:18px;font-family:inherit;cursor:pointer}',
+      '.cgs_footBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
+      '.cgs_badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;corner-shape:round;font-size:11px;line-height:16px;font-weight:600;color:var(--dsw-alias-label-dimmed);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_badgeOn{color:var(--dsw-alias-state-business-primary)}',
+      // 数字入场：只动透明度与位移，尊重「减少动态效果」。
+      '@keyframes cgs_rise{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}',
+      '.cgs_rise{animation:cgs_rise .22s ease-out both}',
+      '@media (prefers-reduced-motion:reduce){.cgs_rise{animation:none}}',
+      // ---- 全局设置页 ----
+      '.cgs_settingRow{display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-top:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_settingRow:first-child{border-top:0;padding-top:0}',
+      // 数字设置行：标签与输入框同一行（输入框紧跟标签），说明文字在下面整行铺开。
+      // 不用 .cgs_settingRow 那一套——它的文本区是 flex:1，会把输入框推到最右边。
+      '.cgs_numberRow{display:flex;flex-direction:column;gap:3px;padding:8px 0;border-top:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_settingHead{display:flex;align-items:center;gap:10px;min-width:0}',
+      // 改名输入框在 flex 行里要能被压缩，否则 100% 宽会把按钮挤出去。
+      '.cgs_settingHead .cgs_search{width:auto;flex:1;min-width:140px}',
+      '.cgs_numberRow .cgs_numInput{margin-left:2px}',
+      // 宿主 Checkbox 的配方：16×16 + 选中态走中性 brand（不是强调蓝）。
+      // 类名必须含 "checkbox"：client-lint 检查十四按「选择器里出现 checkbox」识别复选框规则，
+      // 叫 .cgs_checkInput 会被判成「这个复选框没有任何 accent-color 规则管到它」。
+      '.cgs_checkboxInput{flex:none;width:16px;height:16px;margin:2px 0 0;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}',
+      '.cgs_checkText{display:flex;flex-direction:column;gap:1px;min-width:0;cursor:pointer}',
+      '.cgs_checkLabel{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.cgs_checkHint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_kv{display:flex;align-items:baseline;gap:8px;font-size:12px;line-height:18px;min-width:0}',
+      '.cgs_kvKey{flex:none;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_kvValue{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-primary)}',
+      '.cgs_pre{max-height:260px;overflow:auto;margin:0;padding:10px 12px;font-size:11px;line-height:16px;font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);white-space:pre-wrap;word-break:break-all}',
+      '.cgs_msgOk{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-business-primary)}',
+      '.cgs_msgErr{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary)}',
+      // 行内隐藏按钮：默认透明，悬停或键盘聚焦时出现（不抢走「点这一行切换项目」的主操作）。
+      '.cgs_itemMain{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:8px 10px;background:0 0;border:0;color:inherit;font-family:inherit;text-align:left;cursor:pointer}',
+      '.cgs_itemHide{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:var(--dsw-radius-xs);cursor:pointer;opacity:0}',
+      '.cgs_item:hover .cgs_itemHide,.cgs_itemHide:focus-visible{opacity:1}',
+      '.cgs_itemHide:hover{color:var(--dsw-alias-label-primary)}',
+      '.cgs_visList{display:flex;flex-direction:column}',
+      // 进程明细：会话名 + 工作目录 + 挂载时刻，一行一个。
+      '.cgs_agentList{display:flex;flex-direction:column;gap:2px;margin-top:2px}',
+      '.cgs_agentRow{display:flex;align-items:baseline;gap:8px;min-width:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_agentName{flex:none;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--dsw-alias-label-secondary)}',
+      '.cgs_agentPath{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code)}',
+      '.cgs_agentTime{flex:none;white-space:nowrap}',
+      '.cgs_agentActions{flex:none;display:flex;align-items:center;gap:6px}',
+      '.cgs_agentBtn{flex:none;height:20px;padding:0 7px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);background:0 0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-xs);font-family:inherit;cursor:pointer}',
+      '.cgs_agentBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
+      // ---- 结构页 ----
+      '.cgs_dirRow{display:flex;align-items:center;gap:10px;padding:4px 0;font-size:12px;line-height:18px}',
+      '.cgs_dirName{flex:none;width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-primary)}',
+      '.cgs_bar{flex:1;height:6px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-layer-2);overflow:hidden}',
+      '.cgs_barFill{height:100%;background:var(--dsw-alias-state-business-primary);border-radius:999px;corner-shape:round}',
+      '.cgs_dirMeta{flex:none;width:130px;text-align:right;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;white-space:nowrap}',
+      // ---- 功能页 ----
+      '.cgs_featureGrid{display:flex;flex-wrap:wrap;gap:10px}',
+      '.cgs_featureCard{flex:1 1 190px;min-width:170px;padding:10px 12px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md)}',
+      // ---- 构成页 ----
+      '.cgs_kindRow{display:flex;align-items:center;gap:8px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}',
+      '.cgs_kindName{flex:none;width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code)}',
+      // ---- 查询页 ----
+      '.cgs_hit{display:flex;align-items:baseline;gap:8px;width:100%;box-sizing:border-box;padding:6px 8px;text-align:left;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:0 0;border:0;border-bottom:.5px solid var(--dsw-alias-border-l1);font-family:inherit;cursor:pointer}',
+      '.cgs_hit:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.cgs_hitName{flex:none;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}',
+      '.cgs_hitPath{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-tertiary);font-family:var(--ds-font-family-code)}',
+      '.cgs_hitKind{flex:none;color:var(--dsw-alias-label-dimmed);font-size:11px;line-height:16px}',
+      // 子页入口行：整行可点，右侧一个「>」。
+      '.cgs_entry{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;box-sizing:border-box;text-align:left;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);font-family:inherit;cursor:pointer}',
+      '.cgs_entry:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.cgs_entryText{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}',
+      '.cgs_entryTitle{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.cgs_entryHint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_entryArrow{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}',
+      // 数字输入走宿主输入档：显式 height + token 圆角。
+      '.cgs_numInput{flex:none;width:76px;height:30px;box-sizing:border-box;padding:0 8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
+      '.cgs_numInput:focus{border-color:var(--dsw-alias-state-business-primary)}',
+      '.cgs_textarea{width:100%;box-sizing:border-box;padding:8px 10px;min-height:60px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit;resize:vertical}',
+      '.cgs_rowTop{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}',
+      // ---- 功能树（模块 → 功能域 → 子功能 → 文件）----
+      '.cgs_treeRoot{display:flex;flex-direction:column;gap:10px}',
+      '.cgs_crumbs{display:flex;align-items:center;flex-wrap:wrap;gap:2px}',
+      '.cgs_crumb{padding:3px 6px;margin:0;border:0;background:0 0;font-family:inherit;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);border-radius:var(--dsw-radius-xs);cursor:pointer}',
+      '.cgs_crumb:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.cgs_crumb:disabled{color:var(--dsw-alias-label-primary);font-weight:500;cursor:default}',
+      '.cgs_crumb:disabled:hover{background:0 0}',
+      '.cgs_crumbs .cgs_crumb+.cgs_crumb:before{content:"";display:inline-block;width:4px;height:4px;margin-right:2px;border-top:1px solid var(--dsw-alias-label-dimmed);border-right:1px solid var(--dsw-alias-label-dimmed);transform:rotate(45deg);opacity:.6}',
+      '.cgs_treeGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;align-items:start}',
+      // 卡片是按钮（整张可点进下一层），所以按钮族的 reset 要自己写全
+      '.cgs_treeCard{display:flex;flex-direction:column;gap:2px;width:100%;min-width:0;box-sizing:border-box;padding:12px 14px;text-align:left;font-family:inherit;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);cursor:pointer;transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease}',
+      '.cgs_treeCard:hover{transform:translateY(-2px);border-color:var(--dsw-alias-state-business-primary);box-shadow:0 6px 16px -10px var(--dsw-alias-state-business-primary)}',
+      '.cgs_treeIcon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;margin-bottom:4px;border-radius:var(--dsw-radius-sm);color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-bg-layer-3)}',
+      // 模块层给图标一点区分度（一眼看出这是「硬件」还是「网页」）
+      '.cgs_treeIconModule{color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-1)}',
+      '.cgs_treeName{font-size:13px;line-height:20px;font-weight:500}',
+      '.cgs_treePath{font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--dsw-alias-label-dimmed);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.cgs_treeMeta{margin-top:2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}',
+      '.cgs_treeHint{margin-top:2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.cgs_treeFiles{display:flex;flex-direction:column}',
+      '.cgs_treeFileHead{margin-bottom:4px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_treeFileRow{display:flex;align-items:baseline;gap:10px;padding:5px 2px;border-bottom:.5px solid var(--dsw-alias-border-l1)}',
+      '.cgs_treeFileName{flex:none;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code);font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}',
+      '.cgs_treeFileWhere{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code);font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_treeFileNodes{flex:none;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}',
+      '.cgs_treeSide{margin:2px 0 0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-dimmed)}',
+      '@media (prefers-reduced-motion:reduce){.cgs_treeCard{transition:none}.cgs_treeCard:hover{transform:none}}',
     ].join('\n')
 
     // CG08/CG37：样式引用计数。同一次挂载会把这张卡片注册进多个插槽（0.1.6 上
@@ -2700,6 +3516,2043 @@ window.__ModuleLoader__.load({
       '@hyzyn/dsh-all#codegraph',
     ]
 
+    /* ================================ 项目汇总（PS1） ================================ */
+
+    /**
+     * 「项目汇总」面板的槽 id。
+     *
+     * 两处注册**必须用同一个字符串**：侧栏图标（`sidebar.panellist` 的 `id`）与主区页面
+     * （keyed `main` 槽的 `key`）靠它配对——宿主按 id 把侧栏按钮派发到 main 槽，对不上
+     * 就是「点得动、但右栏什么都不出现」。
+     */
+    const SUMMARY_PANEL_ID = 'codegraph-summary'
+
+    /**
+     * 六个页签。`label` 写成 getter 而不是直接 `t(...)`：模块级常量在加载时求值会把语言
+     * 冻住（`installI18n` 要等 apply 才跑，切语言也不会重算）。
+     */
+    const SUMMARY_TABS = [
+      { key: 'overview', label: () => t('summary.tabOverview') },
+      { key: 'structure', label: () => t('summary.tabStructure') },
+      { key: 'features', label: () => t('summary.tabFeatures') },
+      { key: 'composition', label: () => t('summary.tabComposition') },
+      { key: 'query', label: () => t('summary.tabQuery') },
+      { key: 'maintenance', label: () => t('summary.tabMaintenance') },
+    ]
+
+    /** 把任意 catch 到的东西变成一行可读文案。 */
+    const summaryErrorText = (error) => (error instanceof Error ? error.message : String(error))
+
+    /** 侧栏图标：四宫格（「一堆项目」的语义，比列表图标更像汇总）。 */
+    function SummaryPanelIcon(props) {
+      const size = typeof props?.size === 'number' ? props.size : 20
+      return jsx('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': 1.8,
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        'aria-hidden': 'true',
+        children: [
+          jsx('rect', { x: 3.5, y: 3.5, width: 7, height: 7, rx: 1.5 }, 'a'),
+          jsx('rect', { x: 13.5, y: 3.5, width: 7, height: 7, rx: 1.5 }, 'b'),
+          jsx('rect', { x: 3.5, y: 13.5, width: 7, height: 7, rx: 1.5 }, 'c'),
+          jsx('rect', { x: 13.5, y: 13.5, width: 7, height: 7, rx: 1.5 }, 'd'),
+        ],
+      })
+    }
+
+    /**
+     * 数字入场计数：0 → 目标值。
+     *
+     * 只在「没有要求减少动效」时跑，否则直接给终值——CSS 那边
+     * `@media (prefers-reduced-motion)` 关掉了位移动画，两处口径必须一致，
+     * 不能一个停、一个还在数。
+     */
+    function useCountUp(target, enabled) {
+      const [value, setValue] = React.useState(enabled ? 0 : target)
+      React.useEffect(() => {
+        const reduce = typeof window !== 'undefined'
+          && typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        if (!enabled || reduce || typeof requestAnimationFrame !== 'function') {
+          setValue(target)
+          return undefined
+        }
+        let frame = 0
+        const start = Date.now()
+        const duration = 420
+        const step = () => {
+          const progress = Math.min(1, (Date.now() - start) / duration)
+          // easeOutCubic：末段减速，收尾不突兀
+          const eased = 1 - Math.pow(1 - progress, 3)
+          setValue(Math.round(target * eased))
+          if (progress < 1) frame = requestAnimationFrame(step)
+        }
+        frame = requestAnimationFrame(step)
+        return () => cancelAnimationFrame(frame)
+      }, [target, enabled])
+      return value
+    }
+
+    /** 一个带入场计数的大数字。 */
+    function SummaryMetric(props) {
+      const shown = useCountUp(props.value, true)
+      return jsxs('div', {
+        className: 'cgs_metric cgs_rise',
+        children: [
+          jsx('div', { className: 'cgs_metricValue', children: fmtNum(shown) }),
+          jsx('div', { className: 'cgs_metricLabel', children: props.label }),
+        ],
+      })
+    }
+
+    /** 「小标题 + 内容」的块。 */
+    const summarySection = (title, body, key) => jsxs('section', {
+      className: 'cgs_section',
+      children: [
+        jsx('h3', { className: 'cgs_sectionTitle', children: title }),
+        body,
+      ],
+    }, key)
+
+    /**
+     * 概览页：三个大数字 + 「这个项目在做什么」+ 语言构成 + 健康状态。
+     *
+     * 全部数据来自 `/status`（codegraph CLI 的 `status --json`），**不读 git、不读会话、
+     * 不调 AI**——本期只做「把已有数据渲染出来」。措辞是固定句式而不是生成内容：页面
+     * 底部那行 `summary.note` 明确写了它不是 AI 判断。
+     */
+    function summaryOverview(detailState, project, actions) {
+      if (detailState.kind === 'idle' || detailState.kind === 'loading') {
+        return jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
+      }
+      if (detailState.kind === 'failed') {
+        return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: detailState.error }) })
+      }
+      const status = detailState.status ?? {}
+      const pending = status.pendingChanges && typeof status.pendingChanges === 'object' ? status.pendingChanges : {}
+      const languages = Array.isArray(status.languages) ? status.languages : []
+      const pendingAdded = Number(pending.added ?? 0) + Number(pending.modified ?? 0)
+      // `filesWithParseErrors` 在 `status --json` 里属于 **index 子对象**（与 state /
+      // pendingRefs 同层），不是顶层。读顶层会永远拿 undefined → NaN → 这条提示等于不存在
+      // （用眼疗仪项目实测撞出来的）。顶层那份留作兼容：老 CLI 版本可能平铺。
+      const parseErrors = Number(
+        (status.index && status.index.filesWithParseErrors)
+        ?? status.filesWithParseErrors
+        ?? 0,
+      )
+      const indexStateValue = typeof status.index?.state === 'string' ? status.index.state : ''
+      // 索引「完整」与「没建过」是两件事：initialized=true 但 state=stale/building 时
+      // 不能说健康，也不能说没索引。
+      const indexIncomplete = indexStateValue !== '' && indexStateValue !== 'complete'
+      // 「这个项目在做什么」优先用 AI 写的那句；没有时退回规则句，并提示怎么才
+      // 会有——不拿规则句冒充「准确描述」。
+      const summary = project?.summary
+      const hasSummary = summary !== undefined
+        && typeof summary.text === 'string' && summary.text !== ''
+
+      // 健康状态：按「没索引 → 解析失败 → 索引不完整 → 有改动待同步 → 完好」的严重度降序取第一条。
+      let health = t('summary.healthGood')
+      if (status.initialized !== true) health = t('summary.healthUnindexed')
+      else if (parseErrors > 0) health = t('summary.healthParseErrors', { n: fmtNum(parseErrors) })
+      else if (indexIncomplete) health = t('summary.healthIncomplete', { state: indexStateValue })
+      else if (pendingAdded > 0) health = t('summary.healthPending', { n: fmtNum(pendingAdded) })
+
+      return jsxs(React.Fragment, {
+        children: [
+          jsx('div', {
+            className: 'cgs_metrics',
+            children: [
+              jsx(SummaryMetric, { label: t('summary.files'), value: Number(status.fileCount ?? 0) }, 'files'),
+              jsx(SummaryMetric, { label: t('summary.definitions'), value: Number(status.nodeCount ?? 0) }, 'defs'),
+              jsx(SummaryMetric, { label: t('summary.relations'), value: Number(status.edgeCount ?? 0) }, 'rels'),
+            ],
+          }),
+          summarySection(t('summary.whatIsThis'), actions.editing === true
+            ? jsxs('div', {
+              children: [
+                jsx('textarea', {
+                  className: 'cgs_textarea',
+                  value: actions.draft ?? '',
+                  rows: 3,
+                  maxLength: 500,
+                  onChange: (event) => actions.onEditChange(event.target.value),
+                }),
+                jsxs('div', {
+                  className: 'cgs_foot',
+                  children: [
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      onClick: actions.onEditSave,
+                      children: t('summary.save'),
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      onClick: actions.onEditClear,
+                      children: t('summary.clear'),
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      onClick: actions.onEditCancel,
+                      children: t('summary.cancel'),
+                    }),
+                  ],
+                }),
+                actions.error === undefined
+                  ? null
+                  : jsx('p', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: actions.error }) }),
+              ],
+            })
+            : jsxs('div', {
+              children: [
+                jsx('p', {
+                  className: 'cgs_text',
+                  children: hasSummary
+                    ? String(summary.text)
+                    : t('summary.whatTemplate', {
+                      files: fmtNum(status.fileCount),
+                      defs: fmtNum(status.nodeCount),
+                      rels: fmtNum(status.edgeCount),
+                      langs: languages.length > 0 ? languages.slice(0, 3).join(' / ') : '—',
+                    }),
+                }),
+                jsx('p', {
+                  className: 'cgs_checkHint',
+                  children: hasSummary
+                    ? t('summary.summaryMeta', {
+                      time: fmtEpoch(summary.at),
+                      model: String(summary.model ?? ''),
+                    }) + (summary.source === 'manual' ? ' · ' + t('summary.manualTag') : '')
+                    : t('summary.summaryPending'),
+                }),
+                jsxs('div', {
+                  className: 'cgs_foot',
+                  children: [
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      disabled: actions.running === true,
+                      onClick: actions.onRegenerate,
+                      children: actions.running === true ? t('summary.summaryRunning') : t('summary.regenerate'),
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      onClick: actions.onEditStart,
+                      children: t('summary.edit'),
+                    }),
+                  ],
+                }),
+                actions.error === undefined
+                  ? null
+                  : jsx('p', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: actions.error }) }),
+              ],
+            }), 'what'),
+          summarySection(t('summary.languages'), jsx('div', {
+            className: 'cgs_chips',
+            children: languages.length === 0
+              ? jsx('span', { className: 'cgs_muted', children: '—' })
+              : languages.map((lang) => jsx('span', { className: 'cgs_chip', children: String(lang) }, String(lang))),
+          }), 'langs'),
+          summarySection(t('summary.health'), jsxs('div', {
+            children: [
+              jsx('p', { className: 'cgs_text', children: health }),
+              jsx('p', { className: 'cgs_muted', children: t('summary.indexedAt', { time: fmtTime(status.lastIndexed) }) }),
+            ],
+          }), 'health'),
+          summarySection(t('summary.processes'), jsxs('div', {
+            children: [
+              jsx('p', {
+                className: 'cgs_text',
+                children: (actions.processes.kind === 'ready' && actions.processes.processes > 0)
+                  ? t('summary.processesCount', { n: fmtNum(actions.processes.processes) })
+                  : t('summary.processesNone'),
+              }),
+              // 每个进程对应哪个会话：名称 + 工作目录 + 挂载时刻。「有 2 个」这种数字
+              // 单看没法判断是谁，必须能对上号。
+              actions.processes.kind === 'ready'
+                && Array.isArray(actions.processes.agents)
+                && actions.processes.agents.length > 0
+                ? jsx('div', {
+                  className: 'cgs_agentList',
+                  children: actions.processes.agents.map((agent) => {
+                    const agentId = String(agent.id ?? '')
+                    const title = sessionTitleOf(agentId)
+                    // 行内二次确认：点「关闭」先变成「确定关闭这个进程？」，再点一次才真的发。
+                    const pending = actions.pendingAgentId === agentId
+                    return jsxs('div', {
+                      className: 'cgs_agentRow',
+                      // 悬停看完整会话 id，方便对照侧栏或日志。
+                      title: agentId,
+                      children: [
+                        jsx('span', {
+                          className: 'cgs_agentName',
+                          children: title !== '' ? title : shortSessionId(agentId),
+                        }),
+                        jsx('span', { className: 'cgs_agentPath', children: String(agent.cwd ?? '') }),
+                        pending
+                          ? jsxs('span', {
+                            className: 'cgs_agentActions',
+                            children: [
+                              jsx('span', { children: t('summary.closeOneConfirm') }),
+                              jsx('button', {
+                                type: 'button',
+                                className: 'cgs_agentBtn',
+                                onClick: actions.onConfirmCloseOne,
+                                children: t('summary.confirm'),
+                              }),
+                              jsx('button', {
+                                type: 'button',
+                                className: 'cgs_agentBtn',
+                                onClick: actions.onCancelCloseOne,
+                                children: t('summary.cancel'),
+                              }),
+                            ],
+                          })
+                          : jsxs('span', {
+                            className: 'cgs_agentActions',
+                            children: [
+                              jsx('span', {
+                                className: 'cgs_agentTime',
+                                children: t('summary.mountAt', { time: fmtEpoch(agent.at) }),
+                              }),
+                              jsx('button', {
+                                type: 'button',
+                                className: 'cgs_agentBtn',
+                                onClick: () => actions.onRequestCloseOne(agentId),
+                                children: t('summary.closeOne'),
+                              }),
+                            ],
+                          }),
+                      ],
+                    }, agentId)
+                  }),
+                })
+                : null,
+              jsx('p', { className: 'cgs_checkHint', children: t('summary.processesHint') }),
+              actions.confirmClose === true
+                ? jsxs('div', {
+                  children: [
+                    jsx('p', {
+                      className: 'cgs_msgErr',
+                      children: t('summary.closeConfirm', { n: fmtNum(actions.processes.processes ?? 0) }),
+                    }),
+                    jsxs('div', {
+                      className: 'cgs_foot',
+                      children: [
+                        jsx('button', {
+                          type: 'button',
+                          className: 'cgs_footBtn',
+                          disabled: actions.closing === true,
+                          onClick: actions.onConfirmClose,
+                          children: t('summary.closeYes'),
+                        }),
+                        jsx('button', {
+                          type: 'button',
+                          className: 'cgs_footBtn',
+                          onClick: actions.onCancelClose,
+                          children: t('summary.closeNo'),
+                        }),
+                      ],
+                    }),
+                  ],
+                })
+                : jsx('div', {
+                  className: 'cgs_foot',
+                  children: jsx('button', {
+                    type: 'button',
+                    className: 'cgs_footBtn',
+                    disabled: !(actions.processes.kind === 'ready' && actions.processes.processes > 0),
+                    onClick: actions.onRequestClose,
+                    children: t('summary.closeProcesses'),
+                  }),
+                }),
+              actions.closeMessage === undefined
+                ? null
+                : jsx('p', {
+                  className: actions.closeMessage.ok === true ? 'cgs_msgOk' : 'cgs_msgErr',
+                  children: actions.closeMessage.text,
+                }),
+            ],
+          }), 'processes'),
+          jsx('p', { className: 'cgs_muted', children: t('summary.note') }),
+        ],
+      })
+    }
+
+    /* ============== 结构 / 功能 / 构成 / 查询 / 维护 ============== */
+
+    /** 顶层目录聚合：结构页的树与热力图共用。 */
+    function aggregateTopDirs(files) {
+      const map = new Map()
+      for (const file of files) {
+        const raw = String(file?.path ?? '')
+        if (raw === '') continue
+        const parts = raw.split(/[\\/]/)
+        const top = parts.length > 1 ? parts[0] : t('summary.structure.root')
+        const entry = map.get(top) ?? { files: 0, nodes: 0 }
+        entry.files += 1
+        entry.nodes += Number(file?.nodeCount ?? 0) || 0
+        map.set(top, entry)
+      }
+      return [...map.entries()]
+        .map(([name, value]) => ({ name, files: value.files, nodes: value.nodes }))
+        .sort((a, b) => b.files - a.files)
+    }
+
+    // 功能归类（关键词表 + 分桶）已抽到 client-src/pure.js 的 FEATURE_RULES /
+    // classifyFiles：那里能进 vitest，`test` 优先于 `protocol` 这类顺序决策才有守卫。
+
+    /** 统一的「拉文件列表」钩子：结构 / 功能 / 构成 三页都要它。 */
+    function useProjectFiles(projectPath) {
+      const [state, setState] = React.useState({ kind: 'loading' })
+      React.useEffect(() => {
+        if (projectPath === '') {
+          setState({ kind: 'empty' })
+          return undefined
+        }
+        let cancelled = false
+        setState({ kind: 'loading' })
+        api('/api/dsh-codegraph/files' + qs({ path: projectPath }))
+          .then((data) => {
+            if (cancelled) return
+            setState({ kind: 'ready', files: Array.isArray(data.files) ? data.files : [] })
+          })
+          .catch((error) => {
+            if (!cancelled) setState({ kind: 'failed', error: summaryErrorText(error) })
+          })
+        return () => { cancelled = true }
+      }, [projectPath])
+      return state
+    }
+
+    /** 结构页：目录树 / 热力占比。 */
+    function SummaryStructure(props) {
+      const files = useProjectFiles(props.projectPath)
+      const [view, setView] = React.useState('tree')
+      if (files.kind === 'loading') return jsx('div', { className: 'cgs_empty', children: t('summary.structure.loading') })
+      if (files.kind === 'failed') return jsx('div', { className: 'cgs_empty', children: t('summary.structure.loadFailed', { error: files.error }) })
+      const dirs = aggregateTopDirs(files.kind === 'ready' ? files.files : [])
+      if (dirs.length === 0) return jsx('div', { className: 'cgs_empty', children: t('summary.structure.empty') })
+      const maxFiles = Math.max(1, ...dirs.map((dir) => dir.files))
+      return jsxs('div', {
+        children: [
+          jsxs('div', {
+            className: 'cgs_tabs',
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: view === 'tree' ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
+                onClick: () => setView('tree'),
+                children: t('summary.structure.tree'),
+              }, 'tree'),
+              jsx('button', {
+                type: 'button',
+                className: view === 'heat' ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
+                onClick: () => setView('heat'),
+                children: t('summary.structure.heat'),
+              }, 'heat'),
+            ],
+          }),
+          jsx('div', {
+            className: 'cgs_section',
+            children: dirs.map((dir) => jsxs('div', {
+              className: 'cgs_dirRow',
+              children: [
+                jsx('span', { className: 'cgs_dirName', title: dir.name, children: dir.name }),
+                view === 'heat'
+                  ? jsx('div', {
+                    className: 'cgs_bar',
+                    children: jsx('div', {
+                      className: 'cgs_barFill',
+                      style: { width: ((dir.files / maxFiles) * 100).toFixed(1) + '%' },
+                    }),
+                  })
+                  : null,
+                jsx('span', {
+                  className: 'cgs_dirMeta',
+                  children: t('summary.structure.files', { n: fmtNum(dir.files) }) + ' · ' + fmtNum(dir.nodes),
+                }),
+              ],
+            }, dir.name)),
+          }),
+          jsx('p', { className: 'cgs_muted', children: t('summary.structure.note') }),
+        ],
+      })
+    }
+
+    /** 功能页：按用途归类（关键词表推断，保留「未归类」）。 */
+    /* ---------------------------- 功能树 ---------------------------- */
+
+    /**
+     * 功能树里的图标：内联 SVG（交接文档的视觉规范「不引第三方图库」），描边走
+     * `currentColor`，所以卡片悬停/选中换色时图标自动跟随主题。
+     *
+     * 模块用「它是什么」的形状（手机/服务器/芯片/显示器/数据库），功能域用「它干什么」
+     * 的形状（波形=通讯、画板=界面、插头=接口、齿轮=任务）。对入门者来说，形状比
+     * 文字更快认出「这块是硬件、那块是网页」。
+     */
+    function SummaryFuncIcon(props) {
+      const size = props.size ?? 16
+      const shapes = {
+        // 模块
+        miniapp: 'M7 3h10a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM10 18h4',
+        server: 'M4 4h16v6H4zM4 14h16v6H4zM7.5 7h.01M7.5 17h.01',
+        firmware: 'M8 8h8v8H8zM5 5v3M8 5v3M16 5v3M19 5v3M5 16v3M8 16v3M16 16v3M19 16v3M5 8h3M5 13h3M16 8h3M16 13h3',
+        desktop: 'M3 4h18v12H3zM9 20h6M12 16v4',
+        database: 'M4 6.5C4 4.8 7.6 3.5 12 3.5s8 1.3 8 3v11c0 1.7-3.6 3-8 3s-8-1.3-8-3zM4 6.5c0 1.7 3.6 3 8 3s8-1.3 8-3',
+        library: 'M4 6l8-3 8 3-8 3zM4 6v12l8 3 8-3V6',
+        other: 'M12 16.5h.01M9.2 9.2a2.9 2.9 0 1 1 4 2.7c-.8.5-1.2 1.2-1.2 2.1',
+        // 功能域
+        comm: 'M3 12h3l2.5-6 3.5 12 3-9 2 3h4',
+        ui: 'M3 5h18v14H3zM3 15l5-4.5 4 3.5 3-2.5 6 5',
+        storage: 'M4 6.5C4 4.8 7.6 3.5 12 3.5s8 1.3 8 3v11c0 1.7-3.6 3-8 3s-8-1.3-8-3zM4 6.5c0 1.7 3.6 3 8 3s8-1.3 8-3',
+        api: 'M9 3.5v5.5M15 3.5v5.5M7 9h10v3.5a5 5 0 0 1-10 0zM12 17.5V21',
+        task: 'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6',
+        ota: 'M12 3v11M8 11l4 4 4-4M4 19h16',
+        config: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6zM9 15.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6z',
+        business: 'M4 7h16v13H4zM9 7V4h6v3M4 12h16',
+        middleware: 'M12 3l8 4.5-8 4.5-8-4.5zM4 12l8 4.5 8-4.5M4 16.5L12 21l8-4.5',
+        boot: 'M9 5.5v13l10-6.5z',
+        entry: 'M14 4h5v16h-5M10 8l4 4-4 4M3 12h11',
+        schema: 'M4 5h16M4 12h16M4 19h16M8 5v14',
+        tests: 'M4 7h6M4 12h8M4 17h5M14 15l2.5 3L21 12',
+      }
+      return jsx('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        children: jsx('path', { d: shapes[props.name] ?? shapes.other }),
+      })
+    }
+
+    /** 面包屑里的一节：可点回退到那一层。 */
+    function SummaryCrumb(props) {
+      return jsx('button', {
+        type: 'button',
+        className: props.last ? 'cgs_crumb cgs_crumbLast' : 'cgs_crumb',
+        onClick: props.onClick,
+        disabled: props.last ? true : undefined,
+        children: props.children,
+      })
+    }
+
+    /**
+     * 功能树：模块 → 功能域 → 子功能 → 文件。
+     *
+     * 用户要的东西是「眼疗仪 → 小程序 → 通讯 → 服务器通讯 / 设备通讯」，所以这里
+     * 同一时刻只画**一层**，靠 `view` 状态下钻、靠面包屑回退。一次画全部层级的树
+     * 会让 140 个业务文件同时出现，反而回到「一行一行看不懂的路径」。
+     */
+    function SummaryFeatures(props) {
+      const files = useProjectFiles(props.projectPath)
+      const tree = React.useMemo(
+        () => buildFunctionTree(files.kind === 'ready' ? files.files : []),
+        [files.kind, files.kind === 'ready' ? files.files : null],
+      )
+      /*
+       * 当前下钻位置：module 是模块根，group 是功能域 key，sub 是子功能 key。
+       *
+       * **必须用 null 表示「还没选」**，不能用空字符串：散落在项目根目录的文件会聚成
+       * 一个 root 为 `''` 的模块（default-workspace 实测 121 个文件），空字符串一旦
+       * 兼作「未选」的哨兵，那个模块就永远点不进去（点了还是模块列表）。
+       */
+      const [view, setView] = React.useState({ module: null, group: null, sub: null })
+
+      if (files.kind === 'empty') return jsx('div', { className: 'cgs_empty', children: t('summary.tree.noProject') })
+      if (files.kind === 'loading') return jsx('div', { className: 'cgs_empty', children: t('summary.features.loading') })
+      if (files.kind === 'failed') return jsx('div', { className: 'cgs_empty', children: t('summary.structure.loadFailed', { error: files.error }) })
+      if (tree.modules.length === 0) return jsx('div', { className: 'cgs_empty', children: t('summary.tree.empty') })
+
+      const current = tree.modules.find((module) => module.root === view.module)
+      const group = current?.groups.find((item) => item.key === view.group)
+      const subs = group?.subs.filter((item) => item.key !== '') ?? []
+      const sub = subs.find((item) => item.key === view.sub)
+      const flat = group?.subs.find((item) => item.key === '') ?? (subs.length === 0 ? group?.subs[0] : undefined)
+
+      /** 面包屑：每一节都能点回去。 */
+      const crumbs = [jsx(SummaryCrumb, {
+        last: view.module === null,
+        onClick: () => setView({ module: null, group: null, sub: null }),
+        children: t('summary.tree.allModules'),
+      }, 'root')]
+      if (current !== undefined) {
+        crumbs.push(jsx(SummaryCrumb, {
+          last: view.group === null,
+          onClick: () => setView({ module: current.root, group: null, sub: null }),
+          children: t('summary.module.' + current.kind),
+        }, 'module'))
+      }
+      if (group !== undefined) {
+        crumbs.push(jsx(SummaryCrumb, {
+          last: view.sub === null,
+          onClick: () => setView({ module: current.root, group: group.key, sub: null }),
+          children: t('summary.group.' + group.key),
+        }, 'group'))
+      }
+      if (sub !== undefined) {
+        crumbs.push(jsx(SummaryCrumb, {
+          last: true,
+          onClick: () => {},
+          children: t('summary.sub.' + sub.key),
+        }, 'sub'))
+      }
+
+      // ---- 各层内容 ----
+      let body
+      if (current === undefined) {
+        body = jsx('div', {
+          className: 'cgs_treeGrid',
+          children: tree.modules.map((module) => jsxs('button', {
+            type: 'button',
+            className: 'cgs_treeCard',
+            onClick: () => setView({ module: module.root, group: null, sub: null }),
+            children: [
+              jsx('span', { className: 'cgs_treeIcon cgs_treeIconModule', children: jsx(SummaryFuncIcon, { name: module.kind, size: 18 }) }),
+              jsx('span', { className: 'cgs_treeName', children: t('summary.module.' + module.kind) }),
+              jsx('span', { className: 'cgs_treePath', children: module.root === '' ? t('summary.tree.rootDir') : module.root }),
+              jsx('span', { className: 'cgs_treeMeta', children: t('summary.tree.counts', { files: fmtNum(module.files), nodes: fmtNum(module.nodes) }) }),
+              jsx('span', {
+                className: 'cgs_treeHint',
+                children: module.groups
+                  .filter((item) => item.key !== 'other')
+                  .slice(0, 4)
+                  .map((item) => t('summary.group.' + item.key))
+                  .join(' · '),
+              }),
+            ],
+          }, module.root)),
+        })
+      } else if (group === undefined) {
+        body = jsx('div', {
+          className: 'cgs_treeGrid',
+          children: current.groups.map((item) => jsxs('button', {
+            type: 'button',
+            className: 'cgs_treeCard',
+            onClick: () => setView({ module: current.root, group: item.key, sub: null }),
+            children: [
+              jsx('span', { className: 'cgs_treeIcon', children: jsx(SummaryFuncIcon, { name: item.key, size: 18 }) }),
+              jsx('span', { className: 'cgs_treeName', children: t('summary.group.' + item.key) }),
+              jsx('span', { className: 'cgs_treeMeta', children: t('summary.tree.fileCount', { n: fmtNum(item.files) }) }),
+              jsx('span', {
+                className: 'cgs_treeHint',
+                children: item.subs.filter((s) => s.key !== '').map((s) => t('summary.sub.' + s.key) + ' ' + fmtNum(s.files)).join(' · '),
+              }),
+            ],
+          }, item.key)),
+        })
+      } else if (subs.length > 0 && sub === undefined) {
+        // 功能域下还有子功能（通讯 → 设备通讯 / 服务器通讯）
+        body = jsx('div', {
+          className: 'cgs_treeGrid',
+          children: subs.map((item) => jsxs('button', {
+            type: 'button',
+            className: 'cgs_treeCard',
+            onClick: () => setView({ module: current.root, group: group.key, sub: item.key }),
+            children: [
+              jsx('span', { className: 'cgs_treeIcon', children: jsx(SummaryFuncIcon, { name: 'middleware', size: 18 }) }),
+              jsx('span', { className: 'cgs_treeName', children: t('summary.sub.' + item.key) }),
+              jsx('span', { className: 'cgs_treeMeta', children: t('summary.tree.fileCount', { n: fmtNum(item.files) }) }),
+              jsx('span', {
+                className: 'cgs_treeHint',
+                children: item.items.slice(0, 3).map((row) => String(row.path).split('/').pop()).join(' · '),
+              }),
+            ],
+          }, item.key)),
+        })
+      } else {
+        // 叶子层：文件清单（没有子功能时就是功能域的文件；否则是那个子功能的文件）
+        const target = sub ?? flat ?? group.subs[0]
+        body = jsxs('div', {
+          className: 'cgs_treeFiles',
+          children: [
+            jsx('div', {
+              className: 'cgs_treeFileHead',
+              children: t('summary.tree.fileListHead', { n: fmtNum(target?.files ?? 0), shown: fmtNum(target?.items.length ?? 0) }),
+            }),
+            (target?.items ?? []).map((row) => jsxs('div', {
+              className: 'cgs_treeFileRow',
+              children: [
+                jsx('span', { className: 'cgs_treeFileName', children: String(row.path).split('/').pop() }),
+                jsx('span', { className: 'cgs_treeFileWhere', title: row.path, children: shortPath(row.path) }),
+                jsx('span', { className: 'cgs_treeFileNodes', children: t('summary.tree.defCount', { n: fmtNum(row.nodes) }) }),
+              ],
+            }, row.path)),
+          ],
+        })
+      }
+
+      return jsxs('div', {
+        className: 'cgs_treeRoot',
+        children: [
+          jsx('p', { className: 'cgs_muted', children: t('summary.tree.note') }),
+          jsx('div', { className: 'cgs_crumbs', children: crumbs }),
+          body,
+          jsx('p', {
+            className: 'cgs_treeSide',
+            children: t('summary.tree.side', {
+              third: fmtNum(tree.side.thirdParty),
+              tests: fmtNum(tree.side.tests),
+              scripts: fmtNum(tree.side.scripts),
+              docs: fmtNum(tree.side.docs),
+              assets: fmtNum(tree.side.assets),
+              config: fmtNum(tree.side.config),
+              backup: fmtNum(tree.side.backup),
+              scratch: fmtNum(tree.side.scratch),
+            }),
+          }),
+        ],
+      })
+    }
+
+    /** 构成页：符号类型色带 + 定义最多的文件。 */
+    function SummaryComposition(props) {
+      const status = props.status ?? {}
+      const kindsRaw = status.nodesByKind && typeof status.nodesByKind === 'object' ? status.nodesByKind : {}
+      const kinds = Object.entries(kindsRaw)
+        .map(([name, count]) => ({ name, count: Number(count) || 0 }))
+        .filter((item) => item.count > 0)
+        .sort((a, b) => b.count - a.count)
+      const maxKind = Math.max(1, ...kinds.map((item) => item.count))
+      const files = useProjectFiles(props.projectPath)
+      const hot = (files.kind === 'ready' ? files.files : [])
+        .map((file) => ({ path: String(file?.path ?? ''), nodes: Number(file?.nodeCount ?? 0) || 0 }))
+        .filter((file) => file.nodes > 0)
+        .sort((a, b) => b.nodes - a.nodes)
+        .slice(0, 10)
+      return jsxs('div', {
+        children: [
+          summarySection(t('summary.composition.kinds'), kinds.length === 0
+            ? jsx('p', { className: 'cgs_muted', children: t('summary.composition.empty') })
+            : jsx('div', {
+              children: kinds.map((item) => jsxs('div', {
+                className: 'cgs_kindRow',
+                children: [
+                  jsx('span', { className: 'cgs_kindName', children: item.name }),
+                  jsx('div', {
+                    className: 'cgs_bar',
+                    children: jsx('div', {
+                      className: 'cgs_barFill',
+                      style: { width: ((item.count / maxKind) * 100).toFixed(1) + '%' },
+                    }),
+                  }),
+                  jsx('span', { className: 'cgs_dirMeta', children: fmtNum(item.count) }),
+                ],
+              }, item.name)),
+            }), 'kinds'),
+          summarySection(t('summary.composition.hot'), hot.length === 0
+            ? jsx('p', { className: 'cgs_muted', children: t('summary.composition.loading') })
+            : jsx('div', {
+              children: hot.map((file) => jsxs('div', {
+                className: 'cgs_dirRow',
+                children: [
+                  jsx('span', { className: 'cgs_agentPath', title: file.path, children: file.path }),
+                  jsx('span', { className: 'cgs_dirMeta', children: fmtNum(file.nodes) }),
+                ],
+              }, file.path)),
+            }), 'hot'),
+        ],
+      })
+    }
+
+    /** 查询页：符号搜索 / 自然语言探索；搜到结果可以看调用方。 */
+    function SummaryQuery(props) {
+      const [mode, setMode] = React.useState('name')
+      const [text, setText] = React.useState('')
+      const [hits, setHits] = React.useState({ kind: 'idle' })
+      const [callers, setCallers] = React.useState({ kind: 'idle' })
+      const [explore, setExplore] = React.useState({ kind: 'idle' })
+
+      const runSearch = () => {
+        const q = text.trim()
+        if (q === '') return
+        setHits({ kind: 'loading' })
+        setCallers({ kind: 'idle' })
+        api('/api/dsh-codegraph/query' + qs({ path: props.projectPath, q, limit: 30 }))
+          .then((data) => setHits({ kind: 'ready', items: Array.isArray(data.results) ? data.results : [] }))
+          .catch((error) => setHits({ kind: 'failed', error: summaryErrorText(error) }))
+      }
+
+      const runExplore = () => {
+        const q = text.trim()
+        if (q === '') return
+        setExplore({ kind: 'loading' })
+        api('/api/dsh-codegraph/explore' + qs({ path: props.projectPath, q }))
+          .then((data) => setExplore({ kind: 'ready', output: String(data.output ?? '') }))
+          .catch((error) => setExplore({ kind: 'failed', error: summaryErrorText(error) }))
+      }
+
+      const showCallers = (hit) => {
+        const node = hit?.node ?? {}
+        const symbol = String(node.qualifiedName ?? node.name ?? '')
+        if (symbol === '') return
+        setCallers({ kind: 'loading', name: String(node.name ?? symbol) })
+        api('/api/dsh-codegraph/callers' + qs({ path: props.projectPath, symbol, limit: 20 }))
+          .then((data) => {
+            const raw = data.callers
+            const items = Array.isArray(raw) ? raw : (Array.isArray(raw?.callers) ? raw.callers : [])
+            setCallers({ kind: 'ready', name: String(node.name ?? symbol), items })
+          })
+          .catch((error) => setCallers({ kind: 'failed', error: summaryErrorText(error) }))
+      }
+
+      const submit = () => {
+        if (mode === 'name') runSearch()
+        else runExplore()
+      }
+
+      return jsxs('div', {
+        children: [
+          jsxs('div', {
+            className: 'cgs_tabs',
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: mode === 'name' ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
+                onClick: () => setMode('name'),
+                children: t('summary.query.byName'),
+              }, 'name'),
+              jsx('button', {
+                type: 'button',
+                className: mode === 'text' ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
+                onClick: () => setMode('text'),
+                children: t('summary.query.byText'),
+              }, 'text'),
+            ],
+          }),
+          jsxs('div', {
+            className: 'cgs_settingHead',
+            children: [
+              jsx('input', {
+                className: 'cgs_search',
+                type: 'search',
+                value: text,
+                placeholder: mode === 'name'
+                  ? t('summary.query.placeholder')
+                  : t('summary.query.explorePlaceholder'),
+                onChange: (event) => setText(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') submit()
+                },
+              }),
+              jsx('button', {
+                type: 'button',
+                className: 'cgs_footBtn',
+                onClick: submit,
+                children: t('summary.query.byName'),
+              }),
+            ],
+          }),
+          mode === 'name' ? jsxs('div', {
+            children: [
+              hits.kind === 'loading'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.query.searching') })
+                : null,
+              hits.kind === 'failed'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.structure.loadFailed', { error: hits.error }) })
+                : null,
+              hits.kind === 'ready' && hits.items.length === 0
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.query.empty') })
+                : null,
+              hits.kind === 'ready' && hits.items.length > 0
+                ? jsx('div', {
+                  className: 'cgs_section',
+                  children: hits.items.map((hit) => {
+                    const node = hit?.node ?? {}
+                    const name = String(node.name ?? '')
+                    return jsxs('button', {
+                      type: 'button',
+                      className: 'cgs_hit',
+                      title: String(node.filePath ?? ''),
+                      onClick: () => showCallers(hit),
+                      children: [
+                        jsx('span', { className: 'cgs_hitName', children: name === '' ? '?' : name }),
+                        jsx('span', {
+                          className: 'cgs_hitPath',
+                          children: String(node.filePath ?? '') + (node.startLine === undefined ? '' : ':' + String(node.startLine)),
+                        }),
+                        jsx('span', { className: 'cgs_hitKind', children: String(node.kind ?? '') }),
+                      ],
+                    }, String(node.id ?? name))
+                  }),
+                })
+                : null,
+              hits.kind === 'ready' && hits.items.length > 0
+                ? jsx('p', { className: 'cgs_muted', children: t('summary.query.hint') })
+                : null,
+              callers.kind === 'loading'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.query.callersLoading') })
+                : null,
+              callers.kind === 'failed'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.structure.loadFailed', { error: callers.error }) })
+                : null,
+              callers.kind === 'ready'
+                ? summarySection(t('summary.query.callers') + ' · ' + callers.name, callers.items.length === 0
+                  ? jsx('p', { className: 'cgs_muted', children: t('summary.query.noCallers') })
+                  : jsx('div', {
+                    children: callers.items.slice(0, 20).map((item, index) => {
+                      const node = item?.node ?? item ?? {}
+                      const name = String(node.name ?? '')
+                      const file = String(node.filePath ?? '')
+                      return jsxs('div', {
+                        className: 'cgs_dirRow',
+                        children: [
+                          jsx('span', { className: 'cgs_agentName', children: name === '' ? '?' : name }),
+                          jsx('span', { className: 'cgs_agentPath', title: file, children: file }),
+                        ],
+                      }, String(node.id ?? name + '-' + String(index)))
+                    }),
+                  }), 'callers')
+                : null,
+            ],
+          }) : jsxs('div', {
+            children: [
+              explore.kind === 'loading'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.query.searching') })
+                : null,
+              explore.kind === 'failed'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.query.exploreFailed', { error: explore.error }) })
+                : null,
+              explore.kind === 'ready'
+                ? jsx('pre', { className: 'cgs_pre', children: explore.output })
+                : jsx('p', { className: 'cgs_muted', children: t('summary.query.hint') }),
+            ],
+          }),
+        ],
+      })
+    }
+
+    /** 维护页：索引健康 + 同步/重建/解锁/删除 + 原始 JSON。 */
+    function SummaryMaintenance(props) {
+      const [busy, setBusy] = React.useState('')
+      const [result, setResult] = React.useState({ kind: 'idle' })
+      const [showRaw, setShowRaw] = React.useState(false)
+      const [confirming, setConfirming] = React.useState(false)
+      // 项目名与描述都可以手改；这里管名字的草稿。
+      const [nameDraft, setNameDraft] = React.useState(String(props.name ?? ''))
+      React.useEffect(() => { setNameDraft(String(props.name ?? '')) }, [props.name])
+      const status = props.status ?? {}
+      const pending = status.pendingChanges && typeof status.pendingChanges === 'object' ? status.pendingChanges : {}
+      const index = status.index && typeof status.index === 'object' ? status.index : {}
+
+      const run = (action, path) => {
+        setBusy(action)
+        setResult({ kind: 'idle' })
+        api('/api/dsh-codegraph/' + action, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path }),
+        })
+          .then(() => {
+            setResult({ kind: 'ok', text: t('summary.maintenance.done') })
+            if (typeof props.onRefresh === 'function') props.onRefresh()
+          })
+          .catch((error) => setResult({
+            kind: 'failed',
+            text: t('summary.maintenance.error', { error: summaryErrorText(error) }),
+          }))
+          .finally(() => setBusy(''))
+      }
+
+      const cells = [
+        [t('summary.files'), fmtNum(status.fileCount)],
+        [t('summary.definitions'), fmtNum(status.nodeCount)],
+        [t('summary.relations'), fmtNum(status.edgeCount)],
+        [t('summary.structure.languagesShort'), String(Array.isArray(status.languages) ? status.languages.length : 0)],
+        [t('summary.maintenance.pending'), '+' + fmtNum(pending.added) + ' ~' + fmtNum(pending.modified) + ' -' + fmtNum(pending.removed)],
+        [t('summary.maintenance.parseErrors'), fmtNum(index.filesWithParseErrors)],
+        [t('summary.maintenance.state'), String(index.state ?? '—')],
+        [t('summary.maintenance.lastIndexed'), fmtEpoch(Date.parse(String(status.lastIndexed ?? '')))],
+      ]
+
+      return jsxs('div', {
+        children: [
+          jsx('div', {
+            className: 'cgs_featureGrid',
+            children: cells.map(([label, value]) => jsxs('div', {
+              className: 'cgs_featureCard',
+              children: [
+                jsx('div', { className: 'cgs_checkHint', children: label }),
+                jsx('div', { className: 'cgs_checkLabel', children: value }),
+              ],
+            }, label)),
+          }),
+          jsx('p', { className: 'cgs_muted', children: t('summary.maintenance.danger') }),
+          // 项目名：只改显示名，不动路径与索引。
+          jsxs('div', {
+            className: 'cgs_numberRow',
+            children: [
+              jsxs('div', {
+                className: 'cgs_settingHead',
+                children: [
+                  jsx('span', { className: 'cgs_checkLabel', children: t('summary.rename') }),
+                  jsx('input', {
+                    className: 'cgs_search',
+                    type: 'text',
+                    value: nameDraft,
+                    maxLength: 60,
+                    onChange: (event) => setNameDraft(event.target.value),
+                    onKeyDown: (event) => {
+                      if (event.key === 'Enter') props.onRename(nameDraft)
+                    },
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'cgs_footBtn',
+                    onClick: () => props.onRename(nameDraft),
+                    children: t('summary.save'),
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'cgs_footBtn',
+                    onClick: () => {
+                      setNameDraft('')
+                      props.onRename('')
+                    },
+                    children: t('summary.resetName'),
+                  }),
+                ],
+              }),
+              jsx('span', { className: 'cgs_checkHint', children: t('summary.renameHint') }),
+            ],
+          }),
+          jsxs('div', {
+            className: 'cgs_toolbarBtns',
+            children: [
+              jsx('button', {
+                type: 'button',
+                className: 'cgs_footBtn',
+                disabled: busy !== '',
+                onClick: () => run('sync', props.projectPath),
+                children: busy === 'sync' ? t('summary.maintenance.running') : t('summary.maintenance.sync'),
+              }),
+              jsx('button', {
+                type: 'button',
+                className: 'cgs_footBtn',
+                disabled: busy !== '',
+                onClick: () => run('index', props.projectPath),
+                children: busy === 'index' ? t('summary.maintenance.running') : t('summary.maintenance.reindex'),
+              }),
+              jsx('button', {
+                type: 'button',
+                className: 'cgs_footBtn',
+                disabled: busy !== '',
+                onClick: () => run('unlock', props.projectPath),
+                children: busy === 'unlock' ? t('summary.maintenance.running') : t('summary.maintenance.unlock'),
+              }),
+              confirming
+                ? jsxs('span', {
+                  className: 'cgs_agentActions',
+                  children: [
+                    jsx('span', { className: 'cgs_msgErr', children: t('summary.maintenance.confirmUninit') }),
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      disabled: busy !== '',
+                      onClick: () => {
+                        setConfirming(false)
+                        run('uninit', props.projectPath)
+                      },
+                      children: t('summary.confirm'),
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_footBtn',
+                      onClick: () => setConfirming(false),
+                      children: t('summary.cancel'),
+                    }),
+                  ],
+                })
+                : jsx('button', {
+                  type: 'button',
+                  className: 'cgs_footBtn',
+                  disabled: busy !== '',
+                  onClick: () => setConfirming(true),
+                  children: t('summary.maintenance.uninit'),
+                }),
+            ],
+          }),
+          result.kind === 'idle'
+            ? null
+            : jsx('p', {
+              className: result.kind === 'ok' ? 'cgs_msgOk' : 'cgs_msgErr',
+              children: result.text,
+            }),
+          jsx('div', {
+            className: 'cgs_foot',
+            children: jsx('button', {
+              type: 'button',
+              className: 'cgs_footBtn',
+              onClick: () => setShowRaw((value) => !value),
+              children: showRaw ? t('summary.maintenance.hideRaw') : t('summary.maintenance.raw'),
+            }),
+          }),
+          showRaw
+            ? jsx('pre', { className: 'cgs_pre', children: JSON.stringify(status, null, 2) })
+            : null,
+        ],
+      })
+    }
+
+    /** 全局设置里的一行：复选框 + 标签 + 一句说明。 */
+    function summaryCheck(id, label, hint, checked, disabled, onToggle) {
+      return jsxs('div', {
+        className: 'cgs_settingRow',
+        children: [
+          jsx('input', {
+            id,
+            className: 'cgs_checkboxInput',
+            type: 'checkbox',
+            checked: checked === true,
+            disabled: disabled === true,
+            onChange: (event) => onToggle(event.target.checked),
+          }),
+          jsxs('label', {
+            className: 'cgs_checkText',
+            htmlFor: id,
+            children: [
+              jsx('span', { className: 'cgs_checkLabel', children: label }),
+              jsx('span', { className: 'cgs_checkHint', children: hint }),
+            ],
+          }),
+        ],
+      }, id)
+    }
+
+    /**
+     * 「MCP 常驻子进程上限」的输入控件。
+     *
+     * 用本地 draft 而不是受控直连：每敲一个数字就发一次 POST 会把设置写成中间值
+     * （想输 12，先写了 1）。失焦 / 回车时才提交。
+     */
+    function SummaryMaxProcs(props) {
+      // 未设置（-1）时框里显示**具体数字**（本机推荐值的一半）——这不是占位符：
+      // 用户看到的 8 就是当前真正生效的值，不需要理解「自动 / 负数」这回事。
+      const shown = props.configured >= 0 ? props.configured : props.effective
+      const [draft, setDraft] = React.useState(String(shown))
+      // 外部值变了（保存后刷新、别处改过）要同步回来，否则输入框停在旧数字。
+      React.useEffect(() => { setDraft(String(shown)) }, [shown])
+      const commit = () => {
+        const parsed = Number(draft)
+        if (Number.isInteger(parsed) && parsed >= 0) {
+          if (parsed !== shown) props.onCommit(parsed)
+          return
+        }
+        // 非法输入（空 / 小数 / 负数）直接回到当前值，不把垃圾写进配置。
+        setDraft(String(shown))
+      }
+      return jsxs('div', {
+        className: 'cgs_numberRow',
+        children: [
+          // 标签与输入框同一行——输入框紧跟标签，不推到行尾。
+          jsxs('div', {
+            className: 'cgs_settingHead',
+            children: [
+              jsx('span', { className: 'cgs_checkLabel', children: t('summary.maxProcs') }),
+              jsx('input', {
+                className: 'cgs_numInput',
+                type: 'number',
+                min: 0,
+                max: 16,
+                value: draft,
+                'aria-label': t('summary.maxProcs'),
+                onChange: (event) => setDraft(event.target.value),
+                onBlur: commit,
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') commit()
+                },
+              }),
+            ],
+          }),
+          jsx('span', { className: 'cgs_checkHint', children: t('summary.maxProcsHint') }),
+          jsx('span', {
+            className: 'cgs_checkHint',
+            children: t('summary.maxProcsRecommend', {
+              cpu: fmtNum(props.cpuCount),
+              // MB → GB，保留 1 位小数
+              mem: (Math.round(props.freeMemMB / 102.4) / 10).toFixed(1),
+              rec: fmtNum(props.recommended),
+              def: fmtNum(props.defaultValue),
+            }),
+          }),
+          jsx('span', {
+            className: 'cgs_checkHint',
+            // 这里只报**上限**。运行中的进程数属于「项目」视角，放在概览页的
+            // 「进程情况」里按项目显示——全局设置里报合计会让人以为插件自己占了几个。
+            children: props.effective === 0
+              ? t('summary.maxProcsOnDemand')
+              : t('summary.maxProcsEffective', { n: fmtNum(props.effective) }),
+          }),
+        ],
+      }, 'maxProcs')
+    }
+
+    /**
+     * 「空闲回收时间」输入控件。
+     *
+     * 0 = 关闭回收；否则不低于 30 分钟。低于 30 时反复 spawn + 握手比常驻更费时间，
+     * 所以下限是硬约束而不是建议。
+     */
+    function SummaryIdleRecycle(props) {
+      const shown = props.value
+      const [draft, setDraft] = React.useState(String(shown))
+      React.useEffect(() => { setDraft(String(shown)) }, [shown])
+      const commit = () => {
+        const parsed = Number(draft)
+        if (Number.isInteger(parsed) && (parsed === 0 || parsed >= 30)) {
+          if (parsed !== shown) props.onCommit(parsed)
+          return
+        }
+        // 非法值（空 / 小数 / 1~29）回到当前值，不把坏数字写进配置。
+        setDraft(String(shown))
+      }
+      return jsxs('div', {
+        className: 'cgs_numberRow',
+        children: [
+          jsxs('div', {
+            className: 'cgs_settingHead',
+            children: [
+              jsx('span', { className: 'cgs_checkLabel', children: t('summary.idleRecycle') }),
+              jsx('input', {
+                className: 'cgs_numInput',
+                type: 'number',
+                min: 0,
+                step: 30,
+                value: draft,
+                'aria-label': t('summary.idleRecycle'),
+                onChange: (event) => setDraft(event.target.value),
+                onBlur: commit,
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') commit()
+                },
+              }),
+            ],
+          }),
+          jsx('span', { className: 'cgs_checkHint', children: t('summary.idleRecycleHint') }),
+          jsx('span', {
+            className: 'cgs_checkHint',
+            children: t('summary.idleRecycleValue', { n: fmtNum(shown) }),
+          }),
+        ],
+      }, 'idleRecycle')
+    }
+
+    /**
+     * 会话显示名。
+     *
+     * 会话标题**不在 SessionHeader 里**（那里只有 id / cwd / createdAt），侧栏显示的名字
+     * 来自客户端 sessions store 的列表行。所以这里按 id 去快照里查；查不到就退回 id 的
+     * 短号——宁可显示 `7fb4579a…` 也不要空着或显示「未命名」。
+     */
+    const sessionTitleOf = (id) => {
+      try {
+        const snapshot = sessionsService?.list?.getSnapshot?.()
+        const row = snapshot?.byId?.[id]
+        const title = row?.title ?? row?.name
+        return typeof title === 'string' && title.trim() !== '' ? title.trim() : ''
+      } catch {
+        return ''
+      }
+    }
+
+    /** 会话 id 的短号（标题拿不到时的兜底）。 */
+    const shortSessionId = (id) => {
+      const text = String(id ?? '')
+      return text.startsWith('session-') ? text.slice(8, 16) : text.slice(0, 8)
+    }
+
+    /**
+     * 毫秒时间戳 → 本地时间字符串。
+     *
+     * 不能直接用 `fmtTime`：它的入参约定是 **ISO 字符串**，遇到 number 会原样回
+     * `'—'`（见 pure.js 的注释——那是为「CLI 换了日期格式要原样透出」设计的）。
+     * `cliProbeAt` 恰好是毫秒数，早先直接喂给 fmtTime 的结果就是「上次探测：—」
+     * 永远不更新，看起来像按钮没反应。
+     */
+    const fmtEpoch = (value) => (typeof value === 'number' && Number.isFinite(value)
+      ? new Date(value).toLocaleString()
+      : '—')
+
+    /** 全局设置里跳转到子页的入口行（整行可点，右侧「>」）。 */
+    function summaryEntry(title, hint, onClick, key) {      return jsxs('button', {
+        type: 'button',
+        className: 'cgs_entry',
+        onClick,
+        children: [
+          jsxs('span', {
+            className: 'cgs_entryText',
+            children: [
+              jsx('span', { className: 'cgs_entryTitle', children: title }),
+              jsx('span', { className: 'cgs_entryHint', children: hint }),
+            ],
+          }),
+          jsx('span', {
+            className: 'cgs_entryArrow',
+            children: jsx('svg', {
+              width: 16,
+              height: 16,
+              viewBox: '0 0 24 24',
+              fill: 'none',
+              stroke: 'currentColor',
+              'stroke-width': 1.8,
+              'stroke-linecap': 'round',
+              'stroke-linejoin': 'round',
+              'aria-hidden': 'true',
+              children: jsx('path', { d: 'M9 6l6 6-6 6' }),
+            }),
+          }),
+        ],
+      }, key)
+    }
+
+    /**
+     * 全局设置页：默认项目 / Agent 集成（4 项）/ 运行状况（CLI + 采纳率 + 诊断包）。
+     *
+     * 只放**跨项目**的东西。按项目生效的能力（同步 / 重建 / 解锁 / 撤销、搜索、影响面）
+     * 属于「维护」「查询」页签——放进这里会让人误以为改一次就作用于所有项目。
+     */
+    function summarySettings(state, diagnoseState, handlers) {
+      if (state.kind === 'idle' || state.kind === 'loading') {
+        return jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
+      }
+      if (state.kind === 'failed') {
+        return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: state.error }) })
+      }
+      const data = state.data ?? {}
+      const perAgent = data.effectiveMcpScope === 'per-agent'
+      const allProjects = state.projects ?? []
+      const hiddenCount = allProjects.filter((entry) => entry.hidden === true).length
+      // 采纳率：取「已索引项目」那一组的窄口径（discoveryRate 才是该看的数，见
+      // AdoptionSummary 的注释；宽口径被 read 调用稀释到 2% 量级，没有参考价值）。
+      const indexedGroup = (state.metrics && state.metrics.grouped && state.metrics.grouped.indexed) || {}
+      const rateText = typeof indexedGroup.discoveryRate === 'number'
+        ? t('summary.adoptionValue', {
+          rate: Math.round(indexedGroup.discoveryRate * 100) + '%',
+          used: fmtNum(indexedGroup.codegraph ?? 0),
+          total: fmtNum(indexedGroup.discoveryTotal ?? 0),
+        })
+        : t('summary.adoptionNone')
+
+      return jsxs(React.Fragment, {
+        children: [
+          jsx('p', { className: 'cgs_muted', children: t('summary.settingsHint') }),
+          summarySection(t('summary.defaultProject'), jsxs('div', {
+            children: [
+              jsx('p', {
+                className: 'cgs_kv',
+                children: jsx('span', {
+                  className: 'cgs_kvValue',
+                  title: String(data.defaultPath ?? ''),
+                  children: String(data.defaultPath ?? '—'),
+                }),
+              }),
+              jsx('p', { className: 'cgs_checkHint', children: t('summary.defaultProjectHint') }),
+              jsx('div', {
+                className: 'cgs_foot',
+                children: jsx('button', {
+                  type: 'button',
+                  className: 'cgs_footBtn',
+                  onClick: handlers.setDefault,
+                  children: t('summary.setDefault'),
+                }),
+              }),
+            ],
+          }), 'defaultProject'),
+          summaryEntry(
+            t('summary.visibilitySection'),
+            t('summary.visibilitySummary', { total: allProjects.length, hidden: hiddenCount }),
+            handlers.openVisibility,
+            'visibilityEntry',
+          ),
+          summarySection(t('summary.agentSection'), jsxs('div', {
+            children: [
+              summaryCheck('cgs-follow', t('summary.checkFollow'), t('summary.checkFollowHint'),
+                data.followSession, false, (value) => handlers.patch({ followSession: value })),
+              summaryCheck('cgs-announce', t('summary.checkAnnounce'), t('summary.checkAnnounceHint'),
+                data.announceToAgent, false, (value) => handlers.patch({ announceToAgent: value })),
+              summaryCheck('cgs-guidance', t('summary.checkGuidance'), t('summary.checkGuidanceHint'),
+                data.usageGuidance, false, (value) => handlers.patch({ usageGuidance: value })),
+              summaryCheck('cgs-peragent', t('summary.checkPerAgent'), t('summary.checkPerAgentHint'),
+                perAgent, false, (value) => handlers.patch({ mcpScope: value ? 'per-agent' : 'managed' })),
+              jsx(SummaryMaxProcs, {
+                configured: typeof data.maxMcpProcessesConfigured === 'number' ? data.maxMcpProcessesConfigured : 0,
+                effective: Number(data.maxMcpProcesses ?? 0),
+                recommended: Number(data.recommendedMaxMcpProcesses ?? 1),
+                defaultValue: Math.max(1, Math.floor(Number(data.recommendedMaxMcpProcesses ?? 1) / 2)),
+                cpuCount: Number(data.hostCpuCount ?? 0),
+                freeMemMB: Number(data.hostFreeMemMB ?? 0),
+                onCommit: (value) => handlers.patch({ maxMcpProcesses: value }),
+              }, 'maxProcs'),
+              jsx(SummaryIdleRecycle, {
+                value: typeof data.idleRecycleMinutes === 'number' ? data.idleRecycleMinutes : 60,
+                onCommit: (value) => handlers.patch({ idleRecycleMinutes: value }),
+              }, 'idleRecycle'),
+            ],
+          }), 'agent'),
+          summarySection(t('summary.runtimeSection'), jsxs('div', {
+            children: [
+              jsx('p', {
+                className: data.cliAvailable === true ? 'cgs_msgOk' : 'cgs_msgErr',
+                children: data.cliAvailable === true ? t('summary.cliOk') : t('summary.cliBad'),
+              }),
+              data.cliAvailable !== true && data.cliProbeError !== undefined
+                ? jsx('p', { className: 'cgs_checkHint', children: String(data.cliProbeError) })
+                : null,
+              jsx('p', { className: 'cgs_checkHint', children: t('summary.cliProbeAt', { time: fmtEpoch(data.cliProbeAt) }) }),
+              jsxs('div', {
+                className: 'cgs_foot',
+                children: [
+                  jsx('button', {
+                    type: 'button',
+                    className: 'cgs_footBtn',
+                    disabled: handlers.probing === true,
+                    onClick: handlers.reprobe,
+                    children: handlers.probing === true ? t('summary.probing') : t('summary.reprobe'),
+                  }),
+                  // 探测结果就地显示在这一行——它属于这个动作，摆到整页底部没人看得见。
+                  handlers.probeMessage === undefined
+                    ? null
+                    : jsx('span', {
+                      className: handlers.probeMessage.ok === true ? 'cgs_msgOk' : 'cgs_msgErr',
+                      children: handlers.probeMessage.text,
+                    }),
+                ],
+              }),
+            ],
+          }), 'runtime'),
+          summarySection(t('summary.adoption'), jsxs('div', {
+            children: [
+              jsx('p', { className: 'cgs_text', children: rateText }),
+              jsx('p', { className: 'cgs_checkHint', children: t('summary.adoptionHint') }),
+            ],
+          }), 'adoption'),
+          summarySection(t('summary.diagnose'), jsxs('div', {
+            children: [
+              jsx('div', {
+                className: 'cgs_foot',
+                children: jsx('button', {
+                  type: 'button',
+                  className: 'cgs_footBtn',
+                  onClick: handlers.diagnose,
+                  children: diagnoseState.kind === 'ready' ? t('summary.diagnoseHide') : t('summary.diagnose'),
+                }),
+              }),
+              diagnoseState.kind === 'loading'
+                ? jsx('p', { className: 'cgs_muted', children: t('summary.loading') })
+                : null,
+              diagnoseState.kind === 'failed'
+                ? jsx('p', { className: 'cgs_msgErr', children: t('summary.loadFailed', { error: diagnoseState.error }) })
+                : null,
+              diagnoseState.kind === 'ready'
+                ? jsx('pre', { className: 'cgs_pre', children: String(diagnoseState.report ?? '') })
+                : null,
+            ],
+          }), 'diagnose'),
+          handlers.message === undefined
+            ? null
+            : jsx('p', { className: handlers.message.ok === true ? 'cgs_msgOk' : 'cgs_msgErr', children: handlers.message.text }),
+        ],
+      })
+    }
+
+    /**
+     * 「项目可见性」子页：从全局设置里**单独**开一页。
+     *
+     * 为什么不分在设置首页里：项目会一直增加，勾选列表会把整页撑长，其余设置项被挤到
+     * 看不见。拆成子页后，首页只留一行「N 个项目，其中 M 个已隐藏」的入口。
+     */
+    function summaryVisibilityView(state, handlers) {
+      if (state.kind === 'idle' || state.kind === 'loading') {
+        return jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
+      }
+      if (state.kind === 'failed') {
+        return jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: state.error }) })
+      }
+      const projects = state.projects ?? []
+      return jsxs(React.Fragment, {
+        children: [
+          jsx('p', { className: 'cgs_checkHint', children: t('summary.visibilityHint') }),
+          projects.length === 0
+            ? jsx('div', { className: 'cgs_empty', children: t('summary.empty') })
+            : jsx('div', {
+              className: 'cgs_visList',
+              children: projects.map((project) => {
+                const projectPath = String(project.path ?? '')
+                return summaryCheck(
+                  'cgs-vis-' + encodeURIComponent(projectPath),
+                  String(project.name ?? projectPath),
+                  projectPath,
+                  project.hidden !== true,
+                  false,
+                  (value) => handlers.toggleVisibility(projectPath, !value),
+                )
+              }),
+            }),
+        ],
+      })
+    }
+
+    /**
+     * 「项目汇总」整页：左栏项目名单 + 右栏六页签。
+     *
+     * 本期只实现「概览」：其余五页给「还在建」占位，而不是假数据——定稿的原则是
+     * 「不假装全懂」，宁可显式留白，也不拿估算值糊上去。
+     */
+    function CodegraphSummaryPage() {
+      const [listState, setListState] = React.useState({ kind: 'loading' })
+      const [selectedPath, setSelectedPath] = React.useState('')
+      const [query, setQuery] = React.useState('')
+      const [tab, setTab] = React.useState('overview')
+      const [detailState, setDetailState] = React.useState({ kind: 'idle' })
+      // 维护页做完 sync/index 之后要重拉一次 status。
+      const [statusReload, setStatusReload] = React.useState(0)
+      // 「重新生成描述」的进行态：按钮禁用 + 失败原因就地显示。
+      const [regenerateState, setRegenerateState] = React.useState({ kind: 'idle' })
+      // 手动编辑「这个项目在做什么」。
+      const [editingSummary, setEditingSummary] = React.useState(false)
+      const [summaryDraft, setSummaryDraft] = React.useState('')
+      // 进程情况：本项目有几个常驻 MCP 子进程 + 关闭前的二次确认。
+      const [processState, setProcessState] = React.useState({ kind: 'idle' })
+      const [confirmClose, setConfirmClose] = React.useState(false)
+      const [closeMessage, setCloseMessage] = React.useState(undefined)
+      const [closing, setClosing] = React.useState(false)
+      const [processReload, setProcessReload] = React.useState(0)
+      // 正在等待二次确认的单个进程（会话 id）；'' = 没有。
+      const [pendingAgentId, setPendingAgentId] = React.useState('')
+      // CLI 探测的进行态与结果：就地显示在「运行状况」卡里，不共用页面底部的全局消息。
+      const [probeMessage, setProbeMessage] = React.useState(undefined)
+      const [probing, setProbing] = React.useState(false)
+      // 全局设置页与它自己的数据（一处 GET 拿全量开关状态，见 /default-path 的注释）。
+      const [showSettings, setShowSettings] = React.useState(false)
+      // 全局设置内部的两级：'root' 是设置首页，'visibility' 是单独的项目可见性页。
+      const [settingsView, setSettingsView] = React.useState('root')
+      const [globalState, setGlobalState] = React.useState({ kind: 'idle' })
+      const [diagnoseState, setDiagnoseState] = React.useState({ kind: 'idle' })
+      const [message, setMessage] = React.useState(undefined)
+
+      React.useEffect(() => {
+        ensureStyle()
+        return () => releaseStyle()
+      }, [])
+
+      const loadList = React.useCallback(() => {
+        setListState({ kind: 'loading' })
+        api('/api/dsh-codegraph/summary/list')
+          .then((data) => setListState({
+            kind: 'ready',
+            projects: Array.isArray(data.projects) ? data.projects : [],
+            effectivePath: String(data.effectivePath ?? ''),
+          }))
+          .catch((error) => setListState({ kind: 'failed', error: summaryErrorText(error) }))
+      }, [])
+
+      React.useEffect(() => { loadList() }, [loadList])
+
+      /** 手动让 AI 重写当前项目的描述（绕过「正在开发」与 24 小时间隔两道闸）。 */      const regenerateSummary = () => {
+        if (selectedPath === '') return
+        setRegenerateState({ kind: 'running' })
+        api('/api/dsh-codegraph/summary/generate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: selectedPath }),
+        })
+          .then(() => {
+            setRegenerateState({ kind: 'idle' })
+            loadList()
+          })
+          .catch((error) => setRegenerateState({ kind: 'failed', error: summaryErrorText(error) }))
+      }
+
+      /**
+       * 全局设置页的数据：`/default-path` 一处给全量开关状态，`/metrics` 给采纳率。
+       * 两个都是只读，并行取。
+       */
+      const loadGlobal = React.useCallback(() => {
+        setGlobalState({ kind: 'loading' })
+        Promise.all([
+          api('/api/dsh-codegraph/default-path'),
+          api('/api/dsh-codegraph/metrics'),
+          // 可见性列表要拿到**全部**项目（含已隐藏的），所以用 summary/list 的完整结果，
+          // 而不是左栏那份过滤后的视图。
+          api('/api/dsh-codegraph/summary/list'),
+        ])
+          .then(([data, metrics, list]) => setGlobalState({
+            kind: 'ready',
+            data,
+            metrics,
+            projects: Array.isArray(list.projects) ? list.projects : [],
+          }))
+          .catch((error) => setGlobalState({ kind: 'failed', error: summaryErrorText(error) }))
+      }, [])
+
+      /**
+       * 列表项级显示/隐藏。隐藏当前选中的项目时顺手清掉选中——否则右栏会停在一个
+       * 已经从名单里消失的项目上，用户想切走都不知道点哪。
+       */
+      const toggleVisibility = (path, hidden) => {
+        setMessage(undefined)
+        api('/api/dsh-codegraph/summary/visibility', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path, hidden }),
+        })
+          .then(() => {
+            if (hidden === true && selectedPath === path) setSelectedPath('')
+            loadList()
+            if (showSettings) loadGlobal()
+          })
+          .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
+      }
+
+      const openSettings = () => {
+        setShowSettings(true)
+        setSettingsView('root')
+        setMessage(undefined)
+        setDiagnoseState({ kind: 'idle' })
+        loadGlobal()
+      }
+
+      /** 写操作的统一收口：成功刷新全局数据并给一句反馈，失败把原因原样显示。 */
+      const postGlobal = (path, body, okText) => {
+        setMessage(undefined)
+        api(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+          .then(() => {
+            setMessage({ ok: true, text: okText })
+            loadGlobal()
+          })
+          .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
+      }
+
+      const settingsHandlers = {
+        patch: (patch) => postGlobal('/api/dsh-codegraph/settings', patch, t('summary.saved')),
+        setDefault: () => {
+          // 默认项目就是「当前选中的那个」——设置页里没有第二个选择器，避免两处不同步。
+          if (selectedPath === '') return
+          postGlobal('/api/dsh-codegraph/default-path', { path: selectedPath }, t('summary.defaultSet'))
+        },
+        // 箭头包裹而不是直接引用：`reprobeCli` 定义在本对象之后，直接写 `reprobe: reprobeCli`
+        // 会在对象求值时触发 TDZ（Cannot access 'reprobeCli' before initialization），
+        // 整个页面渲染抛错 → 面板打不开。
+        reprobe: () => reprobeCli(),
+        probing,
+        probeMessage,
+        toggleVisibility,
+        openVisibility: () => setSettingsView('visibility'),
+        diagnose: () => {
+          if (diagnoseState.kind === 'ready') {
+            setDiagnoseState({ kind: 'idle' })
+            return
+          }
+          setDiagnoseState({ kind: 'loading' })
+          api('/api/dsh-codegraph/diagnose' + qs(selectedPath === '' ? {} : { path: selectedPath }))
+            .then((data) => setDiagnoseState({ kind: 'ready', report: data.report ?? '' }))
+            .catch((error) => setDiagnoseState({ kind: 'failed', error: summaryErrorText(error) }))
+        },
+        message,
+      }
+
+      // 首次拿到列表时自动选中一个项目——优先「当前生效且已索引」，其次任意已索引，
+      // 最后才退回生效路径 / 第一个。为什么不直接用 effectivePath：宿主把默认项目
+      // （常见是 profile 目录）报成生效路径，而它多半没索引，打开就是一片空数字。
+      React.useEffect(() => {
+        if (listState.kind !== 'ready' || selectedPath !== '') return
+        const entries = listState.projects
+        const preferred = entries.find((entry) => entry.path === listState.effectivePath && entry.indexed === true)
+          ?? entries.find((entry) => entry.indexed === true)
+          ?? entries.find((entry) => entry.path === listState.effectivePath)
+          ?? entries[0]
+        if (preferred !== undefined) setSelectedPath(String(preferred.path ?? ''))
+      }, [listState, selectedPath])
+
+      // 选中项目 → 拉 status。三个大数字只有这一个来源，不在前端二次推算。
+      React.useEffect(() => {
+        if (selectedPath === '') {
+          setDetailState({ kind: 'idle' })
+          return undefined
+        }
+        let cancelled = false
+        setDetailState({ kind: 'loading' })
+        api('/api/dsh-codegraph/status' + qs({ path: selectedPath }))
+          .then((data) => {
+            if (!cancelled) setDetailState({ kind: 'ready', status: data.status ?? {} })
+          })
+          .catch((error) => {
+            if (!cancelled) setDetailState({ kind: 'failed', error: summaryErrorText(error) })
+          })
+        return () => { cancelled = true }
+      }, [selectedPath, statusReload])
+
+      // 「进程情况」：本项目当前有几个常驻 MCP 子进程。关闭后靠 processReload 重新拉。
+      React.useEffect(() => {
+        if (selectedPath === '') {
+          setProcessState({ kind: 'idle' })
+          return undefined
+        }
+        let cancelled = false
+        setProcessState({ kind: 'loading' })
+        api('/api/dsh-codegraph/summary/processes' + qs({ path: selectedPath }))
+          .then((data) => {
+            if (!cancelled) {
+              setProcessState({
+                kind: 'ready',
+                processes: Number(data.processes ?? 0),
+                agents: Array.isArray(data.agents) ? data.agents : [],
+              })
+            }
+          })
+          .catch((error) => {
+            if (!cancelled) setProcessState({ kind: 'failed', error: summaryErrorText(error) })
+          })
+        return () => { cancelled = true }
+      }, [selectedPath, processReload])
+
+      /** 手动保存描述：空字符串 = 清除，交回自动校准。 */
+      const saveSummaryText = (text) => {
+        if (selectedPath === '') return
+        setRegenerateState({ kind: 'idle' })
+        api('/api/dsh-codegraph/summary/describe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: selectedPath, text }),
+        })
+          .then(() => {
+            setEditingSummary(false)
+            loadList()
+          })
+          .catch((error) => setRegenerateState({ kind: 'failed', error: summaryErrorText(error) }))
+      }
+
+      /** 重命名当前项目（维护页用）。空名字 = 恢复目录名。 */
+      const renameProject = (name) => {
+        if (selectedPath === '') return
+        api('/api/dsh-codegraph/summary/rename', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: selectedPath, name }),
+        })
+          .then(() => loadList())
+          .catch((error) => setRegenerateState({ kind: 'failed', error: summaryErrorText(error) }))
+      }
+
+      /**
+       * 重新探测 CLI，结果就地显示在「运行状况」卡里。
+       *
+       * 刻意不走 `postGlobal`：那条消息会落在整页最底部（诊断包下面），而这条结果
+       * 属于「运行状况」这个动作，必须挨着按钮才能被看见。
+       */
+      const reprobeCli = () => {
+        setProbeMessage(undefined)
+        setProbing(true)
+        api('/api/dsh-codegraph/reprobe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        })
+          .then(() => {
+            setProbeMessage({ ok: true, text: t('summary.probeDone') })
+            loadGlobal()
+          })
+          .catch((error) => setProbeMessage({
+            ok: false,
+            text: t('summary.saveFailed', { error: summaryErrorText(error) }),
+          }))
+          .finally(() => setProbing(false))
+      }
+
+      /** 关闭单个会话的进程（行内二次确认后调用）。只影响这一个会话。 */
+      const closeOneProcess = (agentId) => {
+        if (agentId === '') return
+        setCloseMessage(undefined)
+        api('/api/dsh-codegraph/summary/processes/close', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ agentId }),
+        })
+          .then((data) => {
+            setPendingAgentId('')
+            setCloseMessage({ ok: true, text: t('summary.closeDone', { n: fmtNum(data.closed ?? 0) }) })
+            setProcessReload((count) => count + 1)
+          })
+          .catch((error) => setCloseMessage({
+            ok: false,
+            text: t('summary.saveFailed', { error: summaryErrorText(error) }),
+          }))
+      }
+
+      /** 关闭本项目进程：先弹确认，确认后才真的 POST。 */
+      const closeProcesses = () => {
+        if (selectedPath === '') return
+        setClosing(true)
+        setCloseMessage(undefined)
+        api('/api/dsh-codegraph/summary/processes/close', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: selectedPath }),
+        })
+          .then((data) => {
+            setConfirmClose(false)
+            setCloseMessage({ ok: true, text: t('summary.closeDone', { n: fmtNum(data.closed ?? 0) }) })
+            setProcessReload((count) => count + 1)
+          })
+          .catch((error) => setCloseMessage({
+            ok: false,
+            text: t('summary.saveFailed', { error: summaryErrorText(error) }),
+          }))
+          .finally(() => setClosing(false))
+      }
+
+      const projects = listState.kind === 'ready' ? listState.projects : []
+      const keyword = query.trim().toLowerCase()
+      // 左栏只列未隐藏的项目；全局设置页用的 state.projects 才是完整列表（那里要能勾回来）。
+      const visible = (keyword === ''
+        ? projects
+        : projects.filter((entry) => String(entry.name ?? '').toLowerCase().includes(keyword)
+          || String(entry.path ?? '').toLowerCase().includes(keyword))
+      ).filter((entry) => entry.hidden !== true)
+      const selected = projects.find((entry) => entry.path === selectedPath)
+
+      return jsxs('div', {
+        className: 'cgs_root',
+        children: [
+          jsxs('div', {
+            className: 'cgs_rail',
+            children: [
+              jsx('h2', { className: 'cgs_railTitle', children: t('summary.title') }),
+              jsx('input', {
+                className: 'cgs_search',
+                type: 'search',
+                value: query,
+                placeholder: t('summary.search'),
+                'aria-label': t('summary.search'),
+                onChange: (event) => setQuery(event.target.value),
+              }),
+              listState.kind === 'loading'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
+                : null,
+              listState.kind === 'failed'
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.loadFailed', { error: listState.error }) })
+                : null,
+              listState.kind === 'ready' && visible.length === 0
+                ? jsx('div', { className: 'cgs_empty', children: t('summary.empty') })
+                : null,
+              jsx('div', {
+                className: 'cgs_list',
+                children: visible.map((project) => jsxs('div', {
+                  // 外层必须是 div 而不是 button：里面还要放一个「隐藏」按钮，button 嵌套
+                  // button 是非法 HTML（浏览器会把内层拆出去，点击行为随之错乱）。
+                  className: project.path === selectedPath ? 'cgs_item cgs_itemOn' : 'cgs_item',
+                  children: [
+                    jsxs('button', {
+                      type: 'button',
+                      className: 'cgs_itemMain',
+                      onClick: () => {
+                        setSelectedPath(String(project.path ?? ''))
+                        // 点项目 = 直接回到它的详情：设置页正盖着右栏，不切回去的话
+                        // 用户会以为「点了没反应」。
+                        setShowSettings(false)
+                        setSettingsView('root')
+                      },
+                      title: String(project.path ?? ''),
+                      children: [
+                        jsx('span', { className: project.indexed === true ? 'cgs_dot cgs_dotOn' : 'cgs_dot' }),
+                        jsxs('span', {
+                          className: 'cgs_itemText',
+                          children: [
+                            jsx('span', { className: 'cgs_itemName', children: String(project.name ?? project.path ?? '') }),
+                            jsx('span', { className: 'cgs_itemPath', children: String(project.path ?? '') }),
+                          ],
+                        }),
+                      ],
+                    }),
+                    jsx('button', {
+                      type: 'button',
+                      className: 'cgs_itemHide',
+                      title: t('summary.hideProject'),
+                      'aria-label': t('summary.hideProject'),
+                      onClick: () => toggleVisibility(String(project.path ?? ''), true),
+                      children: jsx('svg', {
+                        width: 14,
+                        height: 14,
+                        viewBox: '0 0 24 24',
+                        fill: 'none',
+                        stroke: 'currentColor',
+                        'stroke-width': 1.8,
+                        'stroke-linecap': 'round',
+                        'stroke-linejoin': 'round',
+                        'aria-hidden': 'true',
+                        children: [
+                          jsx('path', { d: 'M3 3l18 18' }, 'a'),
+                          jsx('path', { d: 'M10.6 5.2A9.7 9.7 0 0 1 12 5c5 0 9 4.5 9 7a11 11 0 0 1-2.3 3.4' }, 'b'),
+                          jsx('path', { d: 'M6.4 6.5A12 12 0 0 0 3 12c0 2.5 4 7 9 7a9.6 9.6 0 0 0 4.4-1.1' }, 'c'),
+                          jsx('path', { d: 'M9.9 9.9a3 3 0 0 0 4.2 4.2' }, 'd'),
+                        ],
+                      }),
+                    }),
+                  ],
+                }, String(project.path ?? ''))),
+              }),
+              jsx('div', {
+                className: 'cgs_foot',
+                children: jsx('button', {
+                  type: 'button',
+                  className: 'cgs_footBtn',
+                  onClick: showSettings
+                    ? () => {
+                      setShowSettings(false)
+                      // 从「项目可见性」子页直接回项目时，把设置内部层级也复位，
+                      // 否则下次进设置会又落回子页。
+                      setSettingsView('root')
+                    }
+                    : openSettings,
+                  children: showSettings ? t('summary.backToProject') : t('summary.settings'),
+                }),
+              }),
+            ],
+          }),
+          jsxs('div', {
+            className: 'cgs_main',
+            children: showSettings
+              ? [
+                jsx('div', {
+                  className: 'cgs_head',
+                  children: jsxs('div', {
+                    className: 'cgs_headRow',
+                    children: [
+                      settingsView === 'visibility'
+                        ? jsx('button', {
+                          type: 'button',
+                          className: 'cgs_footBtn',
+                          onClick: () => setSettingsView('root'),
+                          children: t('summary.backToSettings'),
+                        }, 'back')
+                        // 设置首页：给一个直接回项目详情的出口。左栏点项目也能回去，
+                        // 但设置页把内容盖住了，留个显式按钮更清楚。
+                        : jsx('button', {
+                          type: 'button',
+                          className: 'cgs_footBtn',
+                          onClick: () => setShowSettings(false),
+                          children: t('summary.backToProject'),
+                        }, 'back'),
+                      jsx('h2', {
+                        className: 'cgs_headTitle',
+                        children: settingsView === 'visibility'
+                          ? t('summary.visibilitySection')
+                          : t('summary.settingsTitle'),
+                      }),
+                    ],
+                  }),
+                }, 'shead'),
+                settingsView === 'visibility'
+                  ? summaryVisibilityView(globalState, settingsHandlers)
+                  : summarySettings(globalState, diagnoseState, settingsHandlers),
+              ]
+              : selected === undefined
+              ? [jsx('div', { className: 'cgs_empty', children: t('summary.selectHint') }, 'hint')]
+              : [
+                jsxs('div', {
+                  className: 'cgs_head',
+                  children: [
+                    jsxs('div', {
+                      className: 'cgs_headRow',
+                      children: [
+                        jsx('h2', { className: 'cgs_headTitle', children: String(selected.name ?? selected.path ?? '') }),
+                        jsx('span', {
+                          className: selected.indexed === true ? 'cgs_badge cgs_badgeOn' : 'cgs_badge',
+                          children: selected.indexed === true ? t('summary.indexed') : t('summary.notIndexed'),
+                        }),
+                      ],
+                    }),
+                    jsx('p', { className: 'cgs_headPath', children: String(selected.path ?? '') }),
+                  ],
+                }, 'head'),
+                jsx('div', {
+                  className: 'cgs_tabs',
+                  children: SUMMARY_TABS.map((item) => jsx('button', {
+                    type: 'button',
+                    className: item.key === tab ? 'cgs_tab cgs_tabOn' : 'cgs_tab',
+                    onClick: () => setTab(item.key),
+                    children: item.label(),
+                  }, item.key)),
+                }, 'tabs'),
+                jsx('div', {
+                  className: 'cgs_tabPanel',
+                  children: tab === 'overview'
+                    ? summaryOverview(detailState, selected, {
+                      running: regenerateState.kind === 'running',
+                      error: regenerateState.kind === 'failed' ? regenerateState.error : undefined,
+                      onRegenerate: regenerateSummary,
+                      processes: processState,
+                      confirmClose,
+                      closing,
+                      closeMessage,
+                      onRequestClose: () => {
+                        setCloseMessage(undefined)
+                        setConfirmClose(true)
+                      },
+                      onCancelClose: () => setConfirmClose(false),
+                      onConfirmClose: closeProcesses,
+                      // 单个进程：行内二次确认，只关那一个会话。
+                      pendingAgentId,
+                      onRequestCloseOne: (agentId) => setPendingAgentId(agentId),
+                      onCancelCloseOne: () => setPendingAgentId(''),
+                      onConfirmCloseOne: () => closeOneProcess(pendingAgentId),
+                      // 手动编辑描述。
+                      editing: editingSummary,
+                      draft: summaryDraft,
+                      onEditStart: () => {
+                        setSummaryDraft(String(selected?.summary?.text ?? ''))
+                        setEditingSummary(true)
+                      },
+                      onEditChange: setSummaryDraft,
+                      onEditSave: () => saveSummaryText(summaryDraft),
+                      onEditClear: () => saveSummaryText(''),
+                      onEditCancel: () => {
+                        setEditingSummary(false)
+                        setRegenerateState({ kind: 'idle' })
+                      },
+                    })
+                    : tab === 'structure'
+                      ? jsx(SummaryStructure, { projectPath: String(selected.path ?? '') }, 'structure')
+                      : tab === 'features'
+                        ? jsx(SummaryFeatures, { projectPath: String(selected.path ?? '') }, 'features')
+                        : tab === 'composition'
+                          ? jsx(SummaryComposition, {
+                            projectPath: String(selected.path ?? ''),
+                            status: detailState.kind === 'ready' ? detailState.status : {},
+                          }, 'composition')
+                          : tab === 'query'
+                            ? jsx(SummaryQuery, { projectPath: String(selected.path ?? '') }, 'query')
+                            : jsx(SummaryMaintenance, {
+                              projectPath: String(selected.path ?? ''),
+                              name: String(selected.name ?? ''),
+                              onRename: renameProject,
+                              status: detailState.kind === 'ready' ? detailState.status : {},
+                              onRefresh: () => setStatusReload((count) => count + 1),
+                            }, 'maintenance'),
+                }, 'body'),
+              ],
+          }),
+        ],
+      })
+    }
+
     exports.apply = (ctx) => {
       installI18n(ctx)
       sessionsService = ctx.sessions
@@ -2766,6 +5619,19 @@ window.__ModuleLoader__.load({
         key: 'codegraph',
         order: 104,
       }, CodegraphSettingsCard))
+      // PS1「项目汇总」：左侧栏入口（与「上下文洞察」「记忆系统」并列）+ 主区整页。
+      // 两处用同一个 id/key 配对——`sidebar.panellist` 的 id 决定按钮，keyed `main` 的 key
+      // 决定页面；宿主按 id 把按钮派发到 main。order 40 排在上下文洞察(20)与记忆系统(30)之后。
+      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist',
+        id: SUMMARY_PANEL_ID,
+        order: 40,
+        label: () => t('summary.title'),
+      }, SummaryPanelIcon))
+      ctx.slots.inject('main', () => ctx.slots.register({
+        name: 'main',
+        key: SUMMARY_PANEL_ID,
+      }, CodegraphSummaryPage))
     }
 
     return exports

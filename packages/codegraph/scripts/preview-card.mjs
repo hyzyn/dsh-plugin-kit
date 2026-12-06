@@ -17,6 +17,8 @@
  *   node packages/codegraph/scripts/preview-card.mjs --feedback  # 点「重新探测」「诊断包」，看反馈区与脚注的顺序
  *   node packages/codegraph/scripts/preview-card.mjs --alert     # 让 CLI 探测失败，看页面最前的「问题区」
  *   node packages/codegraph/scripts/preview-card.mjs --adoption  # 给采纳率一份真实数据，看那行会不会被截断
+ *   node packages/codegraph/scripts/preview-card.mjs --summary   # 「项目汇总」整页（默认功能页签）
+ *   node packages/codegraph/scripts/preview-card.mjs --summary --tab structure --png  # 其它页签 + 截图
  *   DSH_PREVIEW_LOCALE=en node packages/codegraph/scripts/preview-card.mjs  # 预览英文界面（i18n）
  *
  * 注意：无头 Chrome 在 DSH 文件沙箱里起不来（它要初始化自己的 sandbox），--png 需要在
@@ -87,8 +89,125 @@ const alert = process.argv.includes('--alert')
  * 「整句被截成半句」就只有真机截图能发现（实测就是这么来的）。
  */
 const adoption = process.argv.includes('--adoption')
-const htmlPath = join(outDir, perAgent ? 'codegraph-card-per-agent.html' : fallback ? 'codegraph-card-fallback.html' : busy ? 'codegraph-card-busy.html' : result ? 'codegraph-card-result.html' : feedback ? 'codegraph-card-feedback.html' : alert ? 'codegraph-card-alert.html' : adoption ? 'codegraph-card-adoption.html' : 'codegraph-card.html')
-const pngPath = join(outDir, perAgent ? 'codegraph-card-per-agent.png' : fallback ? 'codegraph-card-fallback.png' : busy ? 'codegraph-card-busy.png' : result ? 'codegraph-card-result.png' : feedback ? 'codegraph-card-feedback.png' : alert ? 'codegraph-card-alert.png' : adoption ? 'codegraph-card-adoption.png' : 'codegraph-card.png')
+/**
+ * --summary：不收设置卡片，收「项目汇总」整页（`main` 槽的 keyed 页面），渲染成
+ * 可以打开的 HTML。
+ *
+ * 为什么需要：这张页面是「左侧项目列表 + 右侧六页签」，它一直只有首屏冒烟测试
+ * （`summary-page-render.test.ts` 的 fake React 不跑 effect），而真正的排版问题
+ * ——卡片挤成一条、展开后内容溢出、图标对不齐——只有看着图才发现。这个模式复用
+ * 同一套 fake React / 真实 CSS，跑多轮渲染把 effect 里的数据喂进去，再点一下页签，
+ * 得到的就是页面本身。
+ *
+ * `--tab features|structure|composition|overview` 选页签，默认 features。
+ */
+const summary = process.argv.includes('--summary')
+const tabFlag = process.argv.indexOf('--tab')
+const summaryTab = tabFlag === -1 ? 'features' : (process.argv[tabFlag + 1] ?? 'features')
+/** --drill <n>：功能页下钻几层（0 模块 / 1 功能域 / 2 子功能或文件）。 */
+const drillFlag = process.argv.indexOf('--drill')
+const drillLevel = drillFlag === -1 ? 0 : Math.max(0, Number(process.argv[drillFlag + 1] ?? '0') || 0)
+const htmlPath = join(outDir, summary
+  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}.html`
+  : (perAgent ? 'codegraph-card-per-agent.html' : fallback ? 'codegraph-card-fallback.html' : busy ? 'codegraph-card-busy.html' : result ? 'codegraph-card-result.html' : feedback ? 'codegraph-card-feedback.html' : alert ? 'codegraph-card-alert.html' : adoption ? 'codegraph-card-adoption.html' : 'codegraph-card.html'))
+const pngPath = join(outDir, summary
+  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}.png`
+  : (perAgent ? 'codegraph-card-per-agent.png' : fallback ? 'codegraph-card-fallback.png' : busy ? 'codegraph-card-busy.png' : result ? 'codegraph-card-result.png' : feedback ? 'codegraph-card-feedback.png' : alert ? 'codegraph-card-alert.png' : adoption ? 'codegraph-card-adoption.png' : 'codegraph-card.png'))
+
+/**
+ * 「项目汇总」预览用的演示项目：一个多端监测工程（小程序 + 服务端 + 固件）。
+ *
+ * 为什么自带数据而不是打真接口：预览脚本要在**没有宿主、没有 codegraph 索引**的
+ * 环境里也能跑（CI、别人的机器），而功能页的全部信息都来自 `/files` + `/query`。
+ * 这份假数据的形状与真接口逐字段一致，所以渲染路径完全相同。
+ */
+const DEMO_ROOT = '/Users/zz/code/smart-monitor'
+const DEMO_FILES = [
+  // 项目根下的散文件：会聚成一个 root 为空串的模块（审查发现的 P0-1）
+  ['bootstrap.js', 4],
+  ['src/firmware/uart/usart.c', 41],
+  ['src/firmware/uart/can_bus.c', 28],
+  ['src/firmware/ble/ble_link.c', 33],
+  ['src/firmware/net/mqtt_client.c', 25],
+  ['src/firmware/protocol/frame_parse.c', 19],
+  ['src/firmware/protocol/crc16.c', 7],
+  ['src/firmware/app/main.c', 12],
+  ['src/firmware/app/startup.c', 9],
+  ['src/firmware/ui/screen_draw.c', 22],
+  ['src/firmware/storage/flash_store.c', 16],
+  ['server/src/main/java/RouteTable.java', 31],
+  ['server/src/main/java/ApiController.java', 26],
+  ['server/src/main/java/FrameDecoder.java', 18],
+  ['server/src/main/java/DeviceHandler.java', 24],
+  ['server/src/main/java/RecordStore.java', 15],
+  ['server/src/main/java/PersistJob.java', 11],
+  ['server/src/test/java/FrameDecoderTest.java', 20],
+  ['server/src/test/java/RouteTableTest.java', 14],
+  ['miniapp/app.js', 6],
+  ['miniapp/app.json', 0],
+  ['miniapp/pages/chart/plot.js', 9],
+  ['miniapp/pages/chart/render_chart.js', 13],
+  ['miniapp/pages/device/connect.js', 17],
+  ['miniapp/utils/request.js', 8],
+  ['miniapp/utils/store.js', 6],
+  ['tools/init_env.py', 10],
+  ['tools/spec_check.py', 12],
+  ['tools/mock_server.py', 7],
+  ['docs/protocol.md', 0],
+  ['README.md', 0],
+  ['scripts/release.sh', 0],
+  ['assets/logo.png', 0],
+]
+const DEMO_SYMBOLS = {
+  uart: [
+    { name: 'uart_init', filePath: 'src/firmware/uart/usart.c', startLine: 29, kind: 'function' },
+    { name: 'Uart_Msg_TypeDef', filePath: 'src/firmware/uart/usart.c', startLine: 12, kind: 'type' },
+    { name: 'uart_send_frame', filePath: 'src/firmware/uart/usart.c', startLine: 88, kind: 'function' },
+    { name: 'can_bus_init', filePath: 'src/firmware/uart/can_bus.c', startLine: 17, kind: 'function' },
+    { name: 'can_bus_filter', filePath: 'src/firmware/uart/can_bus.c', startLine: 44, kind: 'function' },
+    { name: 'ble_link_open', filePath: 'src/firmware/ble/ble_link.c', startLine: 21, kind: 'function' },
+  ],
+  init: [
+    { name: 'main', filePath: 'src/firmware/app/main.c', startLine: 41, kind: 'function' },
+    { name: 'SystemInit', filePath: 'src/firmware/app/startup.c', startLine: 8, kind: 'function' },
+    { name: 'init_env', filePath: 'tools/init_env.py', startLine: 6, kind: 'function' },
+    { name: 'startup_screen', filePath: 'src/firmware/ui/screen_draw.c', startLine: 12, kind: 'function' },
+    { name: 'openStore', filePath: 'miniapp/utils/store.js', startLine: 4, kind: 'function' },
+  ],
+  parse: [
+    { name: 'frame_parse', filePath: 'src/firmware/protocol/frame_parse.c', startLine: 22, kind: 'function' },
+    { name: 'decode_header', filePath: 'src/firmware/protocol/frame_parse.c', startLine: 57, kind: 'function' },
+    { name: 'crc16_modbus', filePath: 'src/firmware/protocol/crc16.c', startLine: 9, kind: 'function' },
+    { name: 'FrameDecoder', filePath: 'server/src/main/java/FrameDecoder.java', startLine: 14, kind: 'class' },
+    { name: 'parseFrame', filePath: 'server/src/main/java/FrameDecoder.java', startLine: 41, kind: 'method' },
+  ],
+  render: [
+    { name: 'render_chart', filePath: 'miniapp/pages/chart/render_chart.js', startLine: 11, kind: 'function' },
+    { name: 'plotSeries', filePath: 'miniapp/pages/chart/plot.js', startLine: 20, kind: 'function' },
+    { name: 'screen_draw', filePath: 'src/firmware/ui/screen_draw.c', startLine: 30, kind: 'function' },
+    { name: 'drawFrame', filePath: 'src/firmware/ui/screen_draw.c', startLine: 61, kind: 'function' },
+  ],
+  persist: [
+    { name: 'RecordStore', filePath: 'server/src/main/java/RecordStore.java', startLine: 12, kind: 'class' },
+    { name: 'persistBatch', filePath: 'server/src/main/java/PersistJob.java', startLine: 22, kind: 'method' },
+    { name: 'flash_store_write', filePath: 'src/firmware/storage/flash_store.c', startLine: 31, kind: 'function' },
+    { name: 'saveDraft', filePath: 'miniapp/utils/store.js', startLine: 15, kind: 'function' },
+  ],
+  route: [
+    { name: 'RouteTable', filePath: 'server/src/main/java/RouteTable.java', startLine: 11, kind: 'class' },
+    { name: 'registerRoute', filePath: 'server/src/main/java/RouteTable.java', startLine: 37, kind: 'method' },
+    { name: 'ApiController', filePath: 'server/src/main/java/ApiController.java', startLine: 9, kind: 'class' },
+    { name: 'handleRequest', filePath: 'server/src/main/java/DeviceHandler.java', startLine: 28, kind: 'method' },
+    { name: 'request', filePath: 'miniapp/utils/request.js', startLine: 5, kind: 'function' },
+  ],
+  spec: [
+    { name: 'FrameDecoderTest', filePath: 'server/src/test/java/FrameDecoderTest.java', startLine: 10, kind: 'class' },
+    { name: 'spec_check', filePath: 'tools/spec_check.py', startLine: 8, kind: 'function' },
+    { name: 'mock_server', filePath: 'tools/mock_server.py', startLine: 12, kind: 'function' },
+    { name: 'testDecodeCrcError', filePath: 'server/src/test/java/FrameDecoderTest.java', startLine: 44, kind: 'method' },
+  ],
+}
+
 
 /** 预览用的假数据：跟随开启、会话目录与绑定路径不同，好让「跟随会话」这一行有内容。 */
 const RESPONSES = {
@@ -215,6 +334,48 @@ const RESPONSES = {
 }
 const SESSION = { byId: { s1: { cwd: '/Users/zz/code/my-app' } }, current: 's1' }
 
+/*
+ * 「项目汇总」页要的接口（`--summary`）。与真接口逐字段一致：`/summary/list` 给
+ * `{ projects, effectivePath }`，`/files` 给 `{ files: [{ path, nodeCount, language }] }`。
+ * 项目里放一个**已索引 + 有 AI 描述**的演示工程和一个次项目，左栏列表才不是只有一项。
+ */
+Object.assign(RESPONSES, {
+  '/api/dsh-codegraph/summary/list': {
+    ok: true,
+    effectivePath: DEMO_ROOT,
+    projects: [
+      {
+        path: DEMO_ROOT,
+        name: 'smart-monitor',
+        indexed: true,
+        seenAgoMs: 120_000,
+        via: 'session',
+        hidden: false,
+        summary: {
+          text: '这是一个多端监测工程：小程序前端画曲线、Java 服务端收数据、嵌入式固件读传感器，三者靠自定义帧协议通信。',
+          at: 1789000000000,
+          source: 'ai',
+        },
+      },
+      {
+        path: '/Users/zz/code/eye-therapy',
+        name: 'eye-therapy',
+        indexed: true,
+        seenAgoMs: 3_600_000,
+        via: 'session',
+        hidden: false,
+        summary: { text: '小程序 + 服务端 + 监测端三件套。', at: 1788900000000, source: 'manual' },
+      },
+    ],
+  },
+  '/api/dsh-codegraph/files': {
+    ok: true,
+    path: DEMO_ROOT,
+    files: DEMO_FILES.map(([path, nodeCount]) => ({ path, nodeCount, language: 'c' })),
+  },
+  '/api/dsh-codegraph/summary/processes': { ok: true, path: DEMO_ROOT, agents: [] },
+})
+
 /**
  * 亮色主题 token 子集（值取自 @deepseek-ai/dsh-client-ui-theme）。
  *
@@ -256,6 +417,9 @@ body{margin:0;padding:26px 30px 30px;background:#f5f6f7;font-family:var(--dsw-fo
 .panel{max-width:820px;margin:0 auto}
 .panelTitle{color:#0f1115;font-size:18px;font-weight:700;margin:0 0 14px}
 ul{margin:0;padding:0}
+/* 「项目汇总」整页：左栏固定 260px + 右栏自适应，所以外面要有一个足够宽的容器 */
+body.summaryBody{padding:18px}
+.summaryPanel{width:1140px;margin:0 auto;background:#fff;border:1px solid #e6e8ec;border-radius:12px;overflow:hidden}
 `
 
 /** 最小 fake React：够跑卡片用到的几个 hook，hook 顺序与真实一致。 */
@@ -288,6 +452,32 @@ function makeReact() {
 const VOID_TAGS = new Set(['input', 'br', 'img'])
 const escapeHtml = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
+/** 把元素树拍平成节点数组（两个入口都要拿它找按钮）。 */
+function flatten(node, acc = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return acc
+  if (Array.isArray(node)) { for (const child of node) flatten(child, acc); return acc }
+  if (node.type !== undefined) acc.push(node)
+  flatten(node.props?.children, acc)
+  return acc
+}
+
+/**
+ * 把函数组件就地展开（预览专用）。
+ *
+ * `jsx(SummaryFeatures, {...})` 只是**元素**，不是 DOM——`toHtml` 遇到函数 type 只能
+ * 原样跳过 children（空），于是页签内容整块渲染成空白。真实的调度器不在这里，所以
+ * 用深度优先顺序手动展开：与 React「父组件 render 完、再按 children 顺序渲染子组件」
+ * 一致，从而 mock 的 hook 索引也按同样顺序推进，状态不会错位。
+ */
+function expandAll(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map((child) => expandAll(child))
+  const { type, props = {} } = node
+  if (typeof type === 'function') return expandAll(type(props ?? {}))
+  if (type === undefined) return node
+  return { ...node, props: { ...props, children: expandAll(props.children) } }
+}
+
 function toHtml(node) {
   if (node === null || node === undefined || node === false || node === true) return ''
   if (typeof node === 'string' || typeof node === 'number') return escapeHtml(node)
@@ -303,14 +493,29 @@ function toHtml(node) {
   return VOID_TAGS.has(type) ? `<${type}${attrs}>` : `<${type}${attrs}>${inner}</${type}>`
 }
 
-async function renderCardHtml() {
-  const source = readFileSync(clientPath, 'utf8')
-  let capturedCss = ''
-  let Card = null
-  const fake = makeReact()
-
+/**
+ * 离线渲染要的全局桩：`fetch`（按 URL 前缀发假响应）、`document`、`window`。
+ *
+ * 抽出来是因为「设置卡片」与「项目汇总整页」两个入口都要它，而早前每个入口各抄一份
+ * ——两份 fetch 桩很容易漂移（一处加了 `--busy` 分支、另一处忘了，症状只是预览图不对，
+ * 不会有任何闸门红）。`onCss` 把 `ensureStyle()` 写进去的真实样式捞回来。
+ */
+function installGlobals(onCss = () => {}) {
   globalThis.fetch = async (url) => {
-    const key = Object.keys(RESPONSES).find((k) => String(url).startsWith(k))
+    const text = String(url)
+    /*
+     * 功能页的符号证据：每个功能归类用**不同的 q** 查一次 `/query`，所以这条不能走
+     * RESPONSES 的「按键名取固定对象」——必须按 q 分派，否则七张卡会拿到同一份符号。
+     */
+    if (text.includes('/api/dsh-codegraph/query')) {
+      const q = new URLSearchParams(text.slice(text.indexOf('?') + 1)).get('q') ?? ''
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, results: (DEMO_SYMBOLS[q] ?? []).map((node) => ({ node })) }),
+      }
+    }
+    const key = Object.keys(RESPONSES).find((k) => text.includes(k))
     // --busy：让 /status 挂住不返回 → 组件停在 loading 态（见 busy 的注释）
     if (busy && key === '/api/dsh-codegraph/status') return new Promise(() => {})
     return { ok: true, status: 200, json: async () => (key === undefined ? {} : RESPONSES[key]) }
@@ -323,7 +528,7 @@ async function renderCardHtml() {
       // 早前只有 { id, textContent, remove }，脚本会在这里 TypeError 直接崩。
       const el = { id: '', textContent: '', dataset: /** @type {Record<string,string>} */ ({}), remove() {} }
       // ensureStyle() 会把真实 CSS 写进这个 style 元素——顺路把它捞出来
-      queueMicrotask(() => { capturedCss = el.textContent })
+      queueMicrotask(() => { onCss(el.textContent) })
       return el
     },
     head: { appendChild() {} },
@@ -333,7 +538,17 @@ async function renderCardHtml() {
     // （默认 zh = 老宿主上的中文兜底，也是既有中文断言的来源）
     __previewLocale: process.env.DSH_PREVIEW_LOCALE,
     __ModuleLoader__: { load: (mod) => { globalThis.__codegraphModule = mod } },
+    matchMedia: () => ({ matches: false }),
   }
+}
+
+async function renderCardHtml() {
+  const source = readFileSync(clientPath, 'utf8')
+  let capturedCss = ''
+  let Card = null
+  const fake = makeReact()
+
+  installGlobals((css) => { capturedCss = css })
   const requireShim = (name) => {
     if (name === 'react') return fake.React
     if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props: props ?? {} }), jsxs: (type, props) => ({ type, props: props ?? {} }) }
@@ -366,7 +581,22 @@ async function renderCardHtml() {
   }
   exports.apply({
     sessions: { list: { subscribe: () => () => {}, getSnapshot: () => SESSION } },
-    slots: { inject: (_ns, cb) => cb(), register: (_config, component) => { Card = component } },
+    slots: {
+      inject: (_ns, cb) => cb(),
+      /*
+       * 只把「设置卡片」那几个槽的注册当作 Card。
+       *
+       * 原先无条件 `Card = component`，靠「设置卡片恰好是 apply 里最后一个注册」这条
+       * **偶然顺序**成立；PS1 加上左侧栏入口（sidebar.panellist）与主区整页（main）之后，
+       * 最后注册者变成了整页组件，本脚本渲染它自然找不到 cg_cardHeader，10 个用例全炸。
+       * 按槽名白名单取，夹具就不再依赖注册顺序。
+       */
+      register: (config, component) => {
+        const cardSlots = ['settings.kit.item', 'settings.plugin.item', 'plugins.bundle.config', 'plugins.row.config']
+        if (cardSlots.includes(config?.name)) Card = component
+        return () => {}
+      },
+    },
     effect: (fn) => fn(),
     inject: (_deps, cb) => {
       const dispose = cb({ locale: localeStub })
@@ -374,14 +604,6 @@ async function renderCardHtml() {
     },
   })
   if (Card === null) throw new Error('卡片组件未注册')
-
-  const flatten = (node, acc = []) => {
-    if (node === null || node === undefined || typeof node !== 'object') return acc
-    if (Array.isArray(node)) { for (const child of node) flatten(child, acc); return acc }
-    if (node.type !== undefined) acc.push(node)
-    flatten(node.props?.children, acc)
-    return acc
-  }
 
   /**
    * 按可见文案找按钮。按钮文案已进 i18n 目录（docs/i18n.md），所以中英各给一份：
@@ -440,7 +662,120 @@ async function renderCardHtml() {
 <body><div class="panel"><h1 class="panelTitle">设置 · 插件</h1><ul>${toHtml(tree)}</ul></div></body></html>`
 }
 
-const html = await renderCardHtml()
+/* ------------------------- 「项目汇总」整页（--summary） ------------------------- */
+
+/** 页签可见文案（中/英各一份，理由同 findButtonByText）。 */
+const SUMMARY_TABS = {
+  overview: ['概览', 'Overview'],
+  structure: ['结构', 'Structure'],
+  features: ['功能', 'Features'],
+  composition: ['构成', 'Composition'],
+  query: ['查询', 'Query'],
+  maintenance: ['维护', 'Maintenance'],
+}
+
+/**
+ * 渲染「项目汇总」整页，可选切到某个页签。
+ *
+ * 与卡片入口的差别：那张页面有**数据链**（/summary/list → 自动选项目 → /status →
+ * 页签内容再拉 /files、/query），所以不能只渲染一次——要按轮次渲染并执行 effect，
+ * 等 fetch 落地后重渲染，直到数据到齐。这是最小可用的 React 提交循环，够用就好。
+ */
+async function renderSummaryHtml() {
+  const source = readFileSync(clientPath, 'utf8')
+  let capturedCss = ''
+  let Page = null
+  const fake = makeReact()
+  installGlobals((css) => { capturedCss = css })
+  const requireShim = (name) => {
+    if (name === 'react') return fake.React
+    if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props: props ?? {} }), jsxs: (type, props) => ({ type, props: props ?? {} }) }
+    throw new Error('unexpected require: ' + name)
+  }
+
+  eval(source)
+  const exports = globalThis.__codegraphModule.factory(requireShim)
+  const localeDicts = new Map()
+  const localeStub = {
+    register: (ns, locale, dict) => {
+      const entry = localeDicts.get(ns) || {}
+      entry[locale] = dict
+      localeDicts.set(ns, entry)
+      return () => {}
+    },
+    bind: (ns) => (key, params) => {
+      const active = globalThis.window.__previewLocale === 'en' ? 'en' : 'zh'
+      const text = ((localeDicts.get(ns) || {})[active] || {})[key] || key
+      if (params === undefined) return text
+      return String(text).replace(/\{(\w+)\}/g, (_match, name) => (params[name] === undefined ? '' : String(params[name])))
+    },
+  }
+  exports.apply({
+    sessions: { list: { subscribe: () => () => {}, getSnapshot: () => SESSION } },
+    slots: {
+      inject: (_ns, cb) => cb(),
+      register: (config, component) => {
+        // 主区整页（keyed 槽）：这才是「项目汇总」，不是设置卡片。
+        if (config?.name === 'main' && config?.key === 'codegraph-summary') Page = component
+        return () => {}
+      },
+    },
+    effect: (fn) => fn(),
+    inject: (_deps, cb) => {
+      const dispose = cb({ locale: localeStub })
+      return () => { if (typeof dispose === 'function') dispose() }
+    },
+  })
+  if (Page === null) throw new Error('「项目汇总」页未注册（main/codegraph-summary）')
+
+  const flush = async (rounds) => {
+    let tree = null
+    for (let i = 0; i < rounds; i++) {
+      fake.start()
+      // expandAll 顺带把各页签子组件的 hooks 跑一遍（它们自己的 effect 也进队列），
+      // 所以下面一次 takeEffects 就能拿到整棵树的 effect。
+      tree = expandAll(Page({}))
+      for (const fn of fake.takeEffects()) {
+        // effect 里的滚动/清理在假 DOM 下可能抛；渲染结果不受影响，不该让预览失败
+        try { fn() } catch { /* 忽略 */ }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    return tree
+  }
+
+  let tree = await flush(5)
+  const labels = SUMMARY_TABS[summaryTab] ?? SUMMARY_TABS.features
+  const tabButtons = flatten(tree).filter((n) => n.type === 'button').map((n) => n.props?.children)
+  if (process.env.DSH_PREVIEW_DEBUG) console.log('buttons:', JSON.stringify(tabButtons))
+  const tabButton = flatten(tree).find((n) => n.type === 'button' && labels.includes(n.props?.children))
+  if (tabButton === undefined) throw new Error('预览：找不到「' + labels[0] + '」页签，--summary 失效')
+  tabButton.props.onClick()
+  tree = await flush(6)
+  if (process.env.DSH_PREVIEW_DEBUG) {
+    const html = toHtml(tree)
+    const active = flatten(tree).find((n) => n.type === 'button' && String(n.props?.className).includes('cgs_tabOn'))
+    console.log('after tab: active=', active?.props?.children, 'len=', html.length, 'featRoot:', html.includes('cgs_featRoot'), 'empty:', html.includes('cgs_empty'))
+    console.log('panel text:', html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 300))
+  }
+
+  // 功能页是**逐层下钻**的，一屏只画一层。`--drill <n>` 决定点进去几层：
+  // 0 = 模块列表，1 = 某模块的功能域，2 = 某功能域的子功能/文件。
+  if (summaryTab === 'features') {
+    for (let level = 0; level < drillLevel; level += 1) {
+      const cards = flatten(tree).filter((n) => n.type === 'button' && n.props?.className === 'cgs_treeCard')
+      const target = cards[0]
+      if (target === undefined) break
+      target.props.onClick()
+      tree = await flush(2)
+    }
+  }
+
+  return `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><style>${TOKENS}${capturedCss}</style></head>
+<body class="summaryBody"><div class="summaryPanel">${toHtml(tree)}</div></body></html>`
+}
+
+const html = summary ? await renderSummaryHtml() : await renderCardHtml()
 mkdirSync(outDir, { recursive: true })
 writeFileSync(htmlPath, html)
 console.log('预览 HTML:', htmlPath)
@@ -462,7 +797,7 @@ if (process.argv.includes('--png')) {
     execFileSync(chrome, [
       '--headless', '--disable-gpu', '--no-sandbox', '--disable-breakpad',
       `--user-data-dir=${join(outDir, 'chrome-profile')}`,
-      '--virtual-time-budget=3000', `--window-size=860,${tall ? '1500' : '600'}`,
+      '--virtual-time-budget=3000', `--window-size=${summary ? '1180,1500' : `860,${tall ? '1500' : '600'}`}`,
       `--screenshot=${pngPath}`, `file://${htmlPath}`,
     ], { stdio: 'inherit' })
     console.log('截图 PNG:', pngPath)

@@ -56,6 +56,21 @@ function indexedDir(name: string): string {
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * 等到条件成立（最多 timeoutMs），而不是固定睡一段时间。
+ *
+ * 这个文件里的用例会在临时目录里真的起 CLI 子进程，而全量跑时 21 个测试文件同时开工：
+ * 固定 200ms（甚至 600ms）实测会偶发超时——单跑本文件 4/4 都过、全量跑必红一条。
+ * 轮询让「已经好了」立刻返回，只有真断链才等满超时并抛错（错误信息带标签，好定位）。
+ */
+const waitFor = async (label: string, predicate: () => boolean, timeoutMs = 5000): Promise<void> => {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('等待超时：' + label)
+    await wait(25)
+  }
+}
+
 interface Mounted {
   /** 让 `ctx.inject(['agents'], …)` 的回调真正跑一次（模拟提供者 fiber 转为 ACTIVE）。 */
   deliverAgents(): void
@@ -232,7 +247,7 @@ describe('CG69：agent 服务迟到时不能永久退回 managed', () => {
 
     // 之后新建的 agent 必须真的挂上（事故里断的就是这一步）
     mounted.fire('agent/created', { agent: makeAgent('cg69-late', dir, calls) })
-    await wait(200)
+    await waitFor('agent/created 之后应当挂载一个 MCP 进程', () => calls.length > 0)
     expect(calls, '服务到货之后新建的 agent 应当挂载').toHaveLength(1)
     expect((await mounted.agents()).mounted).toBe(1)
   })

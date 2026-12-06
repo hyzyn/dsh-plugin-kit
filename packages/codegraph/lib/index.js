@@ -8,13 +8,39 @@ var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExte
 };
 import z from '@deepseek-ai/schemastery';
 import { createOutputDecoder, definePlugin, dshHome, admitRoute, jsYamlSchema, killProcessTree, plainConfig, readJsonBody, settingsEntryScope, spawnPortable, stripEmptyFlowSequenceRootLines, suppressAutoSettingsPage, writeFileAtomic, writeJson, registerLiteralSection, } from '@hyzyn/dsh-kit';
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+/** 异步执行系统命令：**不能用 execFileSync**——它会阻塞事件循环 1~2 秒，
+ *  把宿主里其它定时器（探测超时、测试超时）的节奏全打乱。 */
+const execFileAsync = promisify(execFile);
+import { cpus, freemem, homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import yaml from 'js-yaml';
-import { DEFAULT_MCP_SCOPE, MCP_SCOPE_MODES, createAgentMounter, normalizeMcpScope, resolveScopeMode, } from './scope.js';
+import { DEFAULT_MCP_SCOPE, MCP_SCOPE_MODES, createAgentMounter, defaultMaxMcpProcesses, normalizeMcpScope, recommendMaxMcpProcesses, resolveScopeMode, } from './scope.js';
 import { whenEnvReady } from './env-gate.js';
+/**
+ * 当前生效的「常驻 MCP 子进程数」。
+ *
+ * 三档语义（界面上都表现为一个具体数字，用户不需要知道负数这回事）：
+ *   · `undefined` / `< 0` → **自动**：本机推荐值的一半（`defaultMaxMcpProcesses`）；
+ *   · `0` → **按需**：不常驻任何进程，工具改走「每次调用临时起 CLI、用完退出」；
+ *   · `> 0` → 常驻上限。
+ *
+ * 机器信息每次现读——`os.cpus()`/`os.freemem()` 很便宜，而内存是流动的（别的程序
+ * 一退出可用内存就变），缓存它会让推荐值永久停在启动那一刻。
+ */
+function effectiveMaxMcpProcesses(configured) {
+    if (typeof configured !== 'number' || !Number.isFinite(configured) || configured < 0) {
+        return defaultMaxMcpProcesses(cpus().length, freemem());
+    }
+    return Math.floor(configured);
+}
+/** 是不是「按需」档（0 = 不常驻，每次调用临时起进程）。 */
+function isOnDemandMcp(configured) {
+    return typeof configured === 'number' && configured === 0;
+}
 /* ------------------------------------------------------------------ *
  * 常量与类型
  * ------------------------------------------------------------------ */
@@ -74,6 +100,32 @@ export const Config = z.object({
     followSession: z.boolean().default(true).volatile(),
     /** MCP 挂载模式（`managed` / `per-agent`）。默认 `per-agent`（见 DEFAULT_MCP_SCOPE）。 */
     mcpScope: z.string().default(DEFAULT_MCP_SCOPE).volatile(),
+    /**
+     * 常驻 MCP 子进程数。三档语义（见 `effectiveMaxMcpProcesses`）：
+     *   · 未设置 / `-1` → 自动，本机推荐值的一半（界面上直接显示这个数字）；
+     *   · `0` → 按需：不常驻，工具每次调用临时起 `codegraph` CLI、用完退出；
+     *   · `N > 0` → 常驻 N 个上限。
+     *
+     * volatile：改完立即生效，不需要重挂插件——但只约束**之后**的挂载，已在跑的进程
+     * 不强杀（强杀会让正用着它的会话当场失去 mcp__codegraph__*）。
+     */
+    maxMcpProcesses: z.number().default(-1).volatile(),
+    /**
+     * 是否让 AI 给每个项目写一句「这个项目在做什么」（默认开）。
+     *
+     * 触发条件刻意窄：只有项目「正在开发」（索引后仍有改动）且距上次校准超过
+     * `summaryIntervalHours` 才调模型——闲着的项目不会被反复生成。
+     */
+    summaryAi: z.boolean().default(true),
+    /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
+    summaryIntervalHours: z.natural().default(24),
+    /**
+     * 空闲回收：超过 N 分钟没用到 codegraph 工具，就释放该会话的 MCP 进程。
+     *
+     * 默认 60 分钟，**最低 30**（回收集得太勤反而会因为反复 spawn+握手把体验弄差）。
+     * `0` = 关闭回收，进程常驻到会话结束。
+     */
+    idleRecycleMinutes: z.natural().default(60),
     /** codegraph CLI 命令，默认 `codegraph`。 */
     command: z.string().default('codegraph'),
     /** 查询类命令超时毫秒数，默认 60000。 */
@@ -1928,7 +1980,23 @@ function tryParseJson(text) {
 /** 有界登记表：容量固定，避免长期运行无限增长。 */
 const REGISTRY_LIMIT = 50;
 /**
- * 项目登记表（内存态、每实例一份）。
+ * 项目注册表的落盘位置（PS1「项目汇总」）。
+ *
+ * 放在 `<DSH_HOME>/storages/` 而不是插件自己的目录：宿主已经把「跨会话留存的小数据」
+ * 收在这里，且跟着 `DSH_HOME` 走——用户整体迁移数据目录时这份清单一起搬，不用再补一份
+ * 迁移逻辑。落盘的意义是「凡是用过 codegraph 的项目都还在列表里」：原来的内存实现
+ * 宿主一重启就清空，用户每次开机都要重新把项目点一遍。
+ */
+function projectsStorePath() {
+    return join(dshHome(), 'storages', 'codegraph-projects.json');
+}
+/**
+ * `note()` 是高频调用（`/status`、`/follow`、`/projects` 每次都记），落盘做防抖：
+ * {@link SAVE_DEBOUNCE_MS} 内的多次登记合成一次写，避免只读路由带上连续的同步 IO。
+ */
+const SAVE_DEBOUNCE_MS = 500;
+/**
+ * 项目登记表：内存态 + 落盘（每实例一份）。
  *
  * 边界处理：写满 {@link REGISTRY_LIMIT} 之后**淘汰最久未见的**。
  *
@@ -1938,8 +2006,337 @@ const REGISTRY_LIMIT = 50;
  * 生效路径重新 note 一遍（时间戳刷新 → 它们永远不是「最久未见」）。所以那条承诺属于
  * `/projects` 路由，不属于这里——改调用方时别把那次重新 note 删掉。
  */
-function createProjectRegistry() {
+/**
+ * 解析落盘里的一条 AI 描述。形状不符（旧版本没有它 / 手改坏了）一律返回 undefined——
+ * 描述是锦上添花的数据，不能让一份坏记录连累整个注册表加载。
+ */
+function parseProjectSummary(raw) {
+    if (typeof raw !== 'object' || raw === null)
+        return undefined;
+    const source = raw;
+    if (typeof source.text !== 'string' || source.text.trim() === '')
+        return undefined;
+    const basis = (typeof source.basis === 'object' && source.basis !== null ? source.basis : {});
+    const origin = source.source;
+    return {
+        text: source.text.trim(),
+        at: typeof source.at === 'number' && Number.isFinite(source.at) ? source.at : Date.now(),
+        model: typeof source.model === 'string' ? source.model : 'unknown',
+        basis: {
+            fileCount: typeof basis.fileCount === 'number' ? basis.fileCount : 0,
+            lastIndexed: typeof basis.lastIndexed === 'string' ? basis.lastIndexed : '',
+        },
+        // 旧记录没有这个字段：一律当自动生成，自动校准会照常刷新它。
+        source: origin === 'manual' ? 'manual' : 'ai',
+    };
+}
+/** 顶层构建文件：用来判断每个子系统是什么技术栈（只认常见名，不做全盘扫描）。 */
+const MANIFEST_FILES = new Set([
+    'package.json', 'tsconfig.json', 'CMakeLists.txt', 'Makefile', 'meson.build',
+    'pom.xml', 'build.gradle', 'build.gradle.kts',
+    'pubspec.yaml', 'Cargo.toml', 'go.mod', 'requirements.txt', 'pyproject.toml',
+    'app.json', 'project.config.json', // 微信小程序
+    'composer.json', 'Gemfile',
+]);
+/** README 候选名（按优先级；只读第一份存在的）。 */
+const README_CANDIDATES = ['README.md', 'Readme.md', 'readme.md', 'README.zh.md', 'README.txt', 'README'];
+function safeReaddir(dir) {
+    try {
+        return readdirSync(dir);
+    }
+    catch {
+        return [];
+    }
+}
+function detectManifests(entries) {
+    const hits = [];
+    for (const name of entries) {
+        if (MANIFEST_FILES.has(name))
+            hits.push(name);
+        else if (name.endsWith('.pro') || name.endsWith('.ioc') || name.endsWith('.sln'))
+            hits.push(name);
+        else if (/^startup_stm32.*\.s$/i.test(name))
+            hits.push('startup_stm32*.s');
+    }
+    return [...new Set(hits)].slice(0, 8);
+}
+/**
+ * 读项目的「外形事实」：顶层目录、构建文件、README 首段。
+ *
+ * 刻意**不递归**：只 stat 顶层条目（一个项目通常几十个），成本固定在毫秒级。
+ * 递归扫会在大仓库上变成一次遍历几万文件，而这个描述是后台任务，不该占 IO。
+ */
+export function readProjectFacts(projectPath, name) {
+    const entries = safeReaddir(projectPath);
+    const dirs = [];
+    const loose = [];
+    for (const entry of entries) {
+        try {
+            if (statSync(join(projectPath, entry)).isDirectory())
+                dirs.push(entry);
+            else
+                loose.push(entry);
+        }
+        catch {
+            /* 权限不足 / 已被删：跳过这一个，不让整份事实失败 */
+        }
+    }
+    const topDirs = dirs.slice(0, 14).map((dir) => ({
+        name: dir,
+        manifests: detectManifests(safeReaddir(join(projectPath, dir))),
+    }));
+    let readme = '';
+    for (const candidate of README_CANDIDATES) {
+        try {
+            const full = join(projectPath, candidate);
+            if (!existsSync(full))
+                continue;
+            // 300 字足够判断用途；截断避免把一份大 README 全塞进提示词（材料越长，
+            // 推理型模型越容易把 maxTokens 全花在 thinking 上）。
+            readme = readFileSync(full, 'utf8').replace(/^\uFEFF/, '').slice(0, 300).trim();
+            break;
+        }
+        catch {
+            /* 读不了就跳过 */
+        }
+    }
+    return {
+        path: projectPath,
+        name,
+        topDirs,
+        looseFiles: loose.length,
+        manifests: detectManifests(entries),
+        readme,
+    };
+}
+/**
+ * 组装「让模型写一句项目描述」的提示词。
+ *
+ * 输出要求写死在 system 里而不是 user：模型对 system 的服从度更高，而这条约束
+ * （一句话、≤60 字、不编造业务）是唯一影响可用性的东西。
+ */
+export function buildSummaryMessages(facts, status) {
+    const languages = Array.isArray(status.languages) ? status.languages.map(String) : [];
+    const lines = [
+        '项目名：' + facts.name,
+        '文件数：' + String(status.fileCount ?? 0) + '，定义数：' + String(status.nodeCount ?? 0)
+            + '，关系数：' + String(status.edgeCount ?? 0),
+        '语言分布：' + (languages.length > 0 ? languages.join('、') : '未知'),
+        '顶层构建文件：' + (facts.manifests.length > 0 ? facts.manifests.join('、') : '无'),
+        '顶层散落文件数：' + String(facts.looseFiles),
+        '顶层目录（括号内是该目录里的构建文件）：',
+        ...facts.topDirs.map((dir) => '  - ' + dir.name
+            + (dir.manifests.length > 0 ? '（' + dir.manifests.join('、') + '）' : '')),
+    ];
+    if (facts.readme !== '') {
+        lines.push('README 首段：', facts.readme);
+    }
+    return {
+        system: [
+            '你是一个项目识别助手。根据给定的工程事实，用一句简体中文说明「这个项目是做什么的」。',
+            '硬性要求：',
+            '1. 只输出那一句话，不要引号、不要前缀、不要解释。',
+            '2. 不超过 60 个汉字。',
+            '3. 判定顺序（严格按此顺序，不要跳级）：',
+            '   a. README 若说明了用途 → 以它为准，简述用途；',
+            '   b. 否则若能在目录里识别出多个带构建文件的子系统 → 说「由 A（技术栈）、B（技术栈）组成」；',
+            '   c. 只有「没有构建文件、也没有 README、目录之间看不出主线」时，才说「这是一个混合工作区」。',
+            '   **不要因为夹带 backup / scripts / dist / db-backup 这类辅助目录就判成混合工作区**——',
+            '   它们不是子系统，不该主导整句话。',
+            '4. 只依据给定事实，不要编造业务细节（例如不要凭目录名猜「治疗什么病」）。',
+        ].join('\n'),
+        user: lines.join('\n'),
+    };
+}
+/**
+ * 枚举系统里所有 `codegraph serve --mcp` 进程。
+ *
+ * 为什么要枚举而不是记 PID：子进程是 `dsh-mcp-client` 起的，插件拿不到它的 pid。
+ * 插件热重载时若对方没把子进程收干净，唯一的补救就是按命令行找回它们。
+ *
+ * Windows 走 PowerShell CIM（`wmic` 在新系统上已被弃用），其它平台走 `ps`。
+ * 任何一步失败都返回空数组——**清理失败不能连累插件启动**。
+ */
+async function listCodegraphMcpProcesses() {
+    try {
+        if (process.platform === 'win32') {
+            const ps = 'Get-CimInstance Win32_Process | '
+                + "Where-Object { $_.CommandLine -like '*codegraph*serve*--mcp*' } | "
+                + 'Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress';
+            const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+                encoding: 'utf8',
+                timeout: 15000,
+                windowsHide: true,
+            });
+            const out = String(stdout).trim();
+            if (out === '')
+                return [];
+            const parsed = JSON.parse(out);
+            const rows = Array.isArray(parsed) ? parsed : [parsed];
+            return rows.map((row) => {
+                const item = row;
+                return {
+                    pid: Number(item.ProcessId ?? 0),
+                    ppid: Number(item.ParentProcessId ?? 0),
+                    commandLine: typeof item.CommandLine === 'string' ? item.CommandLine : '',
+                };
+            }).filter((row) => row.pid > 0);
+        }
+        const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,ppid=,args='], { encoding: 'utf8', timeout: 15000 });
+        const rows = [];
+        for (const line of String(stdout).split('\n')) {
+            const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+            if (match === null)
+                continue;
+            const commandLine = match[3];
+            if (!commandLine.includes('codegraph') || !commandLine.includes('serve') || !commandLine.includes('--mcp'))
+                continue;
+            rows.push({ pid: Number(match[1]), ppid: Number(match[2]), commandLine });
+        }
+        return rows;
+    }
+    catch {
+        return [];
+    }
+}
+/** 进程是否还活着（`kill(pid, 0)` 只探测、不发信号）。 */
+function isProcessAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0)
+        return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * 杀掉「父进程已消失」的 MCP 进程，返回被杀的 PID。
+ *
+ * 判据只有一条：**父进程不存在**。活着的会话一定有一个活着的客户端进程当父；
+ * 父没了就说明没有任何客户端能再连上它（stdio 管道另一端已断），它只是还在占内存。
+ * 这条判据刻意保守——宁可漏杀，也不误杀正在被使用的进程。
+ */
+async function killOrphanMcpProcesses(log) {
+    const killed = [];
+    for (const proc of await listCodegraphMcpProcesses()) {
+        if (proc.pid === process.pid)
+            continue;
+        if (isProcessAlive(proc.ppid))
+            continue;
+        try {
+            process.kill(proc.pid, 'SIGKILL');
+            killed.push(proc.pid);
+        }
+        catch {
+            /* 已被别人清掉 / 权限不足：都不该让清理流程中断 */
+        }
+    }
+    if (killed.length > 0) {
+        log('[dsh-codegraph] 清理孤儿 MCP 进程（父进程已退出）：' + killed.join(', '));
+    }
+    return killed;
+}
+/**
+ * 卸载时的兜底：清理**本项目路径**对应的 MCP 进程。
+ *
+ * 比孤儿判据激进一点，但只在插件卸载 / 切回 managed 时调用——那一刻这些进程
+ * 确实已经没有人用了。命令行里必须**精确包含 `--path <root>`**，所以别的项目、
+ * 别的实例的进程不会被误伤。
+ */
+async function killMcpProcessesForRoots(roots, log) {
+    if (roots.length === 0)
+        return [];
+    const wanted = roots.map((root) => root.toLowerCase());
+    const killed = [];
+    for (const proc of await listCodegraphMcpProcesses()) {
+        if (proc.pid === process.pid)
+            continue;
+        const line = proc.commandLine.toLowerCase();
+        const matched = wanted.some((root) => line.includes('--path ' + root));
+        if (!matched)
+            continue;
+        try {
+            process.kill(proc.pid, 'SIGKILL');
+            killed.push(proc.pid);
+        }
+        catch {
+            /* 同上：单条失败不影响其它 */
+        }
+    }
+    if (killed.length > 0) {
+        log('[dsh-codegraph] 卸载时回收本项目 MCP 进程：' + killed.join(', '));
+    }
+    return killed;
+}
+function createProjectRegistry(storePath = projectsStorePath()) {
     const seen = new Map();
+    // 载入：文件不存在 / JSON 损坏 / 形状不符一律当空表，**不抛错**——注册表是展示用的
+    // 辅助数据，一份坏文件不该让整个插件起不来（那会把用户锁在「插件加载失败」里）。
+    if (storePath !== undefined) {
+        try {
+            if (existsSync(storePath)) {
+                const raw = JSON.parse(readFileSync(storePath, 'utf8'));
+                const rows = Array.isArray(raw?.projects)
+                    ? (raw.projects)
+                    : [];
+                for (const row of rows) {
+                    if (typeof row !== 'object' || row === null)
+                        continue;
+                    const entry = row;
+                    if (typeof entry.path !== 'string' || entry.path.trim() === '')
+                        continue;
+                    const at = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt)
+                        ? entry.lastSeenAt
+                        : Date.now();
+                    seen.set(entry.path, {
+                        at,
+                        firstVia: typeof entry.via === 'string' && entry.via !== '' ? entry.via : '历史记录',
+                        hidden: entry.hidden === true,
+                        summary: parseProjectSummary(entry.summary),
+                        ...(typeof entry.displayName === 'string' && entry.displayName.trim() !== ''
+                            ? { displayName: entry.displayName.trim() }
+                            : {}),
+                    });
+                }
+            }
+        }
+        catch {
+            seen.clear();
+        }
+    }
+    let timer;
+    const write = () => {
+        if (storePath === undefined)
+            return;
+        try {
+            mkdirSync(dirname(storePath), { recursive: true });
+            const projects = [...seen.entries()]
+                .sort((a, b) => b[1].at - a[1].at)
+                .map(([path, info]) => ({
+                path,
+                via: info.firstVia,
+                lastSeenAt: info.at,
+                hidden: info.hidden,
+                ...(info.summary === undefined ? {} : { summary: info.summary }),
+                ...(info.displayName === undefined ? {} : { displayName: info.displayName }),
+            }));
+            writeFileAtomic(storePath, JSON.stringify({ version: 1, projects }, null, 2));
+        }
+        catch {
+            // 落盘失败不影响内存态：下一次 note 会再试
+        }
+    };
+    const scheduleSave = () => {
+        if (storePath === undefined || timer !== undefined)
+            return;
+        timer = setTimeout(() => {
+            timer = undefined;
+            write();
+        }, SAVE_DEBOUNCE_MS);
+        timer.unref?.();
+    };
     const note = (path, via) => {
         if (typeof path !== 'string')
             return;
@@ -1955,26 +2352,93 @@ function createProjectRegistry() {
         // 实测正是如此（/follow 上报的项目显示成「生效路径」）。第一次的来源才是
         // 「它是怎么进列表的」，那也正是排障时要问的。
         const existing = seen.get(key);
-        seen.set(key, { at: Date.now(), firstVia: existing?.firstVia ?? via });
-        if (seen.size <= REGISTRY_LIMIT)
-            return;
-        // 淘汰最久未见的；至少保留一个，避免集合被清空
-        const oldest = [...seen.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-        if (oldest !== undefined)
-            seen.delete(oldest[0]);
+        // `hidden` / `summary` 是用户与 AI 的既有结果，note() 绝不能重置——否则用户隐藏过的
+        // 项目会自己冒出来、已经写好的描述会在下次状态刷新时被抹掉。
+        seen.set(key, {
+            at: Date.now(),
+            firstVia: existing?.firstVia ?? via,
+            hidden: existing?.hidden === true,
+            ...(existing?.summary === undefined ? {} : { summary: existing.summary }),
+            ...(existing?.displayName === undefined ? {} : { displayName: existing.displayName }),
+        });
+        if (seen.size > REGISTRY_LIMIT) {
+            // 淘汰最久未见的；至少保留一个，避免集合被清空
+            const oldest = [...seen.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+            if (oldest !== undefined)
+                seen.delete(oldest[0]);
+        }
+        scheduleSave();
     };
     const list = () => {
         const now = Date.now();
         return [...seen.entries()]
             .map(([path, info]) => ({
             path,
+            // 自定义名优先；没改过就是目录名。
+            name: info.displayName ?? basename(path),
+            displayName: info.displayName,
             indexed: indexState(path) === 'indexed',
             seenAgoMs: Math.max(0, now - info.at),
             via: info.firstVia,
+            hidden: info.hidden,
+            summary: info.summary,
         }))
             .sort((a, b) => a.seenAgoMs - b.seenAgoMs);
     };
-    return { note, list };
+    const flush = () => {
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+        }
+        write();
+    };
+    const setHidden = (path, hidden) => {
+        if (typeof path !== 'string')
+            return false;
+        const trimmed = path.trim();
+        if (trimmed === '')
+            return false;
+        // 与 note() 同一套键归一化：前端拿到的可能是会话 cwd（monorepo 子目录），
+        // 而注册表按索引根存。
+        const key = resolveIndexedRoot(trimmed) ?? trimmed;
+        const existing = seen.get(key);
+        if (existing === undefined)
+            return false;
+        if (existing.hidden === hidden)
+            return true;
+        seen.set(key, { ...existing, hidden });
+        scheduleSave();
+        return true;
+    };
+    const setSummary = (path, summary) => {
+        if (typeof path !== 'string')
+            return false;
+        const trimmed = path.trim();
+        if (trimmed === '')
+            return false;
+        const key = resolveIndexedRoot(trimmed) ?? trimmed;
+        const existing = seen.get(key);
+        if (existing === undefined)
+            return false;
+        seen.set(key, { ...existing, summary });
+        scheduleSave();
+        return true;
+    };
+    const setDisplayName = (path, displayName) => {
+        if (typeof path !== 'string')
+            return false;
+        const trimmed = path.trim();
+        if (trimmed === '')
+            return false;
+        const key = resolveIndexedRoot(trimmed) ?? trimmed;
+        const existing = seen.get(key);
+        if (existing === undefined)
+            return false;
+        seen.set(key, { ...existing, displayName });
+        scheduleSave();
+        return true;
+    };
+    return { note, list, flush, setHidden, setSummary, setDisplayName };
 }
 /**
  * 创建采纳率收集器：订阅会话事件、按键归并。
@@ -2103,7 +2567,14 @@ agentScope,
  * CG70：本实例写托管行的那个 patch 文件（走闭包的理由同 runtime / metrics——
  * 它是 `patchPath(ctx)` 的结果，路由注册期拿不到 ctx）。
  */
-mcpPatchFile) {
+mcpPatchFile, 
+/**
+ * 手动重新生成一个项目的 AI 描述（概览页「重新生成」按钮）。
+ *
+ * 由 apply 注入而不是直接读 `config`：路由与 llm 服务不在同一作用域，而且这份
+ * 能力要等真正被调用时才去读宿主当前模型。
+ */
+generateSummary) {
     const guard = (req, res, method) => {
         const rejection = admitRoute(ctx, req);
         if (rejection !== undefined) {
@@ -2790,6 +3261,8 @@ mcpPatchFile) {
                         usage: true,
                         follow: true,
                         mcpScope: DEFAULT_MCP_SCOPE,
+                        maxMcpProcesses: -1,
+                        idleRecycleMinutes: 60,
                     };
                     // 卡片关心的是「托管行实际用哪个目录」：indexState 一律针对生效路径，
                     // defaultPath 只是跟随关闭/会话目录无索引时的回落值。
@@ -2819,6 +3292,26 @@ mcpPatchFile) {
                         mcpScopeReason: rt?.scopeDecision?.reason,
                         /** per-agent 已挂载的 agent 数（仅 per-agent 模式有意义，卡片显示进度/台账）。 */
                         agentMounts: mounts,
+                        /** 常驻子进程上限的**生效值**（用户显式值，或「本机推荐值的一半」）。 */
+                        maxMcpProcesses: effectiveMaxMcpProcesses(current.maxMcpProcesses),
+                        /** 用户在设置里显式填的值；-1 = 未设置（走自动）。 */
+                        maxMcpProcessesConfigured: typeof current.maxMcpProcesses === 'number'
+                            ? current.maxMcpProcesses
+                            : -1,
+                        /** 是否处于「按需」档（0）：此时由原生 tool 提供能力，MCP 不常驻。 */
+                        mcpOnDemand: isOnDemandMcp(current.maxMcpProcesses),
+                        /** 空闲回收分钟数（0 = 关闭回收）。 */
+                        idleRecycleMinutes: current.idleRecycleMinutes,
+                        /** 该设置的下限（界面据此限制输入）。 */
+                        idleRecycleMinMinutes: 30,
+                        /** 按本机配置算出的推荐上限，界面用它做「推荐最多 N 个」的提示。 */
+                        recommendedMaxMcpProcesses: recommendMaxMcpProcesses(cpus().length, freemem()),
+                        /**
+                         * 机器信息：提示里展示「N 核 / 可用 X GB」，让推荐值**可解释**——
+                         * 只报一个数字，用户没法判断它和自己的机器有什么关系。
+                         */
+                        hostCpuCount: cpus().length,
+                        hostFreeMemMB: Math.round(freemem() / (1024 * 1024)),
                         /** CLI 探测结果：usage 段没注入时它是原因之一；undefined = 还没探测完。 */
                         cliAvailable: cliProbe.get().available,
                         /**
@@ -2985,8 +3478,8 @@ mcpPatchFile) {
                 const body = await readPostBody(req, res);
                 if (body === undefined)
                     return;
-                // 只认这三个布尔键 + mcpScope：defaultPath 走 /default-path（它有目录与索引
-                // 校验），其余安装级旋钮（command / 超时 / indexForce）故意不给写入口。
+                // 只认这四个布尔键 + mcpScope + maxMcpProcesses：defaultPath 走 /default-path
+                // （它有目录与索引校验），其余安装级旋钮（command / 超时 / indexForce）故意不给写入口。
                 const patch = {};
                 for (const key of ['announceToAgent', 'usageGuidance', 'mcpIntegration', 'followSession']) {
                     const value = body[key];
@@ -2998,6 +3491,24 @@ mcpPatchFile) {
                     }
                     patch[key] = value;
                 }
+                if (body.maxMcpProcesses !== undefined) { // 0 = 交给默认策略（本机推荐值的一半）。非法值**报错**而不是静默回落：这是
+                    // 用户显式输入的数字，静默改成别的值会让界面显示与实际生效的不一致。
+                    const value = body.maxMcpProcesses;
+                    if (typeof value !== 'number' || !Number.isInteger(value) || value < -1) {
+                        writeJson(res, 400, { error: 'maxMcpProcesses 必须是整数：-1 = 自动（本机推荐值一半）、0 = 按需、N = 常驻上限' });
+                        return;
+                    }
+                    patch.maxMcpProcesses = value;
+                }
+                if (body.idleRecycleMinutes !== undefined) {
+                    // 0 = 关闭回收；否则最低 30（低于这个值反复 spawn+握手比常驻更费时间）。
+                    const value = body.idleRecycleMinutes;
+                    if (typeof value !== 'number' || !Number.isInteger(value) || (value !== 0 && value < 30)) {
+                        writeJson(res, 400, { error: 'idleRecycleMinutes 必须是 0（关闭）或不小于 30 的整数' });
+                        return;
+                    }
+                    patch.idleRecycleMinutes = value;
+                }
                 if (body.mcpScope !== undefined) {
                     // 非法模式**报错**而不是静默回落：这是用户显式选择，写进去一个不认识的值会让
                     // 卡片显示的模式与实际生效的不一致（实际由 normalizeMcpScope 回落）。
@@ -3008,7 +3519,7 @@ mcpPatchFile) {
                     patch.mcpScope = body.mcpScope;
                 }
                 if (Object.keys(patch).length === 0) {
-                    writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope）' });
+                    writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope / maxMcpProcesses）' });
                     return;
                 }
                 const rt = runtime();
@@ -3274,6 +3785,210 @@ mcpPatchFile) {
                     indexedCount: items.filter((item) => item.indexed).length,
                     effectivePath: effective,
                 });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/list',
+            handler: async (req, res) => {
+                // PS1「项目汇总」：左栏候选清单。与 /projects 共用同一份注册表，差别有两点——
+                //  ① 纯只读、**不触发任何探测**：列表页每次挂载都会调它，不能顺带跑 CLI；
+                //  ② 每条带 `name`（目录名），左栏直接当显示名，省掉前端再切一次路径。
+                // 三个大数字（文件 / 定义 / 关系）等用户选中项目后由 /status 拉——那是详情页的事。
+                if (!guard(req, res, 'GET'))
+                    return;
+                const rt = runtime();
+                const current = rt?.current;
+                // 与 /projects 同一条约定：当前生效 / 默认 / 会话路径每次都补登记，
+                // 否则用户正用着的那个项目可能不在列表里（列表按「最近见过」排序，它必须在内）。
+                if (current !== undefined)
+                    projects.note(current.defaultPath, '默认项目');
+                if (rt?.sessionPath !== undefined)
+                    projects.note(rt.sessionPath, '活动会话');
+                const effective = effectiveProjectPath(rt);
+                projects.note(effective, '生效路径');
+                const items = projects.list();
+                writeJson(res, 200, {
+                    ok: true,
+                    projects: items,
+                    indexedCount: items.filter((item) => item.indexed).length,
+                    effectivePath: effective,
+                    defaultPath: current?.defaultPath ?? null,
+                });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/visibility',
+            handler: async (req, res) => {
+                // PS1 列表项级「显示 / 隐藏」：只改可见性，不动注册记录与索引，所以随时可逆。
+                // 隐藏过的项目仍会出现在 summary/list 里（带 hidden:true）——否则全局设置页
+                // 就没有恢复入口了。
+                if (!guard(req, res, 'POST'))
+                    return;
+                const body = await readPostBody(req, res);
+                if (body === undefined)
+                    return;
+                const target = typeof body.path === 'string' ? body.path.trim() : '';
+                if (target === '') {
+                    writeJson(res, 400, { error: '缺少 path 参数' });
+                    return;
+                }
+                if (typeof body.hidden !== 'boolean') {
+                    writeJson(res, 400, { error: 'hidden 必须是布尔值' });
+                    return;
+                }
+                if (!projects.setHidden(target, body.hidden)) {
+                    writeJson(res, 404, { error: '这个项目还没被登记过: ' + target });
+                    return;
+                }
+                writeJson(res, 200, { ok: true, path: target, hidden: body.hidden, projects: projects.list() });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/rename',
+            handler: async (req, res) => {
+                // 项目显示名。空字符串 = 恢复目录名；只影响**显示**，注册表的键始终是路径。
+                if (!guard(req, res, 'POST'))
+                    return;
+                const body = await readPostBody(req, res);
+                if (body === undefined)
+                    return;
+                const target = typeof body.path === 'string' ? body.path.trim() : '';
+                if (target === '') {
+                    writeJson(res, 400, { error: '缺少 path 参数' });
+                    return;
+                }
+                const raw = typeof body.name === 'string' ? body.name.trim() : '';
+                if (raw.length > 60) {
+                    writeJson(res, 400, { error: '项目名不能超过 60 个字符' });
+                    return;
+                }
+                if (!projects.setDisplayName(target, raw === '' ? undefined : raw)) {
+                    writeJson(res, 404, { error: '这个项目还没被登记过: ' + target });
+                    return;
+                }
+                writeJson(res, 200, { ok: true, path: target, name: raw, projects: projects.list() });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/describe',
+            handler: async (req, res) => {
+                // 手动写「这个项目在做什么」。空字符串 = 清除，交回自动校准。
+                // 手写的标记成 `source: 'manual'`，后台校准会跳过它——否则刚写的会被覆盖。
+                if (!guard(req, res, 'POST'))
+                    return;
+                const body = await readPostBody(req, res);
+                if (body === undefined)
+                    return;
+                const target = typeof body.path === 'string' ? body.path.trim() : '';
+                if (target === '') {
+                    writeJson(res, 400, { error: '缺少 path 参数' });
+                    return;
+                }
+                const text = typeof body.text === 'string' ? body.text.trim() : '';
+                if (text.length > 500) {
+                    writeJson(res, 400, { error: '描述不能超过 500 个字符' });
+                    return;
+                }
+                const ok = text === ''
+                    ? projects.setSummary(target, undefined)
+                    : projects.setSummary(target, {
+                        text,
+                        at: Date.now(),
+                        model: 'manual',
+                        basis: { fileCount: 0, lastIndexed: '' },
+                        source: 'manual',
+                    });
+                if (!ok) {
+                    writeJson(res, 404, { error: '这个项目还没被登记过: ' + target });
+                    return;
+                }
+                writeJson(res, 200, { ok: true, path: target, text, projects: projects.list() });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/generate',
+            handler: async (req, res) => {
+                // 手动重新生成一个项目的 AI 描述（概览页的「重新生成」按钮）。
+                // force：跳过「正在开发」与 24 小时间隔两道闸——用户点了就是明确要现在生成。
+                if (!guard(req, res, 'POST'))
+                    return;
+                const body = await readPostBody(req, res);
+                if (body === undefined)
+                    return;
+                const target = typeof body.path === 'string' ? body.path.trim() : '';
+                if (target === '') {
+                    writeJson(res, 400, { error: '缺少 path 参数' });
+                    return;
+                }
+                const result = await generateSummary(target);
+                if (!result.ok) {
+                    writeJson(res, 502, { error: result.error });
+                    return;
+                }
+                writeJson(res, 200, { ok: true, path: target, text: result.text, projects: projects.list() });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/processes',
+            handler: async (req, res) => {
+                // 「这个项目现在有几个 MCP 子进程」——纯只读，数据来自 per-agent 挂载台账。
+                // `path` 省略时统计全部（管理页用）；给了就只数 root 匹配的那些。
+                if (!guard(req, res, 'GET'))
+                    return;
+                const params = queryString(req.url);
+                const target = params.get('path')?.trim() ?? '';
+                const scope = agentScope();
+                const records = scope?.mounter?.records?.() ?? [];
+                const matches = records.filter((record) => record.mounted === true
+                    && (target === ''
+                        || (typeof record.root === 'string' && record.root.toLowerCase() === target.toLowerCase())));
+                writeJson(res, 200, {
+                    ok: true,
+                    path: target,
+                    processes: matches.length,
+                    agents: matches.map((record) => ({ id: record.id, cwd: record.cwd ?? null, at: record.at })),
+                    mode: scope?.decision?.mode ?? 'managed',
+                });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/processes/close',
+            handler: async (req, res) => {
+                // 手动关闭一个项目的常驻进程。
+                //
+                // 只 detach、**不删注册记录**：下次会话打开时 attach 会按当时的规则重新挂
+                // ——这正是「开启还是按当前规则」，所以不需要额外的「已启用/已停用」状态。
+                if (!guard(req, res, 'POST'))
+                    return;
+                const body = await readPostBody(req, res);
+                if (body === undefined)
+                    return;
+                // 两种粒度：`agentId` 关单个会话；`path` 关整个项目的所有会话。
+                const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+                const target = typeof body.path === 'string' ? body.path.trim() : '';
+                if (agentId === '' && target === '') {
+                    writeJson(res, 400, { error: '缺少 path 或 agentId 参数' });
+                    return;
+                }
+                const mounter = agentScope()?.mounter;
+                if (mounter === undefined || typeof mounter.detachByRoot !== 'function') {
+                    writeJson(res, 409, { error: '当前不是 per-agent 模式（managed 下没有按项目独立的进程）' });
+                    return;
+                }
+                if (agentId !== '') {
+                    const closed = mounter.detachByAgentId(agentId) ? 1 : 0;
+                    writeJson(res, 200, { ok: true, agentId, closed });
+                    return;
+                }
+                const closed = mounter.detachByRoot(target);
+                writeJson(res, 200, { ok: true, path: target, closed });
             },
         },
         {
@@ -3558,6 +4273,15 @@ const plugin = definePlugin({
          * 兜住服务迟到（CG69）；两者都拿不到就只是不启用 per-agent。
          */
         let mounter;
+        /**
+         * 当前生效的「常驻上限」输入值（`ResolvedSettings.maxMcpProcesses` 的镜像）。
+         *
+         * 为什么不用 apply 期的 `config`：设置是 volatile 的，改完不重挂插件，而 `config`
+         * 是挂载时的快照。这里由 `resolved` / `sync` 每次解析后写入，`maxMounts` 闭包现读。
+         */
+        let maxMcpProcessesNow = config.maxMcpProcesses;
+        /** 空闲回收分钟数的镜像：与 `maxMcpProcessesNow` 同源，每次解析后刷新。 */
+        let idleRecycleNow = typeof config.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : 60;
         const getMounter = () => mounter;
         /**
          * 读 agent 服务；拿不到（含「提供者还没 ACTIVE」）一律返回 undefined，不抛。
@@ -3613,6 +4337,8 @@ const plugin = definePlugin({
             cliAvailable: () => cliProbeState.available,
             resolveRoot: resolveIndexedRoot,
             isIndexed: (cwd) => indexState(cwd) === 'indexed',
+            // volatile：每次挂载现读当前设置，改完不用重挂插件就生效。
+            maxMounts: () => effectiveMaxMcpProcesses(maxMcpProcessesNow),
             logger: { log: (message) => console.log(message), warn: (message) => console.warn(message) },
         });
         /**
@@ -3654,6 +4380,377 @@ const plugin = definePlugin({
             console.warn('[dsh-codegraph] agent 事件订阅失败（per-agent 模式不可用，保持 managed）：'
                 + (error instanceof Error ? error.message : String(error)));
         }
+        /**
+         * 子进程生命周期兜底：**插件卸载/重载时不留孤儿进程**。
+         *
+         * 实测（2026-12-06）：热重载十几次之后，系统里挂着一个 1.78GB 的
+         * `codegraph serve --mcp`，父进程早已消失——`dsh-mcp-client` 的 fiber.dispose
+         * 并不总能把它带走。于是分成两道清理：
+         *   ① 启动后 5 秒（避开启动高峰）：只杀**父进程已死**的孤儿，绝不碰活着的会话；
+         *   ② 本插件卸载时：先让正常 dispose 走 1.5 秒，再把**本插件挂载过的项目路径**
+         *      对应的进程收干净。
+         *
+         * 两处都是 fire-and-forget，清理失败只记日志——子进程收尾不该影响插件启动或退出。
+         */
+        ctx.effect(() => {
+            /*
+             * 测试环境直接跳过：这里会起 PowerShell / ps 去枚举系统进程，既拖慢用例，
+             * 也会把探测超时、用例超时这些计时器搅乱（实测让 CG65 与一个 20s 用例变红）。
+             * 清理逻辑依赖真实系统进程表，本来也不适合在单测里覆盖。
+             */
+            if (process.env.VITEST === 'true' || process.env.NODE_ENV === 'test') {
+                // 进程清理跳过，但**注册表落盘不能跳过**：这是卸载路径上唯一的 flush 点。
+                return () => { projectRegistry.flush(); };
+            }
+            const startupTimer = setTimeout(() => {
+                void killOrphanMcpProcesses((message) => console.log(message)).catch(() => { });
+            }, 5000);
+            startupTimer.unref?.();
+            return () => {
+                /*
+                 * 先把注册表挂起的写入落盘（`note`/`setHidden`/`setSummary` 走 500ms 防抖，
+                 * 定时器还 unref 了）。不在这里 flush 的话，「点了隐藏 / 刚生成完描述」之后
+                 * 500ms 内发生的重载或退出会把那次改动丢掉——表现就是「关掉的项目又回来了」。
+                 */
+                projectRegistry.flush();
+                clearTimeout(startupTimer);
+                // 卸载前先把「还活着的项目」记下来：卸载后挂载表会被清空，之后就不知道该收哪些。
+                const roots = [...new Set((getMounter()?.records() ?? [])
+                        .filter((record) => record.mounted === true && typeof record.root === 'string')
+                        .map((record) => record.root))];
+                getMounter()?.detachAll();
+                const cleanupTimer = setTimeout(() => {
+                    void killOrphanMcpProcesses((message) => console.log(message)).catch(() => { });
+                    void killMcpProcessesForRoots(roots, (message) => console.log(message)).catch(() => { });
+                }, 1500);
+                cleanupTimer.unref?.();
+            };
+        });
+        /*
+         * 「按需」档的原生工具（maxMcpProcesses = 0）。
+         *
+         * 为什么需要它：按需档下**一个 MCP 子进程都不常驻**，但模型要能看见工具就必须有
+         * 注册记录 —— 所以改由插件自己 `tools.register` 一个，`execute` 里临时 spawn
+         * `codegraph explore`、读 stdout、进程随后退出。两次调用之间进程数为 0。
+         *
+         * `when` 让它在**常驻档不可见**：常驻档由 MCP 提供同样的能力，两份实现同时出现
+         * 等于给模型两个选择（而且同名工具名会冲突）。
+         *
+         * 注册失败/宿主没有 tools 服务时只告警：常驻档本来就不依赖它。
+         */
+        ctx.effect(() => {
+            const registry = ctx.get?.('tools');
+            if (registry === undefined || typeof registry.register !== 'function') {
+                console.warn('[dsh-codegraph] 宿主没有 tools 服务：按需档不可用（managed / per-agent 常驻不受影响）');
+                return () => { };
+            }
+            try {
+                return registry.register({
+                    name: 'codegraph_explore',
+                    description: 'Query the CodeGraph symbol index for the current project (symbols, callers, '
+                        + 'callees, impact) and get the relevant source plus its call path. '
+                        + 'Runs on demand: the CLI starts for this call and exits afterwards.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            query: {
+                                type: 'string',
+                                description: 'A natural-language question, or the symbol / file names to look up.',
+                            },
+                            path: {
+                                type: 'string',
+                                description: 'Project directory to query; defaults to the effective project.',
+                            },
+                        },
+                        required: ['query'],
+                    },
+                    output: {
+                        schema: { type: 'string' },
+                        render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
+                    },
+                    // explore 要读整个索引；给足预算（与 CLI 查询超时同档）。
+                    timeoutMs: DEFAULT_CLI_TIMEOUT_MS,
+                    // 每次调用是一个独立进程，互不共享状态。
+                    isConcurrencySafe: () => true,
+                    execute: async (args, exec) => {
+                        const raw = args;
+                        const query = typeof raw?.query === 'string' ? raw.query.trim() : '';
+                        if (query === '')
+                            throw new Error('缺少 query 参数');
+                        const requested = typeof raw?.path === 'string' ? raw.path.trim() : '';
+                        const cwd = requested !== ''
+                            ? requested
+                            : (runtimeRef === undefined ? process.cwd() : effectiveProjectPath(runtimeRef));
+                        // explore 输出是 markdown（不是 JSON），所以直接拿原文，与 /explore 路由同源。
+                        return await runCodegraph(cli.command, exploreArgs(cwd, query), cwd, cli.cliTimeoutMs, exec.signal);
+                    },
+                }, { when: () => isOnDemandMcp(maxMcpProcessesNow) });
+            }
+            catch (error) {
+                console.warn('[dsh-codegraph] 注册按需工具失败：' + (error instanceof Error ? error.message : String(error)));
+                return () => { };
+            }
+        });
+        /* ================== AI 项目描述（概览页「这个项目在做什么」） ================== */
+        const getHostService = (name) => {
+            try {
+                return ctx.get?.(name);
+            }
+            catch {
+                return undefined;
+            }
+        };
+        /**
+         * 生成/刷新一个项目的 AI 描述。
+         *
+         * 三个刻意的边界：
+         *   ① 只有「正在开发」（索引后仍有改动，或索引时间变了）才值得调模型——闲着的
+         *      项目不烧 token，这也正是「项目正在开发的时候才校准」的落地方式；
+         *   ② 同一项目两次生成至少间隔 `summaryIntervalHours`（默认 24h），`force` 可绕过；
+         *   ③ 失败**不动旧描述**——把已经写好的那句清掉，比写一句差的更糟。
+         */
+        const generateProjectSummary = async (projectPath, options) => {
+            const existing = projectRegistry.list().find((entry) => entry.path === projectPath);
+            if (existing === undefined)
+                return { ok: false, error: '项目还没登记' };
+            if (!options.force && existing.summary !== undefined
+                && Date.now() - existing.summary.at < options.intervalHours * 3600_000) {
+                return { ok: false, error: '距上次校准不足 ' + options.intervalHours + ' 小时' };
+            }
+            let status;
+            try {
+                const output = await runCodegraph(cli.command, ['status', '--json', '--', projectPath], projectPath, cli.cliTimeoutMs);
+                status = JSON.parse(output);
+            }
+            catch (error) {
+                return { ok: false, error: '读取索引状态失败：' + (error instanceof Error ? error.message : String(error)) };
+            }
+            const pendingRaw = status.pendingChanges;
+            const pending = typeof pendingRaw === 'object' && pendingRaw !== null
+                ? pendingRaw
+                : {};
+            const pendingTotal = Number(pending.added ?? 0) + Number(pending.modified ?? 0) + Number(pending.removed ?? 0);
+            const lastIndexed = String(status.lastIndexed ?? '');
+            const indexMoved = existing.summary !== undefined
+                && existing.summary.basis.lastIndexed !== ''
+                && existing.summary.basis.lastIndexed !== lastIndexed;
+            // 没有开发活动就不调模型（force 是用户手动点「重新生成」，必须放行）。
+            if (!options.force && pendingTotal === 0 && !indexMoved) {
+                return { ok: false, error: '项目最近没有开发活动' };
+            }
+            const facts = readProjectFacts(projectPath, existing.name);
+            const prompt = buildSummaryMessages(facts, status);
+            const llm = getHostService('llm');
+            if (llm === undefined || typeof llm.stream !== 'function') {
+                return { ok: false, error: '宿主没有 llm 服务' };
+            }
+            const selectionService = getHostService('agentDefaultModel');
+            let selection = {};
+            try {
+                selection = (selectionService?.currentSelection?.() ?? {});
+            }
+            catch {
+                selection = {};
+            }
+            const provider = typeof selection.provider === 'string' ? selection.provider : '';
+            const model = typeof selection.model === 'string' ? selection.model : '';
+            if (provider === '' || model === '') {
+                return { ok: false, error: '拿不到宿主当前默认模型（agentDefaultModel）' };
+            }
+            let text = '';
+            try {
+                const stream = llm.stream({
+                    provider,
+                    model,
+                    system: prompt.system,
+                    messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
+                    /*
+                     * 预算给足 2000：主力模型可能是**推理型**，thinking 与正文共用 maxTokens。
+                     * 实测 300 会把正文截成「由 dsh-plugin-k」；900 在「20 个目录 + 长 README」
+                     * 的材料上仍会撞 max-tokens。材料这边同步砍到 14 个目录 / 300 字 README，
+                     * 两头收紧才稳定。描述本身只几十字，多给的预算不会被浪费。
+                     */
+                    maxTokens: 2000,
+                    temperature: 0,
+                });
+                for await (const raw of stream) {
+                    const chunk = raw;
+                    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+                        text += chunk.text;
+                    }
+                    else if (chunk.type === 'finish') {
+                        const kind = chunk.reason?.kind;
+                        // max-tokens 也是失败：半句话比没有更糟（用户会当成完整结论）。
+                        if (kind === 'error' || kind === 'aborted' || kind === 'max-tokens') {
+                            const reason = typeof chunk.failure?.message === 'string'
+                                ? chunk.failure.message
+                                : String(kind ?? '未知');
+                            return { ok: false, error: '模型调用未正常结束：' + reason };
+                        }
+                    }
+                }
+            }
+            catch (error) {
+                return { ok: false, error: '模型调用异常：' + (error instanceof Error ? error.message : String(error)) };
+            }
+            // 清洗：压成一行、去掉模型爱加的引号，再截到 120 字（提示词说的是 60，模型偶尔会超）。
+            const cleaned = text
+                .replace(/[\r\n]+/g, ' ')
+                .replace(/^[\s"'“”「」]+/, '')
+                .replace(/[\s"'“”「」]+$/, '')
+                .trim()
+                .slice(0, 120);
+            // 太短的一律当失败：实测出现过被截断成「由 dsh-plugin-k」的半句话，
+            // 存进去会被当成完整结论展示。
+            if (cleaned.length < 8) {
+                return { ok: false, error: '模型返回的描述过短（' + cleaned.length + ' 字），已丢弃' };
+            }
+            projectRegistry.setSummary(projectPath, {
+                text: cleaned,
+                at: Date.now(),
+                model: provider + '/' + model,
+                basis: { fileCount: Number(status.fileCount ?? 0), lastIndexed },
+                source: 'ai',
+            });
+            return { ok: true, text: cleaned };
+        };
+        /**
+         * 后台校准：每 30 分钟挑**一个**「开发中且到期」的项目生成描述。
+         *
+         * 一次只做一个——多项目同时调模型会挤占用户自己的请求，而描述本来就不急着更新。
+         * 定时器 unref，不让它拖住宿主退出。
+         */
+        ctx.effect(() => {
+            const intervalMs = 30 * 60_000;
+            const timer = setInterval(() => {
+                void (async () => {
+                    if (config.summaryAi === false)
+                        return;
+                    const hours = typeof config.summaryIntervalHours === 'number' && config.summaryIntervalHours > 0
+                        ? config.summaryIntervalHours
+                        : 24;
+                    const now = Date.now();
+                    const candidate = projectRegistry.list()
+                        .filter((entry) => entry.hidden !== true && entry.indexed)
+                        // 用户手改过的描述不再自动覆盖——那是他明确写下的内容。
+                        .filter((entry) => entry.summary?.source !== 'manual')
+                        .filter((entry) => entry.summary === undefined || now - entry.summary.at >= hours * 3600_000)
+                        // 最近打开的优先：它更可能正是用户此刻在看的项目。
+                        .sort((a, b) => a.seenAgoMs - b.seenAgoMs)[0];
+                    if (candidate === undefined)
+                        return;
+                    const result = await generateProjectSummary(candidate.path, { force: false, intervalHours: hours });
+                    // 「没有开发活动 / 还没到期」是常态，不打日志；其它错误才值得记。
+                    if (!result.ok
+                        && !result.error.includes('没有开发活动')
+                        && !result.error.includes('不足')) {
+                        console.warn('[dsh-codegraph] 生成项目描述失败（' + candidate.name + '）：' + result.error);
+                    }
+                })();
+            }, intervalMs);
+            timer.unref?.();
+            return () => clearInterval(timer);
+        });
+        /* ================== 空闲回收（MCP 进程） ================== */
+        /**
+         * agent id → 最后一次真正用到 codegraph 工具的时刻。
+         *
+         * 常驻进程要把整个索引装进内存，占用量远高于空 Node 基线——所以「不用了就把
+         * 内存还回去」比任何时候都重要。
+         */
+        const lastCodegraphUse = new Map();
+        /** 被空闲回收过的 agent id：下次它发消息时要按当时的规则重新挂上。 */
+        const idleReclaimed = new Set();
+        ctx.effect(() => {
+            const on = ctx.on;
+            if (typeof on !== 'function')
+                return () => { };
+            let dispose;
+            try {
+                dispose = on.call(ctx, 'session/event', (...args) => {
+                    const session = args[0];
+                    const sessionId = typeof session?.id === 'string' ? session.id : '';
+                    if (sessionId === '')
+                        return;
+                    const event = args[1];
+                    if (event === null || typeof event !== 'object')
+                        return;
+                    // 「用过」的判据：MCP 工具叫 `mcp__codegraph__*`，按需档的原生工具叫
+                    // `codegraph_*`——两种都要算，否则切到按需档后回收计时永远不动。
+                    if (event.type === 'tool/call') {
+                        const name = typeof event.data?.name === 'string' ? event.data.name : '';
+                        if (name.startsWith('mcp__codegraph__') || name.startsWith('codegraph_')) {
+                            lastCodegraphUse.set(sessionId, Date.now());
+                        }
+                        return;
+                    }
+                    // 被回收过的会话又发消息了 → 按**当时的规则**重新挂。
+                    //
+                    // 时序代价：这条事件与「宿主组装工具列表」谁先谁后不由插件决定，所以**本回合**
+                    // 模型可能仍看不到 codegraph 工具，下一条消息才恢复。这是空闲回收的固有代价，
+                    // 不做「假装工具还在」的假象。
+                    if (event.type !== 'user/message')
+                        return;
+                    if (!idleReclaimed.has(sessionId))
+                        return;
+                    idleReclaimed.delete(sessionId);
+                    const agents = getHostService('agents');
+                    const agent = agents?.get?.(sessionId);
+                    if (agent === undefined || agent === null)
+                        return;
+                    whenEnvReady(ctx, () => {
+                        const mounter = getMounter();
+                        if (mounter === undefined)
+                            return;
+                        mounter.attach(agent, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE);
+                        console.log('[dsh-codegraph] 空闲回收后重新挂载：' + sessionId);
+                    });
+                });
+            }
+            catch (error) {
+                console.warn('[dsh-codegraph] 订阅 session/event 失败（空闲回收不可用）：'
+                    + (error instanceof Error ? error.message : String(error)));
+                return () => { };
+            }
+            return () => {
+                if (typeof dispose === 'function')
+                    dispose();
+            };
+        });
+        /**
+         * 每分钟扫一次挂载表，回收「超过 N 分钟没用过」的会话。
+         *
+         * 一分钟一轮是**检查频率**，真正多久回收由 `idleRecycleNow` 决定（默认 60 分钟，
+         * 最低 30）。检查本身只遍历几十条记录，开销可以忽略。
+         */
+        ctx.effect(() => {
+            const timer = setInterval(() => {
+                // 0 = 关闭回收；其它值下限 30——低于 30 反复 spawn+握手比常驻更费时间。
+                const minutes = idleRecycleNow === 0 ? 0 : Math.max(30, Number(idleRecycleNow) || 60);
+                if (minutes === 0)
+                    return;
+                const mounter = getMounter();
+                if (mounter === undefined)
+                    return;
+                const now = Date.now();
+                for (const record of mounter.records()) {
+                    if (record.mounted !== true)
+                        continue;
+                    // 从没用过时按「挂载时刻」起算，刚挂上的不会立刻被回收。
+                    const last = Math.max(lastCodegraphUse.get(record.id) ?? 0, record.at);
+                    if (now - last < minutes * 60_000)
+                        continue;
+                    if (!mounter.detachByAgentId(record.id))
+                        continue;
+                    idleReclaimed.add(record.id);
+                    lastCodegraphUse.delete(record.id);
+                    console.log('[dsh-codegraph] 空闲回收：' + record.id + ' 已 '
+                        + Math.round((now - last) / 60_000) + ' 分钟未用 codegraph，MCP 进程已释放');
+                }
+            }, 60_000);
+            timer.unref?.();
+            return () => clearInterval(timer);
+        });
         /**
          * CG69：**agent 服务迟到**时补一次裁决（上面那次 apply 期探测的兜底）。
          *
@@ -3951,7 +5048,12 @@ const plugin = definePlugin({
         }, getRuntime, () => metricsCollector.access, projectRegistry, () => {
             const rt = runtimeRef;
             return { mounter: rt?.mounter, decision: rt?.scopeDecision };
-        }, () => patchPath(ctx));
+        }, () => patchPath(ctx), (path) => generateProjectSummary(path, {
+            force: true,
+            intervalHours: typeof config.summaryIntervalHours === 'number' && config.summaryIntervalHours > 0
+                ? config.summaryIntervalHours
+                : 24,
+        }));
         ctx.inject(['webServer'], (webCtx) => {
             webCtx.effect(() => {
                 const server = webCtx.webServer;
@@ -4005,6 +5107,15 @@ const plugin = definePlugin({
                         usage: (typeof stored?.usageGuidance === 'boolean' ? stored.usageGuidance : undefined) ?? usageDefault,
                         follow: (typeof stored?.followSession === 'boolean' ? stored.followSession : undefined) ?? followDefault,
                         mcpScope: normalizeMcpScope(stored?.mcpScope ?? config?.mcpScope, DEFAULT_MCP_SCOPE),
+                        // -1 = 未设置 → 走「本机推荐值的一半」，见 effectiveMaxMcpProcesses。
+                        // **不能写 0**：0 是「按需」档（非常驻），把未设置兜成 0 会让所有默认配置
+                        // 悄悄变成按需模式（测试里表现为「per-agent 一个都挂不上」）。
+                        maxMcpProcesses: typeof stored?.maxMcpProcesses === 'number'
+                            ? stored.maxMcpProcesses
+                            : (typeof config?.maxMcpProcesses === 'number' ? config.maxMcpProcesses : -1),
+                        idleRecycleMinutes: typeof stored?.idleRecycleMinutes === 'number'
+                            ? stored.idleRecycleMinutes
+                            : (typeof config?.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : 60),
                     };
                 };
                 const logOutcome = (changed, status) => {
@@ -4017,6 +5128,8 @@ const plugin = definePlugin({
                     const resolved = resolveStored(stored);
                     // 先更新解析值再算生效路径（跟随判定读的就是它们）
                     runtime.current = resolved;
+                    maxMcpProcessesNow = resolved.maxMcpProcesses;
+                    idleRecycleNow = resolved.idleRecycleMinutes;
                     // P0 模式裁决：要在写盘**之前**定下来——per-agent 时托管行必须挂起（互斥），
                     // 而挂起本身也要落盘。
                     const decision = resolveScopeMode({
@@ -4068,7 +5181,11 @@ const plugin = definePlugin({
                 usage: usageDefault,
                 follow: followDefault,
                 mcpScope: mcpScopeDefault,
+                maxMcpProcesses: typeof config?.maxMcpProcesses === 'number' ? config.maxMcpProcesses : -1,
+                idleRecycleMinutes: typeof config?.idleRecycleMinutes === 'number' ? config.idleRecycleMinutes : 60,
             };
+            maxMcpProcessesNow = resolved.maxMcpProcesses;
+            idleRecycleNow = resolved.idleRecycleMinutes;
             const runtime = {
                 current: resolved,
                 mounter: getMounter(),
@@ -4083,8 +5200,14 @@ const plugin = definePlugin({
                         usage: typeof stored?.usageGuidance === 'boolean' ? stored.usageGuidance : resolved.usage,
                         follow: typeof stored?.followSession === 'boolean' ? stored.followSession : resolved.follow,
                         mcpScope: normalizeMcpScope(stored?.mcpScope ?? config?.mcpScope, DEFAULT_MCP_SCOPE),
+                        maxMcpProcesses: typeof stored?.maxMcpProcesses === 'number' ? stored.maxMcpProcesses : resolved.maxMcpProcesses,
+                        idleRecycleMinutes: typeof stored?.idleRecycleMinutes === 'number'
+                            ? stored.idleRecycleMinutes
+                            : resolved.idleRecycleMinutes,
                     };
                     runtime.current = next;
+                    maxMcpProcessesNow = next.maxMcpProcesses;
+                    idleRecycleNow = next.idleRecycleMinutes;
                     const decision = resolveScopeMode({
                         config: config?.mcpScope,
                         stored: stored?.mcpScope,

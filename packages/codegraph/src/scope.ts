@@ -226,6 +226,40 @@ export interface AgentMountRecord {
   at: number
 }
 
+/**
+ * 每个 codegraph MCP 子进程的内存预算（MB）。
+ *
+ * 按 **2 GB / 进程** 估算：进程要把整个索引（SQLite + 图元数据）读进内存，不是空
+ * Node 基线那种量级。低估的后果是「推荐上限」看起来能开很多个，实际一开就吃满内存。
+ */
+export const MCP_PROCESS_MEMORY_MB = 2048
+
+/** 推荐上限的硬顶：再大就不是「多项目并行」，而是把整台机器交给 codegraph。 */
+export const MAX_MCP_PROCESSES_CAP = 16
+
+/**
+ * 按机器规格推荐「最多常驻几个 MCP 子进程」。
+ *
+ * 取 CPU 逻辑核数与可用内存容纳量的较小者，夹在 `1..MAX_MCP_PROCESSES_CAP`。
+ * 参数化（而不是内部读 `os`）是为了能进 vitest——判定逻辑不该依赖跑测试那台机器。
+ */
+export function recommendMaxMcpProcesses(cpuCount: number, freeMemBytes: number): number {
+  const memorySlots = Math.floor((freeMemBytes / (1024 * 1024)) / MCP_PROCESS_MEMORY_MB)
+  const raw = Math.min(cpuCount, memorySlots)
+  if (!Number.isFinite(raw)) return 1
+  return Math.max(1, Math.min(Math.floor(raw), MAX_MCP_PROCESSES_CAP))
+}
+
+/**
+ * 默认上限 = 推荐值的**一半**（向下取整，至少 1）。
+ *
+ * 为什么不直接用推荐值：推荐值是「机器塞满也不至于爆」的上限，拿它当默认过于宽松——
+ * 多数会话并行度远低于它。取一半留出余量，同时仍明显高于「什么都不设」的随机性。
+ */
+export function defaultMaxMcpProcesses(cpuCount: number, freeMemBytes: number): number {
+  return Math.max(1, Math.floor(recommendMaxMcpProcesses(cpuCount, freeMemBytes) / 2))
+}
+
 export interface AgentMounterDeps {
   /** 动态载入 `@deepseek-ai/dsh-mcp-client`；宿主没有时返回 undefined（可选依赖）。 */
   loadClient: () => Promise<unknown | undefined>
@@ -239,6 +273,11 @@ export interface AgentMounterDeps {
   resolveRoot: (cwd: string) => string | undefined
   /** 该目录是不是有效索引。 */
   isIndexed: (cwd: string) => boolean
+  /**
+   * 当前允许的常驻子进程上限（闭包读配置：设置是 volatile 的，改完要立刻生效）。
+   * `<= 0` 表示不限。
+   */
+  maxMounts: () => number
   logger: { log(message: string): void; warn(message: string): void }
 }
 
@@ -249,6 +288,19 @@ export interface AgentMounter {
   detach(agent: AgentLike): void
   /** 撤销全部挂载（切回 managed / 插件卸载时调用）。 */
   detachAll(): void
+  /**
+   * 按索引根关闭该项目的全部挂载，返回实际关闭的个数。
+   *
+   * 这是「进程情况」里手动关闭的入口：只动**这个项目**的已挂进程，别的项目不受影响。
+   * 关掉的会话会立刻失去 `mcp__codegraph__*`，下次会话重新打开时按当时的规则重新挂。
+   */
+  detachByRoot(root: string): number
+  /**
+   * 按 agent id 关闭单个挂载；返回是否真的关了一个。
+   *
+   * 空闲回收用这个：它只回收**某一个会话**的进程，不影响同项目的其他会话。
+   */
+  detachByAgentId(id: string): boolean
   /** 当前挂载记录快照（按 agent id）。 */
   records(): AgentMountRecord[]
   /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */
@@ -335,6 +387,44 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     })
     if (!decision.mount) {
       const record: AgentMountRecord = { id, cwd, mounted: false, reason: decision.reason, at: Date.now() }
+      mounted.set(id, record)
+      return record
+    }
+
+    /*
+     * 常驻上限：数**实际在跑的 fiber**（`fibers.size`），不是 `mounted.size`——
+     * 后者含大量 `mounted: false` 的「没挂」记录，按它计会提前撞线。
+     *
+     * 超限时**不抛错**：agent/created 是 serial 派发，在这里抛会让会话创建失败，
+     * 而 codegraph 只是可选能力，没资格让会话起不来（与文件头那条失败模式一致）。
+     * 调小上限只影响**之后**的挂载；已在跑的进程不强制回收——强杀会让正在用它的
+     * 会话当场丢掉 mcp__codegraph__*。
+     */
+    const limit = deps.maxMounts()
+    if (limit === 0) {
+      // 「按需」档：一个常驻进程都不开。工具改由宿主的原生 tool 提供——每次调用临时
+      // spawn `codegraph` CLI、跑完即退，所以这里必须**不挂**，否则同一工具名两份来源。
+      const record: AgentMountRecord = {
+        id,
+        cwd,
+        root: decision.root,
+        mounted: false,
+        reason: '按需模式：不常驻 MCP 进程（工具每次调用临时启动，用完退出）',
+        at: Date.now(),
+      }
+      mounted.set(id, record)
+      return record
+    }
+    if (limit > 0 && fibers.size >= limit) {
+      const record: AgentMountRecord = {
+        id,
+        cwd,
+        root: decision.root,
+        mounted: false,
+        reason: '已达常驻子进程上限 ' + limit
+          + ' 个（在「项目汇总 → 全局设置」里调大，或切回 managed）',
+        at: Date.now(),
+      }
       mounted.set(id, record)
       return record
     }
@@ -435,9 +525,31 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     detachById(id)
   }
 
+  const detachByRoot = (root: string): number => {
+    const wanted = root.toLowerCase()
+    let closed = 0
+    // 复制一份再遍历：detachById 会从 mounted 里删除条目。
+    for (const [id, record] of [...mounted.entries()]) {
+      if (record.mounted !== true) continue
+      if (typeof record.root !== 'string' || record.root.toLowerCase() !== wanted) continue
+      detachById(id)
+      closed += 1
+    }
+    return closed
+  }
+
+  const detachByAgentId = (id: string): boolean => {
+    const record = mounted.get(id)
+    if (record === undefined || record.mounted !== true) return false
+    detachById(id)
+    return true
+  }
+
   return {
     attach,
     detach,
+    detachByRoot,
+    detachByAgentId,
     detachAll() {
       // CG57：在途的挂载还没有 fiber，但同样要作废（detachById 会 bump 世代号），
       // 所以两边的 id 都要收——否则「切回 managed」之后，一个迟到的续体还会把

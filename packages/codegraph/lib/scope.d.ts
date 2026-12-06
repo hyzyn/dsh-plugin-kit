@@ -157,6 +157,29 @@ export interface AgentMountRecord {
     error?: string;
     at: number;
 }
+/**
+ * 每个 codegraph MCP 子进程的内存预算（MB）。
+ *
+ * 按 **2 GB / 进程** 估算：进程要把整个索引（SQLite + 图元数据）读进内存，不是空
+ * Node 基线那种量级。低估的后果是「推荐上限」看起来能开很多个，实际一开就吃满内存。
+ */
+export declare const MCP_PROCESS_MEMORY_MB = 2048;
+/** 推荐上限的硬顶：再大就不是「多项目并行」，而是把整台机器交给 codegraph。 */
+export declare const MAX_MCP_PROCESSES_CAP = 16;
+/**
+ * 按机器规格推荐「最多常驻几个 MCP 子进程」。
+ *
+ * 取 CPU 逻辑核数与可用内存容纳量的较小者，夹在 `1..MAX_MCP_PROCESSES_CAP`。
+ * 参数化（而不是内部读 `os`）是为了能进 vitest——判定逻辑不该依赖跑测试那台机器。
+ */
+export declare function recommendMaxMcpProcesses(cpuCount: number, freeMemBytes: number): number;
+/**
+ * 默认上限 = 推荐值的**一半**（向下取整，至少 1）。
+ *
+ * 为什么不直接用推荐值：推荐值是「机器塞满也不至于爆」的上限，拿它当默认过于宽松——
+ * 多数会话并行度远低于它。取一半留出余量，同时仍明显高于「什么都不设」的随机性。
+ */
+export declare function defaultMaxMcpProcesses(cpuCount: number, freeMemBytes: number): number;
 export interface AgentMounterDeps {
     /** 动态载入 `@deepseek-ai/dsh-mcp-client`；宿主没有时返回 undefined（可选依赖）。 */
     loadClient: () => Promise<unknown | undefined>;
@@ -170,6 +193,11 @@ export interface AgentMounterDeps {
     resolveRoot: (cwd: string) => string | undefined;
     /** 该目录是不是有效索引。 */
     isIndexed: (cwd: string) => boolean;
+    /**
+     * 当前允许的常驻子进程上限（闭包读配置：设置是 volatile 的，改完要立刻生效）。
+     * `<= 0` 表示不限。
+     */
+    maxMounts: () => number;
     logger: {
         log(message: string): void;
         warn(message: string): void;
@@ -182,6 +210,19 @@ export interface AgentMounter {
     detach(agent: AgentLike): void;
     /** 撤销全部挂载（切回 managed / 插件卸载时调用）。 */
     detachAll(): void;
+    /**
+     * 按索引根关闭该项目的全部挂载，返回实际关闭的个数。
+     *
+     * 这是「进程情况」里手动关闭的入口：只动**这个项目**的已挂进程，别的项目不受影响。
+     * 关掉的会话会立刻失去 `mcp__codegraph__*`，下次会话重新打开时按当时的规则重新挂。
+     */
+    detachByRoot(root: string): number;
+    /**
+     * 按 agent id 关闭单个挂载；返回是否真的关了一个。
+     *
+     * 空闲回收用这个：它只回收**某一个会话**的进程，不影响同项目的其他会话。
+     */
+    detachByAgentId(id: string): boolean;
     /** 当前挂载记录快照（按 agent id）。 */
     records(): AgentMountRecord[];
     /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */

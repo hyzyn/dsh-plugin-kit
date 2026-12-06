@@ -1,16 +1,20 @@
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import {
   REL_LIMIT,
   adoptionText,
+  buildFunctionTree,
   buildQuery,
   fmtBytes,
   fmtNum,
   fmtTime,
+  moduleKindOf,
   nextRetryDelayMs,
   seenAgoText,
   shortPath,
+  sideKindOf,
   staleReasons,
   truncationNote,
 } from '../client-src/pure.js'
@@ -693,5 +697,203 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
     for (const action of ['init', 'sync', 'index', 'unlock', 'files', 'uninit', 'search', 'explore', 'context', 'affected']) {
       expect(src, `缺少动作键：${action}`).toContain(`busyOr('${action}'`)
     }
+  })
+})
+
+/*
+ * 功能页（2026-12-06 改成可下钻的功能树）。
+ *
+ * 用户要的形状：「眼疗仪 → 小程序 / 服务器 / 数据库 / 后台程序 → 小程序 → 通讯 /
+ * 界面显示 → 通讯 → 服务器通讯 / 设备通讯」。所以这一层测的是**分树规则**：
+ * 模块怎么认、旁支怎么摘、功能域怎么分——全错都不会抛异常，只会让树长歪。
+ */
+describe('功能树：旁支识别', () => {
+  it('第三方库与构建产物进 thirdParty', () => {
+    expect(sideKindOf('bust-app-master/miniprogram_npm/echarts/index.js')).toBe('thirdParty')
+    expect(sideKindOf('bustionTJ2-new/Drivers/STM32F0xx_HAL_Driver/stm32f0xx_hal.c')).toBe('thirdParty')
+    expect(sideKindOf('node_modules/react/index.js')).toBe('thirdParty')
+  })
+
+  it('测试、脚本、文档、配置、备份各归各类', () => {
+    expect(sideKindOf('bust-app-master/docs/handshake_wx_test.mjs')).toBe('tests')
+    expect(sideKindOf('bust-server-master/src/test/java/A.java')).toBe('tests')
+    expect(sideKindOf('scripts/_fake_server.py')).toBe('scripts')
+    expect(sideKindOf('bust-server-master/docs/gen-demo-data.py')).toBe('docs')
+    expect(sideKindOf('bust-server-master/src/main/resources/application.yml')).toBe('config')
+    expect(sideKindOf('backup-20261030/src/main.c')).toBe('backup')
+  })
+
+  it('工具链配置文件不算功能代码（.eslintrc.js 踩过）', () => {
+    expect(sideKindOf('bust-app-master/.eslintrc.js')).toBe('config')
+    expect(sideKindOf('bust-app-master/eslint.config.mjs')).toBe('config')
+    expect(sideKindOf('vite.config.ts')).toBe('config')
+  })
+
+  it('业务代码返回 undefined（要进功能树）', () => {
+    expect(sideKindOf('bust-app-master/utils/bleManager.js')).toBeUndefined()
+    expect(sideKindOf('bustionTJ2-new/APP/APPComm.c')).toBeUndefined()
+  })
+})
+
+describe('功能树：模块识别', () => {
+  it('小程序（app.js + pages/ 或 miniprogram_npm）', () => {
+    expect(moduleKindOf(['bust-app-master/app.js', 'bust-app-master/pages/index/index.js'])).toBe('miniapp')
+  })
+
+  it('Java 服务端（pom.xml / src/main/java）', () => {
+    expect(moduleKindOf(['bust-server-master/pom.xml'])).toBe('server')
+    expect(moduleKindOf(['x/src/main/java/A.java'])).toBe('server')
+  })
+
+  it('固件：Keil 工程没有 CMakeLists.txt，靠 APP/ + Drivers/ 认出来', () => {
+    expect(moduleKindOf([
+      'bustionTJ2-new/APP/APPComm.c',
+      'bustionTJ2-new/Core/main.c',
+      'bustionTJ2-new/Drivers/stm32f0xx_hal.c',
+      'bustionTJ2-new/FreeRTOS/freertos.c',
+    ])).toBe('firmware')
+  })
+
+  it('Qt 上位机 / 数据库 / 普通库 / 认不出', () => {
+    expect(moduleKindOf(['bust-monitor-master/src/mainwindow.cpp'])).toBe('desktop')
+    expect(moduleKindOf(['db/migrations/001_init.sql'])).toBe('database')
+    expect(moduleKindOf(['pkg/package.json'])).toBe('library')
+    expect(moduleKindOf(['misc/whatever.txt'])).toBe('other')
+  })
+})
+
+describe('功能树：分树与下钻', () => {
+  const makeFiles = (rows: [string, number][]) => rows.map(([path, nodeCount]) => ({ path, nodeCount }))
+
+  const sample = makeFiles([
+    // 小程序
+    ['app/utils/bleManager.js', 40],
+    ['app/utils/handshake.js', 20],
+    ['app/utils/http.js', 15],
+    ['app/api/user.js', 8],
+    ['app/pages/index/index.js', 30],
+    ['app/utils/trendStore.js', 10],
+    ['app/app.js', 5],
+    // 不命中任何功能规则 → 必须落进「其他」，而不是被硬塞进某类
+    ['app/misc/whatever.js', 2],
+    // 第三方与旁支
+    ['app/miniprogram_npm/echarts/index.js', 300],
+    ['app/docs/handshake_test.mjs', 12],
+    ['scripts/tool.py', 3],
+    ['app/package.json', 0],
+  ])
+
+  it('旁支被摘出业务统计，模块与功能域按规则分组', () => {
+    const tree = buildFunctionTree(sample)
+    expect(tree.side.thirdParty).toBe(1)
+    expect(tree.side.tests).toBe(1)
+    expect(tree.side.scripts).toBe(1)
+    expect(tree.side.config).toBe(1)
+    expect(tree.total).toBe(8)
+
+    const app = tree.modules.find((m) => m.root === 'app')
+    expect(app?.files).toBe(8)
+    const comm = app?.groups.find((g) => g.key === 'comm')
+    expect(comm?.files).toBe(4)
+    expect(comm?.subs.map((s) => s.key)).toEqual(['deviceComm', 'serverComm'])
+    expect(comm?.subs.find((s) => s.key === 'deviceComm')?.files).toBe(2)
+  })
+
+  it('「其他」永远排在最后', () => {
+    const tree = buildFunctionTree(sample)
+    const app = tree.modules.find((m) => m.root === 'app')
+    const keys = app?.groups.map((g) => g.key) ?? []
+    expect(keys.at(-1)).toBe('other')
+  })
+
+  it('模块按文件数降序', () => {
+    const tree = buildFunctionTree(sample)
+    const counts = tree.modules.map((m) => m.files)
+    expect([...counts].sort((a, b) => b - a)).toEqual(counts)
+  })
+
+  it('单仓库的容器目录（src/）会再下钻一层当模块', () => {
+    const tree = buildFunctionTree(makeFiles([
+      ['src/api/handler.js', 10],
+      ['src/ui/view.js', 5],
+      ['src/core/engine.js', 3],
+    ]))
+    expect(tree.modules.map((m) => m.root).sort()).toEqual(['src/api', 'src/core', 'src/ui'])
+  })
+
+  it('子功能里的文件按定义数降序，且最多留 40 个', () => {
+    const rows: [string, number][] = []
+    for (let i = 0; i < 50; i += 1) rows.push([`app/utils/ble${String(i)}.js`, i])
+    const tree = buildFunctionTree(makeFiles(rows))
+    const sub = tree.modules[0]?.groups[0]?.subs[0]
+    expect(sub?.files).toBe(50)
+    expect(sub?.items).toHaveLength(40)
+    expect(sub?.items[0]?.nodes).toBe(49)
+  })
+
+  it('空列表 / 脏数据不炸', () => {
+    expect(buildFunctionTree([]).modules).toEqual([])
+    expect(buildFunctionTree([{ path: '' }]).total).toBe(0)
+    expect(buildFunctionTree(undefined as unknown as []).total).toBe(0)
+  })
+})
+
+/*
+ * 功能树的审查回归（2026-12-06 自查发现的两个 P0）。
+ *
+ * 这两条都是「数据看着正常、用起来是坏的」类型：一个模块点不开、一堆临时目录
+ * 冒充功能。没有用例就只会在用户手上发现，所以每条都钉死。
+ */
+describe('功能树：审查回归', () => {
+  it('P0-1：散在项目根的文件会聚成 root 为空串的模块（前端必须能进去）', () => {
+    const tree = buildFunctionTree([
+      { path: 'main.js', nodeCount: 5 },
+      { path: 'tool.js', nodeCount: 3 },
+      { path: 'app/server.js', nodeCount: 9 },
+    ])
+    const root = tree.modules.find((m) => m.root === '')
+    expect(root, '根目录模块不能被丢掉').toBeTruthy()
+    expect(root?.files).toBe(2)
+  })
+
+  it('P0-1 守卫：前端用 null 表示「未选」，不能用空串（空串是根模块的合法 root）', () => {
+    const src = readFileSync(join(process.cwd(), 'packages/codegraph/client-src/index.js'), 'utf8')
+    expect(src, '下钻状态的初值必须是 null').toContain('useState({ module: null, group: null, sub: null })')
+    expect(src, '不能再用空串判断「未选」').not.toContain("view.module === ''")
+    expect(src).not.toContain("view.group === ''")
+  })
+
+  it('P0-2：.backup / _临时目录 / 隐藏目录 / 产物目录都进旁支', () => {
+    expect(sideKindOf('.backup/a/b.js')).toBe('backup')
+    expect(sideKindOf('backup-20261030/c.c')).toBe('backup')
+    expect(sideKindOf('_box_analysis/d.py')).toBe('scratch')
+    expect(sideKindOf('.graphflow/e.json')).toBe('scratch')
+    expect(sideKindOf('asar-out/f.js')).toBe('scratch')
+    // 只认顶层：子目录里的 `_internal` 可能是真业务，不能一刀切
+    expect(sideKindOf('packages/_internal/g.js')).toBeUndefined()
+    expect(sideKindOf('src/_helpers/h.js')).toBeUndefined()
+  })
+
+  it('P0-2：这些目录不参与功能统计，也不会变成模块', () => {
+    const tree = buildFunctionTree([
+      { path: '.backup/a.js', nodeCount: 1 },
+      { path: '_tmp/b.js', nodeCount: 1 },
+      { path: 'asar-out/app.js', nodeCount: 1 },
+      { path: 'real/app.js', nodeCount: 2 },
+    ])
+    expect(tree.modules.map((m) => m.root)).toEqual(['real'])
+    expect(tree.side.backup).toBe(1)
+    expect(tree.side.scratch).toBe(2)
+  })
+
+  it('P1：浅模块的类型判定不被更深模块的路径污染', () => {
+    const tree = buildFunctionTree([
+      { path: 'src/main.c', nodeCount: 3 },
+      { path: 'src/api/handler.js', nodeCount: 5 },
+      { path: 'src/api/pom.xml', nodeCount: 0 },
+    ])
+    // `src` 只有 main.c → 不是服务端；`src/api` 有 pom.xml → 才是
+    expect(tree.modules.find((m) => m.root === 'src')?.kind).toBe('other')
+    expect(tree.modules.find((m) => m.root === 'src/api')?.kind).toBe('server')
   })
 })
