@@ -66,14 +66,15 @@ export interface Config {
      */
     mcpScope?: McpScopeMode;
     /**
-     * per-agent 模式下允许常驻的 MCP 子进程上限；`0` = 未设置（取本机推荐值的一半）。
+     * per-agent 模式下允许常驻的 MCP 子进程上限，三档语义见 `effectiveMaxMcpProcesses`：
+     * 未设置 / `-1` = 自动（本机推荐值的一半）、`0` = 按需（不常驻）、`N > 0` = 上限。
      */
     maxMcpProcesses?: number;
     /** 是否让 AI 写项目描述（默认开）。 */
     summaryAi?: boolean;
     /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
     summaryIntervalHours?: number;
-    /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。 */
+    /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。volatile：改完立即生效。 */
     idleRecycleMinutes?: number;
     /**
      * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。

@@ -195,7 +195,8 @@ export interface AgentMounterDeps {
     isIndexed: (cwd: string) => boolean;
     /**
      * 当前允许的常驻子进程上限（闭包读配置：设置是 volatile 的，改完要立刻生效）。
-     * `<= 0` 表示不限。
+     * `0` = 按需：一个常驻进程都不挂（工具改由宿主侧的原生工具临时起 CLI）；
+     * 上层已把「未设置 / -1」归一成本机推荐值，所以这里不会收到负数。
      */
     maxMounts: () => number;
     logger: {

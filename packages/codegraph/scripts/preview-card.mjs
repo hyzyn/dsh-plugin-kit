@@ -429,6 +429,11 @@ function makeReact() {
   let effects = []
   return {
     React: {
+      // Fragment 必须给：客户端有三处 `jsxs(React.Fragment, …)`，缺了它就是
+      // `jsx(undefined, …)`——元素 type 为 undefined，expandAll 会当成普通节点跳过，
+      // Fragment 里的**函数组件**（概览页三个大数字 SummaryMetric 等）整块渲染成空。
+      // 真宿主里 Fragment 由 React 提供，所以这只是预览夹具的缺口，不是产品 bug。
+      Fragment: Symbol.for('react.fragment'),
       useState(init) {
         const i = hookIndex++
         if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
@@ -474,7 +479,9 @@ function expandAll(node) {
   if (Array.isArray(node)) return node.map((child) => expandAll(child))
   const { type, props = {} } = node
   if (typeof type === 'function') return expandAll(type(props ?? {}))
-  if (type === undefined) return node
+  // type === undefined 不是「没有子节点」：假 React 的 Fragment 会走到这里（见下方
+  // Fragment 注释）。只跳过它、不递归，等于把 Fragment 里的内容整块丢掉——那正是
+  // 「页签切了、内容空白」的来源。
   return { ...node, props: { ...props, children: expandAll(props.children) } }
 }
 
@@ -672,6 +679,16 @@ const SUMMARY_TABS = {
   composition: ['构成', 'Composition'],
   query: ['查询', 'Query'],
   maintenance: ['维护', 'Maintenance'],
+}
+
+/*
+ * 白名单校验必须放在 SUMMARY_TABS 之后（TDZ：写在文件头会 ReferenceError，本脚本
+ * 的注释里记着同型事故）：summaryTab 会直接拼进输出文件名（join(outDir, ...)），
+ * `--tab ../../evil` 这类输入能写到 .preview/ 之外；拼错的 tab 也会静默渲染成
+ * features、只把文件名写歪。两种都该当场报错。
+ */
+if (!Object.hasOwn(SUMMARY_TABS, summaryTab)) {
+  throw new Error('未知页签 --tab ' + summaryTab + '（可选：' + Object.keys(SUMMARY_TABS).join(' / ') + '）')
 }
 
 /**

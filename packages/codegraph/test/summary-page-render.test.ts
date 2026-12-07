@@ -2,7 +2,8 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /*
  * 隔离：`apply()` 会 sync 并写 `$DSH_HOME/cordis.patch.yml`，所以整份用例把
@@ -30,7 +31,7 @@ afterAll(() => {
  * 不跑、fetch 不发生。够抓住「渲染期引用错/undefined 访问」这一类。
  */
 
-const source = readFileSync(join(process.cwd(), 'packages/codegraph/client.js'), 'utf8')
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'client.js'), 'utf8')
 
 function renderSummaryPage() {
   let hookIndex = 0

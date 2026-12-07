@@ -125,7 +125,7 @@ export const Config = z.object({
      * 默认 60 分钟，**最低 30**（回收集得太勤反而会因为反复 spawn+握手把体验弄差）。
      * `0` = 关闭回收，进程常驻到会话结束。
      */
-    idleRecycleMinutes: z.natural().default(60),
+    idleRecycleMinutes: z.natural().default(60).volatile(),
     /** codegraph CLI 命令，默认 `codegraph`。 */
     command: z.string().default('codegraph'),
     /** 查询类命令超时毫秒数，默认 60000。 */
@@ -3491,7 +3491,7 @@ generateSummary) {
                     }
                     patch[key] = value;
                 }
-                if (body.maxMcpProcesses !== undefined) { // 0 = 交给默认策略（本机推荐值的一半）。非法值**报错**而不是静默回落：这是
+                if (body.maxMcpProcesses !== undefined) { // -1 = 自动（本机推荐值一半）、0 = 按需。非法值**报错**而不是静默回落：这是
                     // 用户显式输入的数字，静默改成别的值会让界面显示与实际生效的不一致。
                     const value = body.maxMcpProcesses;
                     if (typeof value !== 'number' || !Number.isInteger(value) || value < -1) {
@@ -3519,7 +3519,7 @@ generateSummary) {
                     patch.mcpScope = body.mcpScope;
                 }
                 if (Object.keys(patch).length === 0) {
-                    writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope / maxMcpProcesses）' });
+                    writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope / maxMcpProcesses / idleRecycleMinutes）' });
                     return;
                 }
                 const rt = runtime();

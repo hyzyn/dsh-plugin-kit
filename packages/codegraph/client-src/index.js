@@ -390,7 +390,7 @@ window.__ModuleLoader__.load({
       'summary.maintenance.done': '完成',
       'summary.maintenance.noop': '执行完成（没有变化）',
       'summary.maintenance.error': '失败：{error}',
-      'summary.maintenance.confirmUninit': '确定删除这个项目的索引？删除后要重新建索引才能用。',
+      'summary.maintenance.confirmUninit': '确定删除「{name}」的索引？删除后要重新建索引才能用。',
       'summary.maintenance.raw': '原始 JSON',
       'summary.maintenance.hideRaw': '收起原始 JSON',
       'summary.maintenance.danger': '以下操作会改变索引，重建可能耗时数分钟。',
@@ -785,7 +785,7 @@ window.__ModuleLoader__.load({
       'summary.maintenance.done': 'Done',
       'summary.maintenance.noop': 'Finished (no changes)',
       'summary.maintenance.error': 'Failed: {error}',
-      'summary.maintenance.confirmUninit': 'Delete this project’s index? It must be rebuilt before codegraph works again.',
+      'summary.maintenance.confirmUninit': 'Delete the index for “{name}”? It must be rebuilt before codegraph works again.',
       'summary.maintenance.raw': 'Raw JSON',
       'summary.maintenance.hideRaw': 'Hide raw JSON',
       'summary.maintenance.danger': 'These actions change the index; a rebuild can take minutes.',
@@ -1122,6 +1122,12 @@ window.__ModuleLoader__.load({
       '.cgs_foot{display:flex;align-items:center;gap:8px;padding-top:8px;border-top:.5px solid var(--dsw-alias-border-l1)}',
       '.cgs_footBtn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;box-sizing:border-box;color:var(--dsw-alias-label-secondary);background:0 0;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);font-size:12px;line-height:18px;font-family:inherit;cursor:pointer}',
       '.cgs_footBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
+      // 危险动作（删除索引的「确定」）走宿主官方 danger 配方：透明底 + 红字 + 30% 红描边 +
+      // 8% 红 hover。单独成类而不是往 cgs_footBtn 上叠——两个类都写 height/padding/border，
+      // 叠加时按源码顺序后者赢，红色会被中性色盖掉。类名必须以 btnDanger 结尾：
+      // client-lint 的检查十一按 /(?:^|[-_])btnDanger$/ 识别危险按钮，换个名字它就成了盲区。
+      '.cgs_btnDanger{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;box-sizing:border-box;background:0 0;color:var(--dsw-alias-state-error-primary);border:.5px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 30%,transparent);border-radius:var(--dsw-radius-sm);font-size:12px;line-height:18px;font-family:inherit;cursor:pointer}',
+      '.cgs_btnDanger:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent)}',
       '.cgs_badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;corner-shape:round;font-size:11px;line-height:16px;font-weight:600;color:var(--dsw-alias-label-dimmed);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1)}',
       '.cgs_badgeOn{color:var(--dsw-alias-state-business-primary)}',
       // 数字入场：只动透明度与位移，尊重「减少动态效果」。
@@ -3130,14 +3136,15 @@ window.__ModuleLoader__.load({
       const pending = status.pendingChanges && typeof status.pendingChanges === 'object' ? status.pendingChanges : {}
       const languages = Array.isArray(status.languages) ? status.languages : []
       const pendingAdded = Number(pending.added ?? 0) + Number(pending.modified ?? 0)
-      // `filesWithParseErrors` 在 `status --json` 里属于 **index 子对象**（与 state /
-      // pendingRefs 同层），不是顶层。读顶层会永远拿 undefined → NaN → 这条提示等于不存在
-      // （用眼疗仪项目实测撞出来的）。顶层那份留作兼容：老 CLI 版本可能平铺。
-      const parseErrors = Number(
-        (status.index && status.index.filesWithParseErrors)
+      // `filesWithParseErrors` 在 CLI 1.6.0 的 `status --json` 里**根本不存在**（顶层与
+      // index.* 都没有）。此前用 `Number(x ?? 0)` 读会得到 0，于是「解析失败」变成一条永远
+      // 不触发的假指标——看起来一切正常、实际从来不报。只有真给了数字才当信号；
+      // 没有就不渲染这一档（1.5.0 若平铺在顶层，读法照旧兼容）。
+      const parseErrorsRaw = (status.index && status.index.filesWithParseErrors)
         ?? status.filesWithParseErrors
-        ?? 0,
-      )
+      const parseErrors = typeof parseErrorsRaw === 'number' && Number.isFinite(parseErrorsRaw)
+        ? parseErrorsRaw
+        : undefined
       const indexStateValue = typeof status.index?.state === 'string' ? status.index.state : ''
       // 索引「完整」与「没建过」是两件事：initialized=true 但 state=stale/building 时
       // 不能说健康，也不能说没索引。
@@ -3151,7 +3158,7 @@ window.__ModuleLoader__.load({
       // 健康状态：按「没索引 → 解析失败 → 索引不完整 → 有改动待同步 → 完好」的严重度降序取第一条。
       let health = t('summary.healthGood')
       if (status.initialized !== true) health = t('summary.healthUnindexed')
-      else if (parseErrors > 0) health = t('summary.healthParseErrors', { n: fmtNum(parseErrors) })
+      else if (typeof parseErrors === 'number' && parseErrors > 0) health = t('summary.healthParseErrors', { n: fmtNum(parseErrors) })
       else if (indexIncomplete) health = t('summary.healthIncomplete', { state: indexStateValue })
       else if (pendingAdded > 0) health = t('summary.healthPending', { n: fmtNum(pendingAdded) })
 
@@ -3768,38 +3775,76 @@ window.__ModuleLoader__.load({
       const [hits, setHits] = React.useState({ kind: 'idle' })
       const [callers, setCallers] = React.useState({ kind: 'idle' })
       const [explore, setExplore] = React.useState({ kind: 'idle' })
+      /*
+       * 竞态守卫：连按两次回车、或切项目后旧请求才回来时，**旧响应不能覆盖新结果**。
+       * 用递增序号而不是布尔 cancelled——同一类请求会连发多次，布尔标志救不了第二次。
+       */
+      const searchSeq = React.useRef(0)
+      const exploreSeq = React.useRef(0)
+      const callersSeq = React.useRef(0)
+      /*
+       * 切项目时清空结果。这个组件以固定 key 挂载（只换 props），不清的话在新项目的
+       * 页面上仍显示上一个项目的命中与 explore 输出——数据是对的，对象已换人了。
+       */
+      React.useEffect(() => {
+        searchSeq.current += 1
+        exploreSeq.current += 1
+        callersSeq.current += 1
+        setHits({ kind: 'idle' })
+        setCallers({ kind: 'idle' })
+        setExplore({ kind: 'idle' })
+      }, [props.projectPath])
 
       const runSearch = () => {
         const q = text.trim()
         if (q === '') return
+        const seq = searchSeq.current += 1
         setHits({ kind: 'loading' })
         setCallers({ kind: 'idle' })
         api('/api/dsh-codegraph/query' + qs({ path: props.projectPath, q, limit: 30 }))
-          .then((data) => setHits({ kind: 'ready', items: Array.isArray(data.results) ? data.results : [] }))
-          .catch((error) => setHits({ kind: 'failed', error: summaryErrorText(error) }))
+          .then((data) => {
+            if (searchSeq.current !== seq) return
+            setHits({ kind: 'ready', items: Array.isArray(data.results) ? data.results : [] })
+          })
+          .catch((error) => {
+            if (searchSeq.current !== seq) return
+            setHits({ kind: 'failed', error: summaryErrorText(error) })
+          })
       }
 
       const runExplore = () => {
         const q = text.trim()
         if (q === '') return
+        const seq = exploreSeq.current += 1
         setExplore({ kind: 'loading' })
         api('/api/dsh-codegraph/explore' + qs({ path: props.projectPath, q }))
-          .then((data) => setExplore({ kind: 'ready', output: String(data.output ?? '') }))
-          .catch((error) => setExplore({ kind: 'failed', error: summaryErrorText(error) }))
+          .then((data) => {
+            if (exploreSeq.current !== seq) return
+            setExplore({ kind: 'ready', output: String(data.output ?? '') })
+          })
+          .catch((error) => {
+            if (exploreSeq.current !== seq) return
+            setExplore({ kind: 'failed', error: summaryErrorText(error) })
+          })
       }
 
       const showCallers = (hit) => {
         const node = hit?.node ?? {}
         const symbol = String(node.qualifiedName ?? node.name ?? '')
         if (symbol === '') return
+        const seq = callersSeq.current += 1
         setCallers({ kind: 'loading', name: String(node.name ?? symbol) })
         api('/api/dsh-codegraph/callers' + qs({ path: props.projectPath, symbol, limit: 20 }))
           .then((data) => {
+            if (callersSeq.current !== seq) return
             const raw = data.callers
             const items = Array.isArray(raw) ? raw : (Array.isArray(raw?.callers) ? raw.callers : [])
             setCallers({ kind: 'ready', name: String(node.name ?? symbol), items })
           })
-          .catch((error) => setCallers({ kind: 'failed', error: summaryErrorText(error) }))
+          .catch((error) => {
+            if (callersSeq.current !== seq) return
+            setCallers({ kind: 'failed', error: summaryErrorText(error) })
+          })
       }
 
       const submit = () => {
@@ -3934,6 +3979,9 @@ window.__ModuleLoader__.load({
       const [result, setResult] = React.useState({ kind: 'idle' })
       const [showRaw, setShowRaw] = React.useState(false)
       const [confirming, setConfirming] = React.useState(false)
+      // 二次确认必须绑在「当时那个项目」上：左栏切项目不会卸载这个组件（固定 key），
+      // 不清掉的话确认条会留在新项目的页面上，点下去删的就成了新项目的索引。
+      React.useEffect(() => { setConfirming(false) }, [props.projectPath])
       // 项目名与描述都可以手改；这里管名字的草稿。
       const [nameDraft, setNameDraft] = React.useState(String(props.name ?? ''))
       React.useEffect(() => { setNameDraft(String(props.name ?? '')) }, [props.name])
@@ -3966,7 +4014,10 @@ window.__ModuleLoader__.load({
         [t('summary.relations'), fmtNum(status.edgeCount)],
         [t('summary.structure.languagesShort'), String(Array.isArray(status.languages) ? status.languages.length : 0)],
         [t('summary.maintenance.pending'), '+' + fmtNum(pending.added) + ' ~' + fmtNum(pending.modified) + ' -' + fmtNum(pending.removed)],
-        [t('summary.maintenance.parseErrors'), fmtNum(index.filesWithParseErrors)],
+        // 与概览同一判据：CLI 不给这个字段时整格不渲染，避免「永远显示 0」的假指标。
+        ...(typeof index.filesWithParseErrors === 'number'
+          ? [[t('summary.maintenance.parseErrors'), fmtNum(index.filesWithParseErrors)]]
+          : []),
         [t('summary.maintenance.state'), String(index.state ?? '—')],
         [t('summary.maintenance.lastIndexed'), fmtEpoch(Date.parse(String(status.lastIndexed ?? '')))],
       ]
@@ -4050,10 +4101,16 @@ window.__ModuleLoader__.load({
                 ? jsxs('span', {
                   className: 'cgs_agentActions',
                   children: [
-                    jsx('span', { className: 'cgs_msgErr', children: t('summary.maintenance.confirmUninit') }),
+                    jsx('span', {
+                      className: 'cgs_msgErr',
+                      // 文案必须点名具体项目：只说「这个项目」时，用户看不出确认的是哪一个。
+                      children: t('summary.maintenance.confirmUninit', {
+                        name: String(props.name || props.projectPath || ''),
+                      }),
+                    }),
                     jsx('button', {
                       type: 'button',
-                      className: 'cgs_footBtn',
+                      className: 'cgs_btnDanger',
                       disabled: busy !== '',
                       onClick: () => {
                         setConfirming(false)
@@ -4535,6 +4592,24 @@ window.__ModuleLoader__.load({
       const [globalState, setGlobalState] = React.useState({ kind: 'idle' })
       const [diagnoseState, setDiagnoseState] = React.useState({ kind: 'idle' })
       const [message, setMessage] = React.useState(undefined)
+
+      /*
+       * 切项目时清掉「绑在上一个项目上」的临时态。
+       *
+       * 这些是**页面级** state（选项目只换 props、不卸载组件），所以不清的话：
+       *   - A 上点了「删除索引」（进入二次确认）→ 切到 B → 确认条还在，点下去删的是 B；
+       *   - A 上点了「编辑描述」→ 切到 B → textarea 仍是 A 的文本，保存写进 B；
+       *   - A 上等着关某个进程 → 切到 B → 确认关的是 B 的进程。
+       * 复位点是「选中的项目变了」，与渲染时机无关。
+       */
+      React.useEffect(() => {
+        setEditingSummary(false)
+        setSummaryDraft('')
+        setRegenerateState({ kind: 'idle' })
+        setConfirmClose(false)
+        setPendingAgentId('')
+        setCloseMessage(undefined)
+      }, [selectedPath])
 
       React.useEffect(() => {
         ensureStyle()

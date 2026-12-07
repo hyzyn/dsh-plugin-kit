@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -857,7 +858,7 @@ describe('功能树：审查回归', () => {
   })
 
   it('P0-1 守卫：前端用 null 表示「未选」，不能用空串（空串是根模块的合法 root）', () => {
-    const src = readFileSync(join(process.cwd(), 'packages/codegraph/client-src/index.js'), 'utf8')
+    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'client-src', 'index.js'), 'utf8')
     expect(src, '下钻状态的初值必须是 null').toContain('useState({ module: null, group: null, sub: null })')
     expect(src, '不能再用空串判断「未选」').not.toContain("view.module === ''")
     expect(src).not.toContain("view.group === ''")
@@ -897,3 +898,41 @@ describe('功能树：审查回归', () => {
     expect(tree.modules.find((m) => m.root === 'src/api')?.kind).toBe('server')
   })
 })
+
+
+/*
+ * 评审回归（2026-12-07）：跨项目临时态必须随「选中的项目」复位。
+ *
+ * 这三处都是「数据看着正常、动作落到别的项目上」：组件以**固定 key** 挂载，选项目只换
+ * props、不卸载组件，所以任何没绑在项目上的临时态都会跨项目存活。它们活在无法进 vitest
+ * 的渲染闭包里，只能对源码断言；判据是「复位 effect 存在、且依赖项是项目」——形状变了
+ * 就得连用例一起改，这正是要让人看见的那一下。
+ */
+describe('项目汇总：跨项目临时态必须复位（2026-12-07 评审回归）', () => {
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'client-src', 'index.js'), 'utf8')
+
+  it('维护页的「删除索引」二次确认随项目复位', () => {
+    expect(src, '确认态没绑项目：切到 B 后点确定会删 B 的索引')
+      .toMatch(/setConfirming\(false\)[\s\S]{0,200}\[props\.projectPath\]\)/)
+    expect(src, '确认文案没说清是哪个项目').toContain("t('summary.maintenance.confirmUninit', {")
+  })
+
+  it('页面级的编辑草稿 / 进程确认随选中项目复位', () => {
+    expect(src, '切项目时没清编辑草稿：A 的描述会被存到 B')
+      .toMatch(/setEditingSummary\(false\)[\s\S]{0,500}\[selectedPath\]\)/)
+    expect(src, '切项目时没清进程确认：A 的确认会作用在 B 的进程上')
+      .toMatch(/setPendingAgentId\(''\)[\s\S]{0,300}\[selectedPath\]\)/)
+  })
+
+  it('查询页的结果随项目复位，并带请求序号防止旧响应覆盖新结果', () => {
+    expect(src, '切项目时没清查询结果：B 的页面上会显示 A 的命中')
+      .toMatch(/setHits\(\{ kind: 'idle' \}\)[\s\S]{0,600}\[props\.projectPath\]\)/)
+    expect(src, '连按两次回车时旧响应可能覆盖新结果').toContain('searchSeq.current !== seq')
+  })
+
+  it('删除索引的确认按钮走宿主 danger 配方（client-lint 按类名识别，改名即盲区）', () => {
+    expect(src, '确认按钮不是 danger 类').toContain("className: 'cgs_btnDanger'")
+    expect(src, '缺少 danger 配方的样式规则').toContain('.cgs_btnDanger:hover:not(:disabled)')
+  })
+})
+

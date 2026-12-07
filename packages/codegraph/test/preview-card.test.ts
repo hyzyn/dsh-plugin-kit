@@ -242,4 +242,22 @@ describe('「项目汇总」整页预览（--summary）', () => {
     expect(html, '结构页没渲染出目录行').toContain('class="cgs_dirRow"')
     expect(html, '结构页不该出现功能树').not.toContain('class="cgs_treeCard"')
   })
+
+  it('--tab overview：三个大数字真的渲染了（Fragment 里的函数组件不能被静默跳过）', () => {
+    /*
+     * 概览页的 文件 / 定义 / 关系 是 `React.Fragment` 里的函数组件（`SummaryMetric`）。
+     * 假 React 少了 `Fragment`、或 `expandAll` 遇到 `type === undefined` 不递归时，
+     * 这一块会渲染成**空的** `<div class="cgs_metrics"></div>`：页签切了、内容全没，
+     * 且不报任何错——PR 那轮的 --summary 截图就是这么缺了三个大数字的。
+     */
+    const html = render(['--summary', '--tab', 'overview'], 'codegraph-summary-overview.html')
+    expect(html, '三个大数字没渲染（Fragment 展开丢了）').toContain('class="cgs_metricValue"')
+    expect(html, '文件数没渲染出来').toContain('>173<')
+    expect(html, '缺少指标标签').toContain('class="cgs_metricLabel"')
+  })
+
+  it('未知 --tab 当场报错：不静默渲染成 features，也不写到 .preview 之外', () => {
+    expect(() => render(['--summary', '--tab', '../evil'], 'codegraph-summary-evil.html')).toThrow()
+    expect(existsSync(join(previewDir, 'codegraph-summary-evil.html')), '不该产出文件').toBe(false)
+  })
 })

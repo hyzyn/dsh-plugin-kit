@@ -131,14 +131,15 @@ export interface Config {
    */
   mcpScope?: McpScopeMode
   /**
-   * per-agent 模式下允许常驻的 MCP 子进程上限；`0` = 未设置（取本机推荐值的一半）。
+   * per-agent 模式下允许常驻的 MCP 子进程上限，三档语义见 `effectiveMaxMcpProcesses`：
+   * 未设置 / `-1` = 自动（本机推荐值的一半）、`0` = 按需（不常驻）、`N > 0` = 上限。
    */
   maxMcpProcesses?: number
   /** 是否让 AI 写项目描述（默认开）。 */
   summaryAi?: boolean
   /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
   summaryIntervalHours?: number
-  /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。 */
+  /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。volatile：改完立即生效。 */
   idleRecycleMinutes?: number
   /**
    * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。
@@ -255,7 +256,7 @@ export const Config: z = z.object({
    * 默认 60 分钟，**最低 30**（回收集得太勤反而会因为反复 spawn+握手把体验弄差）。
    * `0` = 关闭回收，进程常驻到会话结束。
    */
-  idleRecycleMinutes: z.natural().default(60),
+  idleRecycleMinutes: z.natural().default(60).volatile(),
   /** codegraph CLI 命令，默认 `codegraph`。 */
   command: z.string().default('codegraph'),
   /** 查询类命令超时毫秒数，默认 60000。 */
@@ -1813,7 +1814,7 @@ interface ResolvedSettings {
   follow: boolean
   /** MCP 挂载模式（settings: mcpScope）。'per-agent' 时托管行被挂起。 */
   mcpScope: McpScopeMode
-  /** 常驻 MCP 子进程上限（settings: maxMcpProcesses）；0 = 走默认策略。 */
+  /** 常驻 MCP 子进程上限（settings: maxMcpProcesses）；0 = 按需（不常驻）。 */
   maxMcpProcesses: number
   /** 空闲回收分钟数（settings: idleRecycleMinutes）；0 = 关闭回收。 */
   idleRecycleMinutes: number
@@ -4085,7 +4086,7 @@ function makeRoutes(
           }
           patch[key] = value
         }
-        if (body.maxMcpProcesses !== undefined) {          // 0 = 交给默认策略（本机推荐值的一半）。非法值**报错**而不是静默回落：这是
+        if (body.maxMcpProcesses !== undefined) {          // -1 = 自动（本机推荐值一半）、0 = 按需。非法值**报错**而不是静默回落：这是
           // 用户显式输入的数字，静默改成别的值会让界面显示与实际生效的不一致。
           const value = body.maxMcpProcesses
           if (typeof value !== 'number' || !Number.isInteger(value) || value < -1) {
@@ -4113,7 +4114,7 @@ function makeRoutes(
           patch.mcpScope = body.mcpScope
         }
         if (Object.keys(patch).length === 0) {
-          writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope / maxMcpProcesses）' })
+          writeJson(res, 400, { error: '缺少可写字段（announceToAgent / usageGuidance / mcpIntegration / followSession / mcpScope / maxMcpProcesses / idleRecycleMinutes）' })
           return
         }
         const rt = runtime()
