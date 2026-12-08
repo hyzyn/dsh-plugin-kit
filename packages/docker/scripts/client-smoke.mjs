@@ -494,7 +494,14 @@ await test('apply 注册设置卡片与配置入口（settings.plugin.item / set
    * 挂它必然崩，所以它只能走 row 入口。
    */
   const names = state.cards.map((card) => card.options.name).sort()
-  assert.deepEqual(names, ['plugins.bundle.config', 'plugins.row.config', 'settings.kit.item', 'settings.plugin.item'])
+  /*
+   * 六条：四条是设置面，两条是侧栏入口（issue #33）——
+   * `sidebar.panellist` 是宿主渲染的面板行，`main` 是它点开时要选中的 keyed 页
+   * （空页当扳机，选完立刻退回会话）。后两条同 id 同 key，宿主按 id 派发。
+   * 桩把所有 register 都收进同一个 cards 数组，所以这里能一并看到；
+   * 写成全集而不是只过滤设置面，是为了让「哪天又悄悄多挂了个槽」也红。
+   */
+  assert.deepEqual(names, ['main', 'plugins.bundle.config', 'plugins.row.config', 'settings.kit.item', 'settings.plugin.item', 'sidebar.panellist'])
   const settingsCard = state.cards.find((card) => card.options.name === 'settings.plugin.item')
   assert.equal(settingsCard.options.key, 'docker', 'settings 卡片 key 必须等于命名空间')
   assert.equal(state.cards.find((card) => card.options.name === 'settings.kit.item').options.id, 'docker', '插件配置行 id')
