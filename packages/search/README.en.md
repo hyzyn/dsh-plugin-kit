@@ -19,7 +19,7 @@
 **Content on open** (no request, zero latency):
 
 - **Recent**: the recent sessions in the browser-side `ctx.sessions.list` snapshot (empty sessions and subagent sessions are filtered out), with a relative time on the right; up to 8 rows (`RECENT_SESSION_LIMIT`), the same limit for the empty query and for searching, with `⌥/Alt + digit` shortcuts on the first 8;
-- **Quick actions**: new session / open folder / open settings — the row does not appear when the target is missing (for example, when the directory picker plugin is not installed);
+- **Quick actions**: new session / open folder / open settings / hide (show) the sidebar entry — the row does not appear when the target is missing (for example, when the directory picker plugin is not installed);
 - **Settings**: the top-level settings categories are taken **live** from the `settings.section` slot of the client slots registry — categories registered by third-party plugins such as Skins / Pets / Sidebar cards / Web plugins / Creative workshop / Usage stats / Session archive management also appear, in the same order as the settings window navigation; the in-row keywords and descriptions are filled in by the host's `/api/dsh-search/catalog` directory. When the host does not have that route (the host itself is an older build), or the slots service is unavailable, it falls back to the directory, and then to the client-side fallback list of the four built-in official categories.
 
 **After a keyword is typed**: local candidates (recent session titles, quick actions, the settings directory) are filtered and redrawn instantly, while `/api/dsh-search/query` is requested asynchronously to fill in the host's full-text hits:
@@ -38,6 +38,20 @@
 | any | The host provides a `shortcuts` service (with `settings.open`) | `invoke` the command directly, independent of DOM shape |
 
 When the settings window is already open, `settings.open` is not invoked again — with `modal === "settings"` that command means “close the topmost modal”, so repeating it would close the window the user just opened. The window itself is identified by `data-shortcut-modal="settings"`, not by “any `role="dialog"` on the page” (approval prompts and attachment previews are dialogs too).
+
+## Sidebar entry
+
+The entry is a **standard host panel row** (`sidebar.panellist`): by default it sits in the panel navigation right below the “Plugins” row (the same slot as “Today's digest / Terminal / Containers”), and **clicking it opens the command palette overlay** — the same view as ⌘/Ctrl + K. The host renders that row, so **unpin / move to More / ordering are all the host's job**; third-party sidebar managers that recognise panel rows pick it up as well (issue #33).
+
+- One id (`dsh-search`) registers both the sidebar row and the keyed `main` page — the host dispatches by id, and a mismatch shows up as “clickable, but nothing happens”;
+- The `main` page is just a **launcher**: the moment it is selected, the palette opens and the panel selection is handed back to the conversation (a host panel row only has “select a main page”, with no hook for “run an action on click”). The session view is remounted once as a result — drafts and focus are unaffected in practice;
+- Registered with `order: 4`: right after the fixed “Plugins” panel (order 0) and before the official panels; the kit family order is Today's Worth Reading 2 → Global search 4 → Terminal 6 → Containers 8;
+- **Fallback for older hosts**: on a host without the `slots` service (or without these two slots) the entry falls back to the plugin-drawn row that opens the same palette — the entry never disappears because a slot is missing (the wait window is 1.5s; a late slot swaps the drawn row for the host row instead of showing two);
+- **Putting it away**: palette → **Hide sidebar entry** under “Quick actions” (the same row then reads **Show sidebar entry**). Hiding **unregisters the host row** and removes only that row: the shortcut, the palette and the routes all keep working;
+- The preference is **per browser**: `localStorage` key `dsh-search:sidebar-entry` (values `shown` / `hidden`), applied immediately without a page reload or host restart. The Web build and the desktop build on the same machine each keep their own copy, and it does not follow you to another browser; it is a **UI preference**, not plugin configuration;
+- When storage is unavailable (private mode / quota exhausted) the toggle still applies and reports “could not be saved”, returning to the previous state after a reload;
+- Reading only accepts `hidden`: a missing value, a junk value or a read failure all mean “shown”, so the entry never disappears because one read failed;
+- Other open tabs follow along through the `storage` event.
 
 ## Keyboard
 
@@ -111,7 +125,7 @@ Scenes: `empty` (content on open), `query` (mixed results after a keyword is typ
 
 ## Notes
 
-- The browser half depends on the core client `sessions` service (to read recent sessions and to open a session on click), and injects the sidebar entry through the DOM: it lands **in the host's panel navigation, directly below the “Plugins” row**, shaped exactly like its neighbours (a full-width icon + text row, with font size, ink, radius and hover all taken from the host panel row's token set); a click or keyboard activation opens the command palette;
+- The browser half depends on the core client `sessions` service (to read recent sessions and to open a session on click); by default the sidebar entry is **registered into the host's panel list** (`sidebar.panellist` + keyed `main`, see the “Sidebar entry” section), and on older hosts without those slots it falls back to the plugin-drawn row (in the panel navigation, right below “Plugins”, shaped like its neighbours); either way a click opens the same palette;
 - "Click a session to open it" is **view navigation**: DSH 0.1.6 moved it to `uiWorkspace.openSession(id)` (the session domain's `sessions.open()` left the contract), while older hosts still go through `sessions.open()`. An implementation that only knows the legacy call turns a click into "cannot open a session in this environment" on a new host — indistinguishable from "nothing happened";
 - Closing the panel restores focus, but **skips elements inside the sidebar entry** (the entry's `focusin` is the open path, so restoring focus there would mean "closed it only for it to pop straight back"), and blocks the entry's focusin within 250ms as a fallback;
 - "New session" calls the GUI's own `uiWorkspace.startSession()` first (reuse the current workspace's empty session → create → select, all in one step); when that service is unavailable it falls back to clicking the sidebar "New Session" button, and only as a last resort does it call `sessions.create()` + `sessions.open()` itself — create without open shows up as "clicked but nothing happened";

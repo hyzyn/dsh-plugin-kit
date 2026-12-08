@@ -4520,3 +4520,11 @@
     transition: none !important;
   }
 }
+
+/*
+ * 宿主面板行触发的 launcher：main 槽里的占位节点，只借挂载时机打开终端面板，自己不画东西。
+ * 与 rss / search / docker 的 launcher 同一套做法（issue #33）。
+ */
+.tt_launcher {
+  display: none;
+}

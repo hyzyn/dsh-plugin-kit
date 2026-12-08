@@ -3044,3 +3044,11 @@
   line-height: 18px;
   color: var(--dk-label-2);
 }
+
+/*
+ * 宿主面板行触发的 launcher：main 槽里的占位节点，只借挂载时机打开容器面板，自己不画东西。
+ * 与 rss / search 的 launcher 同一套做法（issue #33）。
+ */
+.dk_launcher {
+  display: none;
+}

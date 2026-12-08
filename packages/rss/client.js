@@ -229,6 +229,8 @@ window.__ModuleLoader__.load({
        * 只有「上下内边距 / 最小行高」宿主没暴露令牌（rc.1 是 7px/36px、rc.2 是 5px/32px），
        * 这里给兜底值；量得到真值时由 `--dsh-sidebar-*` 覆盖不成立，所以只兜底不写死判据。
        */
+      /* 宿主面板行触发的 launcher：main 槽里的占位节点，只借挂载时机弹摘要窗，自己不画东西 */
+      '.rss_launcher{display:none}',
       '.rss_sidebarEntry{box-sizing:border-box;display:flex;align-items:center;gap:var(--dsh-sidebar-label-gap,6px);width:100%;min-width:0;min-height:32px;padding:5px calc(var(--dsh-sidebar-row-padding,12px) - var(--dsh-sidebar-paint-inset,3px));border:none;border-inline:var(--dsh-sidebar-paint-inset,3px) solid transparent;border-radius:var(--dsw-radius-md);background:0 0;background-clip:padding-box;color:inherit;font:inherit;line-height:22px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease}',
       '.rss_sidebarEntry:hover{background-color:var(--dsw-alias-interactive-bg-hover)}',
       '.rss_sidebarEntry:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}',
@@ -1917,6 +1919,198 @@ window.__ModuleLoader__.load({
       return true
     }
 
+    /* ---------------------------- 宿主面板入口（首选） ---------------------------- */
+
+    /**
+     * 宿主面板列表（`sidebar.panellist`）里的入口 id。
+     *
+     * 两处注册**必须同一个字符串**：侧栏行的 `id` 与 keyed `main` 的 `key`（宿主按 id 派发，
+     * 对不上就是「点得动、但点了没反应」）。
+     */
+    const RSS_PANEL_ID = 'dsh-rss'
+
+    /**
+     * 宿主 order：固定面板「插件」是 0、官方「自动化任务」是 10，所以 kit 家族落在 1..9，
+     * 次序沿用家族约定：今日值得读 2 < 全局搜索 4（search）< 终端 6（tty）< 容器 8（docker）。
+     */
+    const RSS_PANEL_ORDER = 2
+
+    /** 等宿主面板槽就绪的窗口（毫秒）；过了还没注册上就退回自绘入口，入口不消失。 */
+    const HOST_PANEL_GRACE_MS = 1500
+
+    /** apply 期间记下的客户端 ctx（launcher 要 layout 服务）。 */
+    let hostCtx = null
+
+    /** 宿主布局服务；老宿主或单测里可能没有。 */
+    function layoutService() {
+      const ctx = hostCtx
+      if (ctx === null || ctx === undefined || typeof ctx.get !== 'function') return undefined
+      try {
+        return ctx.get('layout')
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 从主区 launcher 页退回收到的会话。
+     *
+     * 宿主的面板行只有「选中一个主区页」这一个动作，没有「点行触发动作」的钩子；所以这里
+     * 用一个空的主区页当扳机：选中它 → 弹摘要窗 → **把选中清回会话**。漏掉这一步，用户会
+     * 停在一个空页上（issue #33 的同一套做法，见 search 包）。
+     */
+    function leavePanel(layout) {
+      if (layout === undefined || layout === null || typeof layout.selectPanel !== 'function') return false
+      try {
+        layout.selectPanel(null)
+        return true
+      } catch (error) {
+        console.warn('[dsh-rss] leaving the panel failed:', error)
+        return false
+      }
+    }
+
+    /** 侧栏图标：宿主按 `size` 渲染；几何与自绘入口同源（`RSS_SIDEBAR_ICON`）。 */
+    function RssPanelIcon(props) {
+      const size = props !== null && typeof props === 'object' && typeof props.size === 'number' ? props.size : 16
+      return React.createElement('span', {
+        'aria-hidden': 'true',
+        style: { display: 'inline-flex', width: size, height: size },
+        dangerouslySetInnerHTML: { __html: RSS_SIDEBAR_ICON },
+      })
+    }
+
+    /** main 槽里的 launcher 页：只借挂载时机弹摘要窗，自己不画东西。 */
+    function RssLauncherPage() {
+      React.useEffect(() => {
+        try {
+          openDigestModal()
+        } catch (error) {
+          console.warn('[dsh-rss] opening the digest from the panel row failed:', error)
+        }
+        leavePanel(layoutService())
+      }, [])
+      return React.createElement('div', { className: 'rss_launcher', 'aria-hidden': 'true' })
+    }
+
+    /** 已注册的宿主槽句柄；null = 没注册。 */
+    let hostPanelDisposers = null
+    /** 宿主行是否真的注册上了（`sidebar.panellist` 的 inject 回调跑过）。 */
+    let hostPanelRegistered = false
+    /** 等槽的窗口；null = 没在等。 */
+    let hostFallbackTimer = null
+    /** 自绘兜底入口是否已挂（老宿主）。 */
+    let fallbackEntryMounted = false
+    let unmountFallbackEntry = () => {}
+
+    /** 宿主面板槽是否可用。 */
+    function hostPanelSlots() {
+      const ctx = hostCtx
+      if (ctx === null || ctx === undefined) return undefined
+      let slots
+      try {
+        slots = typeof ctx.get === 'function' ? ctx.get('slots') : ctx.slots
+        if (slots === undefined || slots === null) slots = ctx.slots
+      } catch {
+        return undefined
+      }
+      return slots !== undefined && slots !== null && typeof slots.inject === 'function' && typeof slots.register === 'function'
+        ? slots
+        : undefined
+    }
+
+    /** 注册宿主面板行 + launcher 页（取消固定 / 收进更多 / 排序从此归宿主）。 */
+    function registerHostPanel() {
+      if (hostPanelDisposers !== null) return true
+      const slots = hostPanelSlots()
+      if (slots === undefined) return false
+      const disposers = []
+      try {
+        disposers.push(slots.inject('sidebar.panellist', () => {
+          hostPanelRegistered = true
+          // 槽晚于兜底窗口到达时，把自绘行摘掉——否则一行会变两行
+          removeFallbackEntry()
+          return slots.register({
+            name: 'sidebar.panellist',
+            id: RSS_PANEL_ID,
+            order: RSS_PANEL_ORDER,
+            label: () => t('panel.digest'),
+          }, RssPanelIcon)
+        }))
+        disposers.push(slots.inject('main', () => slots.register({
+          name: 'main',
+          key: RSS_PANEL_ID,
+        }, RssLauncherPage)))
+      } catch (error) {
+        console.warn('[dsh-rss] host panel registration failed:', error)
+        for (const dispose of disposers) {
+          try {
+            dispose()
+          } catch {
+            /* 已经退订 */
+          }
+        }
+        return false
+      }
+      hostPanelDisposers = disposers
+      return true
+    }
+
+    /** 退订宿主面板入口（配置禁用 / 插件卸载）。 */
+    function unregisterHostPanel() {
+      if (hostPanelDisposers === null) return
+      const disposers = hostPanelDisposers
+      hostPanelDisposers = null
+      hostPanelRegistered = false
+      for (const dispose of disposers) {
+        try {
+          dispose()
+        } catch {
+          /* 已经退订 */
+        }
+      }
+    }
+
+    function mountFallbackEntry() {
+      if (fallbackEntryMounted) return
+      fallbackEntryMounted = true
+      unmountFallbackEntry = mountSidebarEntry()
+    }
+
+    function removeFallbackEntry() {
+      if (!fallbackEntryMounted) return
+      fallbackEntryMounted = false
+      const dispose = unmountFallbackEntry
+      unmountFallbackEntry = () => {}
+      dispose()
+    }
+
+    /**
+     * 入口摆位：`visible` 来自配置闸门（插件被禁用要连入口一起收掉）。
+     *
+     * 可见时**优先走宿主面板行**（首选）；宿主没有这两个槽（老宿主）或槽一直没出现，
+     * 就退回插件自绘的那一行——入口不能因为槽缺席而消失。
+     */
+    function syncEntryVisibility(visible) {
+      clearTimeout(hostFallbackTimer)
+      hostFallbackTimer = null
+      if (!visible) {
+        unregisterHostPanel()
+        removeFallbackEntry()
+        return
+      }
+      if (registerHostPanel()) {
+        removeFallbackEntry()
+        hostFallbackTimer = setTimeout(() => {
+          hostFallbackTimer = null
+          if (hostPanelRegistered || !entryVisible) return
+          mountFallbackEntry()
+        }, HOST_PANEL_GRACE_MS)
+        return
+      }
+      mountFallbackEntry()
+    }
+
     function createSidebarEntry() {
       const entry = document.createElement('button')
       entry.type = 'button'
@@ -2862,20 +3056,12 @@ window.__ModuleLoader__.load({
         ensureStyle()
         // 侧栏入口先按可见挂载（与旧行为一致），config 确认禁用后由闸门收起；
         // 运行期显隐由 syncEntryFromConfig（配置加载/保存后）驱动
-        let entryMounted = false
-        let unmountEntry = () => {}
+        hostCtx = ctx
         entryGate = {
           set(visible) {
-            if (visible === entryMounted) return
-            entryMounted = visible
-            if (visible) {
-              unmountEntry = mountSidebarEntry()
-              return
-            }
-            unmountEntry()
-            unmountEntry = () => {}
+            syncEntryVisibility(visible)
             // 禁用瞬间的摘要弹窗一起收掉：数据路由已被宿主 403，留着只会报错
-            closeDigestModal()
+            if (!visible) closeDigestModal()
           },
         }
         setEntryVisible(true)
@@ -2907,7 +3093,11 @@ window.__ModuleLoader__.load({
           document.removeEventListener('dragend', handleChannelDragEnd, true)
           entryGate = null
           entryVisible = false
-          unmountEntry()
+          clearTimeout(hostFallbackTimer)
+          hostFallbackTimer = null
+          unregisterHostPanel()
+          removeFallbackEntry()
+          hostCtx = null
           clearTimeout(toastTimer)
           clearTimeout(saveTimer)
           styleEl?.remove()

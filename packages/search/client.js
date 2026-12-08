@@ -54,6 +54,8 @@ window.__ModuleLoader__.load({
       /* ---------- 面板骨架 ---------- */
       '.gs_backdrop{z-index:1300;background:var(--dsw-alias-bg-mask-1);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);justify-content:center;align-items:flex-start;display:flex;position:fixed;inset:0;padding:12vh 16px 24px}',
       '.gs_palette{background:var(--dsw-alias-bg-base);border:0;border-radius:16px;width:min(640px,100%);max-height:min(600px,76vh);box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-primary);flex-direction:column;display:flex;overflow:hidden}',
+      /* 宿主面板行触发的 launcher：main 槽里的占位节点，只借挂载时机弹浮层，自己不画东西 */
+      '.gs_launcher{display:none}',
       '.gs_inputRow{flex:none;align-items:center;gap:10px;padding:14px 16px;border-bottom:.5px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-tertiary);display:flex}',
       '.gs_inputRow:focus-within{color:var(--dsw-alias-label-secondary)}',
       '.gs_inputIcon{flex:none;justify-content:center;align-items:center;display:inline-flex}',
@@ -148,6 +150,8 @@ window.__ModuleLoader__.load({
       'btn.newSession': '新会话',
       'btn.openFolder': '打开文件夹',
       'btn.openSettings': '打开设置',
+      'btn.hideSidebarEntry': '隐藏侧栏入口',
+      'btn.showSidebarEntry': '显示侧栏入口',
       'list.justNow': '刚刚',
       'list.minutesAgo': '{count} 分钟前',
       'list.hoursAgo': '{count} 小时前',
@@ -160,6 +164,9 @@ window.__ModuleLoader__.load({
       'msg.copied': '已复制',
       'msg.openedCard': '已打开「{name}」设置卡片',
       'msg.openedSection': '已打开「{name}」设置分区',
+      'msg.sidebarEntryHidden': '已隐藏侧栏入口，⌘/Ctrl + K 仍可搜索',
+      'msg.sidebarEntryShown': '已显示侧栏入口',
+      'msg.sidebarEntryUnsaved': '侧栏入口已切换，但偏好没能保存（浏览器存储不可用），刷新后会恢复原状',
       'error.newSession': '新建会话失败',
       'error.openSession': '打开会话失败',
       'error.newSessionUnavailable': '当前环境无法新建会话',
@@ -195,6 +202,8 @@ window.__ModuleLoader__.load({
       'btn.newSession': 'New session',
       'btn.openFolder': 'Open folder',
       'btn.openSettings': 'Open settings',
+      'btn.hideSidebarEntry': 'Hide sidebar entry',
+      'btn.showSidebarEntry': 'Show sidebar entry',
       'list.justNow': 'Just now',
       'list.minutesAgo': '{count} minutes ago',
       'list.hoursAgo': '{count} hours ago',
@@ -207,6 +216,9 @@ window.__ModuleLoader__.load({
       'msg.copied': 'Copied',
       'msg.openedCard': 'Opened the “{name}” settings card',
       'msg.openedSection': 'Opened the “{name}” settings section',
+      'msg.sidebarEntryHidden': 'Sidebar entry hidden — ⌘/Ctrl + K still searches',
+      'msg.sidebarEntryShown': 'Sidebar entry shown',
+      'msg.sidebarEntryUnsaved': 'Toggled, but the preference could not be saved (browser storage unavailable) — it resets on reload',
       'error.newSession': 'Failed to create a session',
       'error.openSession': 'Failed to open the session',
       'error.newSessionUnavailable': 'This environment cannot create sessions',
@@ -286,6 +298,14 @@ window.__ModuleLoader__.load({
     /** 快捷键胶囊前缀：macOS 用 ⌥，其余平台用 Alt+ */
     const ALT_LABEL = IS_MAC ? '⌥' : 'Alt+'
 
+    /**
+     * 快捷操作右侧的快捷键胶囊：**没配 chip 的行不画**。
+     * 拼成 `ALT_LABEL + undefined` 时界面上会出现一个「⌥undefined」（issue #33 真机截图里抓到的）。
+     */
+    function actionChip(action) {
+      return typeof action.chip === 'string' && action.chip !== '' ? ALT_LABEL + action.chip : ''
+    }
+
     function relativeTime(value) {
       if (!value) return ''
       const date = new Date(value)
@@ -364,6 +384,7 @@ window.__ModuleLoader__.load({
       chat: icon('<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z"/>'),
       file: icon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8M16 17H8M10 9H8"/>'),
       plug: icon('<path d="M12 22v-4"/><path d="M9 8V2M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/>'),
+      panelLeft: icon('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>'),
       sliders: icon('<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3"/><path d="M14 2v4M8 10v4M16 18v4"/>'),
       gear: icon('<path d="M12.2 2h-.4a2 2 0 0 0-2 2v.2a2 2 0 0 1-1 1.7l-.4.3a2 2 0 0 1-2 0l-.2-.1a2 2 0 0 0-2.7.7l-.2.4a2 2 0 0 0 .7 2.7l.2.1a2 2 0 0 1 1 1.7v.5a2 2 0 0 1-1 1.7l-.2.1a2 2 0 0 0-.7 2.7l.2.4a2 2 0 0 0 2.7.7l.2-.1a2 2 0 0 1 2 0l.4.3a2 2 0 0 1 1 1.7V20a2 2 0 0 0 2 2h.4a2 2 0 0 0 2-2v-.2a2 2 0 0 1 1-1.7l.4-.3a2 2 0 0 1 2 0l.2.1a2 2 0 0 0 2.7-.7l.2-.4a2 2 0 0 0-.7-2.7l-.2-.1a2 2 0 0 1-1-1.7v-.5a2 2 0 0 1 1-1.7l.2-.1a2 2 0 0 0 .7-2.7l-.2-.4a2 2 0 0 0-2.7-.7l-.2.1a2 2 0 0 1-2 0l-.4-.3a2 2 0 0 1-1-1.7V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>'),
       newChat: icon('<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2 2 0 0 0 2.9 2.9L12 14.8l-4 1 1-4z"/>'),
@@ -419,6 +440,35 @@ window.__ModuleLoader__.load({
     let sessionUnsubscribe = null
     let sessionRenderTimer = null
 
+    /** 宿主布局服务（面板选中 / 退回会话）；老宿主或单测里可能没有。 */
+    function layoutService() {
+      try {
+        return activeCtx && typeof activeCtx.get === 'function' ? activeCtx.get('layout') : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 从主区搜索页退回会话。
+     *
+     * 页面是宿主的**面板选中态**：只把 DOM 摘掉不会让它消失，必须把选中清回 `null`。
+     * 单独抽成一个函数，是因为它有一条**只在真宿主里才看得见**的出口——漏掉它，
+     * 用户点完搜索结果会停在搜索页上、看不到会话。
+     *
+     * @returns 是否真的退了（老宿主没有 layout 服务时 false）。
+     */
+    function leaveSearchPanel(layout) {
+      if (layout === undefined || layout === null || typeof layout.selectPanel !== 'function') return false
+      try {
+        layout.selectPanel(null)
+        return true
+      } catch (error) {
+        console.warn('[dsh-global-search] leaving the search panel failed:', error)
+        return false
+      }
+    }
+
     function toast(message, kind) {
       if (toastEl === null || !toastEl.isConnected) {
         toastEl = document.createElement('div')
@@ -464,6 +514,65 @@ window.__ModuleLoader__.load({
       if (entry === null) return false
       return entry === element || (typeof entry.contains === 'function' && entry.contains(element))
     }
+
+    /* ---------------------------- 侧栏入口的显隐偏好 ---------------------------- */
+
+    /**
+     * 侧栏入口的显隐偏好：一份**浏览器本地**的界面偏好，与插件配置（宿主侧、跨浏览器、
+     * 影响路由与工具面）不是一回事。
+     *
+     * 为什么隐藏由本插件自己做：宿主的面板列表（`sidebar.panellist`）里每一行都必须寻址
+     * 一个 `main` 主区面板（`dsh-client-ui-sidebar` 的契约：list 的 `id` 就是 keyed
+     * `main` 的 key，选中不存在的主面板会抛错并保留当前选中态）。本插件的面板是**覆盖层**
+     * （命令面板），注册成主区面板会改掉点击行为与默认观感，所以入口仍是插件自绘的那一行；
+     * 宿主的「取消固定 / 收进更多」管不到它，这里给一条等价的「收起来」（issue #33）。
+     *
+     * 读侧只认 `hidden`：缺失 / 脏值 / 存储不可用（隐私模式、配额满）一律当「显示」——
+     * 隐藏必须是用户明确表达过的状态，不能由一次读失败猜出来。
+     */
+    /* ==== sidebar-entry-pref:begin ==== */
+    const SIDEBAR_ENTRY_PREF_KEY = 'dsh-search:sidebar-entry'
+    const SIDEBAR_ENTRY_HIDDEN = 'hidden'
+    const SIDEBAR_ENTRY_SHOWN = 'shown'
+
+    /** 生效的 localStorage 句柄；访问属性本身也可能抛（Safari 隐私模式），一并兜住。 */
+    function sidebarEntryStorage() {
+      try {
+        return typeof window !== 'undefined' ? window.localStorage : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    /** 读取显隐偏好：只有明确写着 `hidden` 才算隐藏。 */
+    function readSidebarEntryPref(storage) {
+      const target = storage === undefined ? sidebarEntryStorage() : storage
+      if (target === undefined || target === null) return SIDEBAR_ENTRY_SHOWN
+      try {
+        const raw = target.getItem(SIDEBAR_ENTRY_PREF_KEY)
+        return raw === SIDEBAR_ENTRY_HIDDEN ? SIDEBAR_ENTRY_HIDDEN : SIDEBAR_ENTRY_SHOWN
+      } catch {
+        return SIDEBAR_ENTRY_SHOWN
+      }
+    }
+
+    /** 写入显隐偏好；存储不可用时返回 false（界面据此提示「没能保存」）。 */
+    function writeSidebarEntryPref(value, storage) {
+      const target = storage === undefined ? sidebarEntryStorage() : storage
+      if (target === undefined || target === null) return false
+      try {
+        target.setItem(SIDEBAR_ENTRY_PREF_KEY, value === SIDEBAR_ENTRY_HIDDEN ? SIDEBAR_ENTRY_HIDDEN : SIDEBAR_ENTRY_SHOWN)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    /** 当前是否隐藏（每次现读：面板里的切换与别的标签页的 storage 事件都走这里）。 */
+    function sidebarEntryHidden() {
+      return readSidebarEntryPref() === SIDEBAR_ENTRY_HIDDEN
+    }
+    /* ==== sidebar-entry-pref:end ==== */
 
     function createSidebarEntry() {
       // 与宿主面板行同形：图标 + 文字的整行按钮（原来是只读输入框，字号/灰度与邻居不一致）。
@@ -612,6 +721,239 @@ window.__ModuleLoader__.load({
         rootObserver.disconnect()
         entry.remove()
       }
+    }
+
+    /* ---------------------------- 宿主面板入口（首选） ---------------------------- */
+
+    /**
+     * 宿主面板列表（`sidebar.panellist`）里的入口 id。
+     *
+     * 两处注册**必须用同一个字符串**：侧栏行的 `id` 与 keyed `main` 的 `key` 靠它配对
+     * （宿主按 id 把按钮派发到 main），对不上就是「点得动、但主区什么都不出现」。
+     */
+    const SEARCH_PANEL_ID = 'dsh-search'
+
+    /**
+     * 默认落位：宿主里固定面板「插件」是 order 0、永不折叠，官方面板（自动化任务等）
+     * 都排在它后面；order 5 让搜索行落在「插件」之后、官方面板之前——与 kit 家族入口
+     * 现在的位置一致（issue #33：默认落位不变）。
+     */
+    const SEARCH_PANEL_ORDER = 4
+
+    /**
+     * 等宿主槽就绪的窗口（毫秒）。
+     *
+     * 槽是**声明感知**的：`slots.inject()` 在槽出现之前不回调。老宿主（或宿主把槽换了名）
+     * 永远不会回调，所以过了这个窗口还没注册上就退回自绘入口——入口不能因为槽缺席而消失。
+     */
+    const HOST_PANEL_GRACE_MS = 1500
+
+    /** React 只在注册宿主槽时才需要（命令面板那半边是纯 DOM）。 */
+    let reactLib
+    function react() {
+      if (reactLib === undefined) reactLib = require('react')
+      return reactLib
+    }
+
+    /** 侧栏图标：宿主按 `size` 渲染；几何与邻居同一套（16 栅格、stroke 1，见 ENTRY_ICON）。 */
+    function SearchPanelIcon(props) {
+      const React = react()
+      const size = props !== null && typeof props === 'object' && typeof props.size === 'number' ? props.size : 16
+      return React.createElement('span', {
+        'aria-hidden': 'true',
+        style: { display: 'inline-flex', width: size, height: size },
+        dangerouslySetInnerHTML: { __html: ENTRY_ICON },
+      })
+    }
+
+    /**
+     * 宿主面板行被点击时的那一拍：**弹浮层，然后把面板选中退回会话**。
+     *
+     * 为什么需要这一层：宿主的行点击只有 `selectPanel(id)` 一个动作（见
+     * `dsh-client-ui-sidebar` 的 `PanelRow`），没有「点行弹浮层」的钩子。所以「这条行归宿主
+     * 管（取消固定 / 收进更多 / 排序）」与「点行弹浮层」本来互斥；这里借一个**空的主区页**
+     * 当扳机：选中它 → 立刻弹浮层 → 立刻退回会话。2026-12-08 真机实测（8ms 采样 64 帧）：
+     * 主区没有出现空帧、会话 ~2ms 回来、浮层 ~30ms 弹出；代价是会话视图重挂一次
+     * （草稿与焦点实测无损）。
+     *
+     * @returns 浮层是否打开（打不开也照样把面板退回去，不留一个空页）。
+     */
+    function launchSearchPalette() {
+      let opened = false
+      try {
+        openPalette()
+        opened = true
+      } catch (error) {
+        console.warn('[dsh-global-search] opening the palette from the panel row failed:', error)
+      }
+      leaveSearchPanel(layoutService())
+      return opened
+    }
+
+    /**
+     * main 槽里的「搜索页」——它只当扳机，**不渲染搜索界面**（界面是覆盖层浮层）。
+     * React 只借它的挂载时机跑一次 launcher；DOM 交给一个不可见的占位节点。
+     */
+    function GlobalSearchPage() {
+      const React = react()
+      React.useEffect(() => {
+        launchSearchPalette()
+      }, [])
+      return React.createElement('div', { className: 'gs_launcher', 'aria-hidden': 'true' })
+    }
+
+    /** 已注册的宿主槽句柄；null = 没注册。 */
+    let hostPanelState = null
+    /** 宿主行是否真的注册上了（`sidebar.panellist` 的 inject 回调跑过）。 */
+    let hostPanelRegistered = false
+    /** 等槽的窗口；null = 没在等。 */
+    let hostFallbackTimer = null
+
+    /** 宿主面板槽是否可用（老宿主没有 slots 服务，或没有这两个槽）。 */
+    function canUseHostPanel() {
+      const slots = slotsService()
+      return slots !== undefined && typeof slots.inject === 'function' && typeof slots.register === 'function'
+    }
+
+    /**
+     * 注册宿主的标准面板入口：`sidebar.panellist`（侧栏行）+ `main`（主区搜索页）。
+     *
+     * 为什么这是首选（issue #33）：注册之后**取消固定 / 收进更多 / 排序都由宿主负责**，
+     * 按面板行识别入口的第三方侧栏管理插件也能正常识别这一行。
+     *
+     * @returns 槽服务在不在（false = 老宿主，调用方走自绘兜底）。
+     */
+    function registerHostPanel() {
+      if (hostPanelState !== null) return true
+      if (!canUseHostPanel()) return false
+      const slots = slotsService()
+      const disposers = []
+      try {
+        disposers.push(slots.inject('sidebar.panellist', () => {
+          hostPanelRegistered = true
+          // 槽晚于兜底窗口到达时，把已经挂上的自绘入口摘掉——否则一行会变两行
+          disposeSidebarEntry()
+          return slots.register({
+            name: 'sidebar.panellist',
+            id: SEARCH_PANEL_ID,
+            order: SEARCH_PANEL_ORDER,
+            label: () => t('card.name'),
+          }, SearchPanelIcon)
+        }))
+        disposers.push(slots.inject('main', () => slots.register({
+          name: 'main',
+          key: SEARCH_PANEL_ID,
+        }, GlobalSearchPage)))
+      } catch (error) {
+        console.warn('[dsh-global-search] host panel registration failed:', error)
+        for (const dispose of disposers) {
+          try {
+            dispose()
+          } catch {
+            /* 已经退订 */
+          }
+        }
+        return false
+      }
+      hostPanelState = { disposers }
+      return true
+    }
+
+    /** 退订宿主面板入口（隐藏偏好 / 插件卸载）。 */
+    function unregisterHostPanel() {
+      if (hostPanelState === null) return
+      const { disposers } = hostPanelState
+      hostPanelState = null
+      hostPanelRegistered = false
+      for (const dispose of disposers) {
+        try {
+          dispose()
+        } catch {
+          /* 已经退订 */
+        }
+      }
+    }
+
+    /**
+     * 入口形态决策（纯函数：三个出口各有落点，便于用例钉住）。
+     *
+     * - `hidden`：用户把它收起来了 → 宿主行与自绘行都不出现；
+     * - `host-panel`：宿主有面板槽 → 走标准机制（首选）；
+     * - `self-drawn`：老宿主没有面板槽 → 退回自绘入口，入口不消失。
+     */
+    function entryModeFor(input) {
+      if (input.hidden) return 'hidden'
+      return input.hostPanel ? 'host-panel' : 'self-drawn'
+    }
+
+    /* ---------------------------- 挂载 / 卸载（热切换） ---------------------------- */
+
+    /** 当前挂在侧栏里的入口；`null` = 没挂（用户隐藏了，或宿主没有侧栏）。 */
+    let sidebarEntryHandle = null
+
+    /** 摘掉入口（幂等）：卸载函数抛错只记一行警告，句柄照样清空（插件卸载路径也走它）。 */
+    function disposeSidebarEntry() {
+      if (sidebarEntryHandle === null) return false
+      try {
+        sidebarEntryHandle()
+      } catch (error) {
+        console.warn('[dsh-global-search] sidebar entry dispose failed:', error)
+      }
+      sidebarEntryHandle = null
+      return true
+    }
+
+    /**
+     * 按「隐藏偏好 + 宿主能力」把入口摆好（幂等）。
+     *
+     * 摘掉的只是**入口这一行**：快捷键监听、命令面板、路由一律照旧——「收起来」不等于
+     * 关掉插件（issue #33 的保底诉求）。
+     *
+     * @returns 生效的形态（'hidden' / 'host-panel' / 'self-drawn'），便于用例与日志归因。
+     */
+    function syncSidebarEntry() {
+      clearTimeout(hostFallbackTimer)
+      hostFallbackTimer = null
+      const mode = entryModeFor({ hidden: sidebarEntryHidden(), hostPanel: canUseHostPanel() })
+      if (mode === 'hidden') {
+        unregisterHostPanel()
+        disposeSidebarEntry()
+        return mode
+      }
+      if (mode === 'host-panel') {
+        registerHostPanel()
+        disposeSidebarEntry()
+        armHostPanelFallback()
+        return mode
+      }
+      if (sidebarEntryHandle === null) sidebarEntryHandle = mountSidebarEntry()
+      return mode
+    }
+
+    /**
+     * 槽是声明感知的：`slots.inject()` 在槽出现前不回调，老宿主上可能永远不回调。
+     * 过一个窗口还没注册上就退回自绘入口——入口不能因为槽缺席而消失。
+     */
+    function armHostPanelFallback() {
+      clearTimeout(hostFallbackTimer)
+      hostFallbackTimer = setTimeout(() => {
+        hostFallbackTimer = null
+        if (hostPanelRegistered || sidebarEntryHidden() || sidebarEntryHandle !== null) return
+        sidebarEntryHandle = mountSidebarEntry()
+      }, HOST_PANEL_GRACE_MS)
+    }
+
+    /** 面板里的「隐藏 / 显示侧栏入口」：写偏好 → 立刻生效 → 提示。 */
+    function toggleSidebarEntry() {
+      const next = sidebarEntryHidden() ? SIDEBAR_ENTRY_SHOWN : SIDEBAR_ENTRY_HIDDEN
+      const saved = writeSidebarEntryPref(next)
+      syncSidebarEntry()
+      // 存不下来就只报这一句：状态已经切了，但下次打开页面会回到原状，不能只说「已隐藏」。
+      if (!saved) {
+        toast(t('msg.sidebarEntryUnsaved'), 'error')
+        return
+      }
+      toast(t(next === SIDEBAR_ENTRY_HIDDEN ? 'msg.sidebarEntryHidden' : 'msg.sidebarEntryShown'), 'ok')
     }
 
     /* ================================ 本地数据源 ================================ */
@@ -770,6 +1112,19 @@ window.__ModuleLoader__.load({
         keywords: ['settings', 'preference', 'config', '设置', '偏好', '配置'],
         available: () => settingsEntryAvailable(),
         run: () => runOpenSettings(),
+      },
+      {
+        /*
+         * 侧栏入口的显隐（issue #33）：宿主的面板列表管不到插件自绘的入口，这里给一条
+         * 等价于「收起来」的操作。标题**随状态翻转**——隐藏之后同一行就是「显示侧栏入口」，
+         * 用户找回来的地方和藏起来的地方是同一处，不需要记快捷键。
+         */
+        id: 'toggle-sidebar-entry',
+        get title() { return sidebarEntryHidden() ? t('btn.showSidebarEntry') : t('btn.hideSidebarEntry') },
+        icon: 'panelLeft',
+        keywords: ['sidebar', 'entry', 'hide', 'show', 'panel', '侧栏', '侧边栏', '入口', '隐藏', '显示', '收起'],
+        available: () => true,
+        run: () => toggleSidebarEntry(),
       },
     ]
 
@@ -1071,7 +1426,7 @@ window.__ModuleLoader__.load({
             kind: 'action',
             icon: action.icon,
             title: action.title,
-            chip: ALT_LABEL + action.chip,
+            chip: actionChip(action),
             payload: { actionId: action.id },
           })),
         })
@@ -1374,23 +1729,24 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function openPalette() {
-      if (paletteEl !== null && paletteEl.isConnected) {
-        focusInput()
-        return
-      }
+    /** 一次搜索会话的初始状态（打开浮层前清一遍，避免上一轮的命中串进来）。 */
+    function resetSearchSession() {
       state.query = ''
       state.server = { sessions: [], prompts: [], tools: [], panels: [] }
       state.error = ''
       state.loading = false
       activeItemIndex = -1
+    }
 
-      const backdrop = document.createElement('div')
-      backdrop.className = 'gs_backdrop'
-      backdrop.addEventListener('mousedown', (event) => {
-        if (event.target === backdrop) closePalette()
-      })
-
+    /**
+     * 建搜索面板的 DOM 与交互：输入行 → 结果列表 → 底部按键提示。
+     *
+     * 单独抽成函数是因为它由两个时机复用：正常打开浮层，以及宿主面板行触发的
+     * launcher（`launchSearchPalette`）。
+     *
+     * @returns `{ panel, input, list }`：调用方负责把它插进 `.gs_backdrop` 并登记三个全局引用。
+     */
+    function buildSearchPanel() {
       const panel = document.createElement('div')
       panel.className = 'gs_palette'
       panel.setAttribute('role', 'dialog')
@@ -1408,21 +1764,16 @@ window.__ModuleLoader__.load({
           '<span class="gs_footerItem"><kbd class="gs_key">esc</kbd>' + t('panel.hintClose') + '</span>' +
         '</div>'
 
-      backdrop.appendChild(panel)
-      document.body.appendChild(backdrop)
-      paletteEl = backdrop
-      listEl = panel.querySelector('.gs_list')
-      inputEl = panel.querySelector('.gs_input')
-      lastFocused = document.activeElement
-
-      inputEl.addEventListener('input', () => {
-        state.query = inputEl.value
+      const input = panel.querySelector('.gs_input')
+      const list = panel.querySelector('.gs_list')
+      input.addEventListener('input', () => {
+        state.query = input.value
         // 本地候选零延迟重绘；宿主全文命中防抖后补齐
         render()
         clearTimeout(searchTimer)
         searchTimer = setTimeout(runSearch, 220)
       })
-      inputEl.addEventListener('keydown', (event) => {
+      input.addEventListener('keydown', (event) => {
         if (event.isComposing) return
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault()
@@ -1444,6 +1795,29 @@ window.__ModuleLoader__.load({
       panel.addEventListener('mousedown', (event) => {
         if (event.target === panel) event.preventDefault()
       })
+      return { panel, input, list }
+    }
+
+    function openPalette() {
+      if (paletteEl !== null && paletteEl.isConnected) {
+        focusInput()
+        return
+      }
+      resetSearchSession()
+
+      const backdrop = document.createElement('div')
+      backdrop.className = 'gs_backdrop'
+      backdrop.addEventListener('mousedown', (event) => {
+        if (event.target === backdrop) closePalette()
+      })
+
+      const view = buildSearchPanel()
+      backdrop.appendChild(view.panel)
+      document.body.appendChild(backdrop)
+      paletteEl = backdrop
+      listEl = view.list
+      inputEl = view.input
+      lastFocused = document.activeElement
 
       setTimeout(focusInput, 0)
       render()
@@ -1977,14 +2351,30 @@ window.__ModuleLoader__.load({
       activeCtx = ctx
       ctx.effect(() => {
         ensureStyle()
-        const disposeSidebar = mountSidebarEntry()
+        // 入口按「隐藏偏好 + 宿主能力」摆位：有面板槽就走宿主的 sidebar.panellist，
+        // 老宿主退回自绘入口；隐藏偏好只是**不挂这一行**，快捷键与面板照常（issue #33）
+        syncSidebarEntry()
+        // 槽服务可能晚于本客户端就绪（客户端模块加载顺序不保证）：一到就重摆一次，
+        // 把已经挂上的自绘入口升级成宿主面板行
+        ctx.inject(['slots'], () => syncSidebarEntry())
+        // 别的标签页 / 桌面窗口改过偏好时跟上（storage 事件只在「别的文档」里触发；
+        // key 为 null 是 clear()，一并当「偏好变了」重算）
+        const onStorage = (event) => {
+          if (event.key !== null && event.key !== SIDEBAR_ENTRY_PREF_KEY) return
+          syncSidebarEntry()
+        }
+        window.addEventListener('storage', onStorage)
         // 全局快捷键只挂一次（capture 阶段，先于宿主/输入框处理）
         if (globalKeyHandler === null) {
           globalKeyHandler = onGlobalKeydown
           document.addEventListener('keydown', globalKeyHandler, true)
         }
         return () => {
-          if (disposeSidebar) disposeSidebar()
+          window.removeEventListener('storage', onStorage)
+          clearTimeout(hostFallbackTimer)
+          hostFallbackTimer = null
+          unregisterHostPanel()
+          disposeSidebarEntry()
           if (globalKeyHandler !== null) {
             document.removeEventListener('keydown', globalKeyHandler, true)
             globalKeyHandler = null

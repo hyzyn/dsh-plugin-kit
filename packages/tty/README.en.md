@@ -22,7 +22,7 @@ dsh plugin --profile web add @hyzyn/dsh-tty    # npm install (after release)
 dsh plugin --profile web add link:$(pwd)/packages/tty   # repo development/debugging
 ```
 
-After installing, restart `dsh web`; a “Terminal” entry appears **in the panel navigation directly below “Plugins”** (same column and same spec as “Today’s Worth Reading / Global search / Containers”) — click it to open the panel;
+After installing, restart `dsh web`; a “Terminal” entry appears in the sidebar — it is **registered into the host’s panel list** (`sidebar.panellist`, order 6, right below “Plugins”, same column as “Today’s Worth Reading / Global search / Containers”) so **unpin / move to More / ordering are the host’s job**, with a plugin-drawn fallback row on older hosts — click it to open the panel;
 the “Terminal Panel” card lets you change the configuration (**saving takes effect immediately**, no restart needed).
 
 ## How to use
@@ -64,7 +64,7 @@ the “Terminal Panel” card lets you change the configuration (**saving takes 
 - **WebGL renderer**: high-throughput output (build logs) renders dramatically faster; on WebGL context loss
   (e.g. too many tabs exceeding the browser quota) it automatically falls back to the DOM renderer;
 - **Minimize**: clicking outside the modal, pressing Esc or the title-bar “—” collapses the panel — sessions
-  and output buffers stay alive, and the sidebar entry shows a “running / total” badge and a status dot;
+  and output buffers stay alive; the status carrier follows the entry form: with the **host panel row** it is the compact floating bar (“running / total” plus a status dot), while the plugin-drawn fallback row keeps the badge;
   only the floating bar’s ✕ / the title-bar ✕ really closes it and ends every session;
 - **Closing the panel asks first**: while there are live sessions, ✕ opens a confirmation that states how
   many sessions this ends and how many of them the AI opened, and puts **Minimize** on the same button row;
