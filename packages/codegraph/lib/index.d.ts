@@ -66,6 +66,17 @@ export interface Config {
      */
     mcpScope?: McpScopeMode;
     /**
+     * per-agent 模式下允许常驻的 MCP 子进程上限，三档语义见 `effectiveMaxMcpProcesses`：
+     * 未设置 / `-1` = 自动（本机推荐值的一半）、`0` = 按需（不常驻）、`N > 0` = 上限。
+     */
+    maxMcpProcesses?: number;
+    /** 是否让 AI 写项目描述（默认开）。 */
+    summaryAi?: boolean;
+    /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
+    summaryIntervalHours?: number;
+    /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。volatile：改完立即生效。 */
+    idleRecycleMinutes?: number;
+    /**
      * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。
      * 默认 60000。超大仓库上 `status` 的首次数也会变慢，可按需调大。
      * `0` 表示不限时（CG23：以前 0 会被静默回落成 60s）；负数 / NaN 仍回落默认值。
@@ -490,13 +501,94 @@ export interface ProbeTuning {
 export interface ProjectEntry {
     /** 索引所在的仓库根（不是会话 cwd——monorepo 子目录会归到根）。 */
     path: string;
+    /** 目录名（`basename(path)`）：项目汇总左栏把它当显示名，省掉前端再切一次。 */
+    name: string;
     /** 已索引 / 未索引（后者也列，但标出来，因为「一键切换」对它是无效操作）。 */
     indexed: boolean;
     /** 多久之前见过它（毫秒）——列表按这个排序，「最近用过的」在最上面。 */
     seenAgoMs: number;
     /** 最近一次是**怎么**被看到的（排障用，也解释它为何在列表里）。 */
     via: string;
+    /**
+     * 用户手动隐藏（PS1 列表项级开关）。
+     *
+     * 隐藏只影响**左栏是否列出**：注册记录、`seenAgoMs`、索引本身都不动——所以它是可逆的，
+     * 在全局设置里能勾回来。不要把它实现成「从注册表删掉」：那样用户没有恢复入口，
+     * 只能去删 `codegraph-projects.json`。
+     */
+    hidden: boolean;
+    /** AI 写的「这个项目在做什么」；没有时前端退回规则句。 */
+    summary?: ProjectSummary;
+    /**
+     * 用户自定义的项目名（维护页可改）。空 = 用目录名。
+     *
+     * 只影响**显示**：注册表的键始终是路径，所以改名不会让项目「换一个」，
+     * 也不会影响索引、挂载与会话匹配。
+     */
+    displayName?: string;
 }
+/** AI 生成的项目描述（一句话）。 */
+export interface ProjectSummary {
+    /** 一句话，中文，≤ 60 字。 */
+    text: string;
+    /** 生成时刻（毫秒）。 */
+    at: number;
+    /** 生成用的模型，`provider/model` 形式（界面显示「由 X 生成」）；手改时为 `manual`。 */
+    model: string;
+    /**
+     * 生成时依据的材料摘要（文件数 / 上次索引时间）——用来判断「这份描述是否已经过时」，
+     * 也是排障时「它当时看到了什么」的唯一线索。
+     */
+    basis: {
+        fileCount: number;
+        lastIndexed: string;
+    };
+    /**
+     * 来源：`ai` = 自动校准；`manual` = 用户手改。
+     *
+     * `manual` 会被自动校准**跳过**——否则用户刚写的那句话会在下一次后台生成时被覆盖掉，
+     * 看起来就像「改了又变回去」。
+     */
+    source: 'ai' | 'manual';
+}
+/** 一个项目「写给模型看」的事实快照。字段全部来自本地目录与 codegraph status。 */
+export interface ProjectFacts {
+    path: string;
+    name: string;
+    /** 顶层目录名 + 该目录里探测到的构建文件（判断子系统技术栈）。 */
+    topDirs: Array<{
+        name: string;
+        manifests: string[];
+    }>;
+    /** 顶层散落文件数（不算子目录里的）——用来识别「杂物间」。 */
+    looseFiles: number;
+    /** 顶层探测到的构建文件。 */
+    manifests: string[];
+    /** README 首段（已截断）。 */
+    readme: string;
+}
+/**
+ * 读项目的「外形事实」：顶层目录、构建文件、README 首段。
+ *
+ * 刻意**不递归**：只 stat 顶层条目（一个项目通常几十个），成本固定在毫秒级。
+ * 递归扫会在大仓库上变成一次遍历几万文件，而这个描述是后台任务，不该占 IO。
+ */
+export declare function readProjectFacts(projectPath: string, name: string): ProjectFacts;
+/**
+ * 组装「让模型写一句项目描述」的提示词。
+ *
+ * 输出要求写死在 system 里而不是 user：模型对 system 的服从度更高，而这条约束
+ * （一句话、≤60 字、不编造业务）是唯一影响可用性的东西。
+ */
+export declare function buildSummaryMessages(facts: ProjectFacts, status: {
+    fileCount?: unknown;
+    nodeCount?: unknown;
+    edgeCount?: unknown;
+    languages?: unknown;
+}): {
+    system: string;
+    user: string;
+};
 /** `/metrics` 访问口：路由只读快照。 */
 export interface MetricsAccess {
     snapshot(): {

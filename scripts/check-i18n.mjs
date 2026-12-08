@@ -211,6 +211,8 @@ export const KEY_DOMAINS = new Set([
   'prompt', 'confirm',
   // 包内特有的分组
   'version', 'ab',
+  // 「项目汇总」整页（codegraph，2026-12-06）：左栏名单、六页签名、概览的三个大数字
+  'summary',
 ])
 
 /**

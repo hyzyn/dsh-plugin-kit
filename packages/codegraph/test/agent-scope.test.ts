@@ -184,6 +184,8 @@ const makeDeps = (over: Partial<AgentMounterDeps> = {}): AgentMounterDeps => ({
   cliAvailable: () => true,
   resolveRoot: (cwd) => (cwd === indexedDir ? indexedDir : undefined),
   isIndexed: (cwd) => cwd === indexedDir,
+  // 默认给一个足够大的上限（不是 0）——0 现在有专门语义（按需档），见下方用例。
+  maxMounts: () => 100,
   logger: { log: () => {}, warn: () => {} },
   ...over,
 })
@@ -194,6 +196,45 @@ const settle = async (): Promise<void> => {
 }
 
 describe('P0：挂载器（createAgentMounter）', () => {
+  it('达到常驻上限 → 不挂载并记原因（不抛错，会话照常创建）', async () => {
+    const mounter = createAgentMounter(makeDeps({ maxMounts: () => 1 }))
+    // attach 是同步返回、异步挂载：`mounted` 要等一帧后才为 true，所以先 settle 再判。
+    mounter.attach(makeAgent('limit-1', indexedDir), 'per-agent')
+    await settle()
+    expect(mounter.liveCount()).toBe(1)
+    const blocked = mounter.attach(makeAgent('limit-2', indexedDir), 'per-agent')
+    expect(blocked.mounted).toBe(false)
+    expect(blocked.reason).toContain('常驻子进程上限')
+    // 上限是**拒绝新增**，不是把已有的踢掉
+    expect(mounter.liveCount()).toBe(1)
+  })
+
+  it('上限为 0 → 按需档：一个都不挂，并说明原因', async () => {
+    const mounter = createAgentMounter(makeDeps({ maxMounts: () => 0 }))
+    const record = mounter.attach(makeAgent('ondemand-1', indexedDir), 'per-agent')
+    await settle()
+    expect(record.mounted).toBe(false)
+    expect(record.reason).toContain('按需')
+    expect(mounter.liveCount()).toBe(0)
+  })
+
+  it('按索引根关闭：只关这个项目的进程，别的项目不受影响', async () => {
+    const mounter = createAgentMounter(makeDeps({
+      resolveRoot: (cwd) => (cwd === indexedDir ? indexedDir : cwd === indexedDir2 ? indexedDir2 : undefined),
+      isIndexed: (cwd) => cwd === indexedDir || cwd === indexedDir2,
+    }))
+    mounter.attach(makeAgent('root-a', indexedDir), 'per-agent')
+    mounter.attach(makeAgent('root-b', indexedDir2), 'per-agent')
+    await settle()
+    expect(mounter.liveCount()).toBe(2)
+    // 关掉第一个项目 → 只掉一个，另一个仍在跑
+    expect(mounter.detachByRoot(indexedDir)).toBe(1)
+    expect(mounter.liveCount()).toBe(1)
+    expect(mounter.records().some((record) => record.id === 'root-b' && record.mounted === true)).toBe(true)
+    // 重复关闭是幂等的：没有可关的就返回 0
+    expect(mounter.detachByRoot(indexedDir)).toBe(0)
+  })
+
   it('有索引的 agent → 挂载，cwd 是索引根', async () => {
     const calls: Array<{ config: Record<string, unknown> }> = []
     const deps = makeDeps({

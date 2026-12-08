@@ -198,3 +198,66 @@ process.on('exit', () => {
     /* 清不掉也不影响用例结论 */
   }
 })
+
+/*
+ * 「项目汇总」整页预览（--summary）。
+ *
+ * 功能页 2026-12-06 改成了**逐层下钻**（用户原话：「我点击小程序后，就会显示
+ * 小程序里的功能…而不是一行一行我看不懂的路径」），所以这条用例测的是三层：
+ * 模块卡 → 功能域 → 文件清单，以及面包屑。
+ *
+ * 为什么要预览而不是只测纯函数：`jsx(SummaryStructure, …)` 这类**组件元素**在没有
+ * expandAll 时会被 toHtml 整个跳过——页签切了、内容却是空白，且不报任何错。
+ */
+describe('「项目汇总」整页预览（--summary）', () => {
+  it('第一层：模块卡（设备固件 / 服务端 / 小程序）', () => {
+    const html = render(['--summary'], 'codegraph-summary-features.html')
+    expect(html, '缺少页面骨架').toContain('项目汇总')
+    expect(html, '缺少面包屑根').toContain('全部模块')
+    expect(html, '缺少模块卡').toContain('class="cgs_treeCard"')
+    expect(html, '模块类型没渲染').toContain('设备固件')
+    // 交接文档要求页面注明「不是 AI 生成」
+    expect(html).toContain('不是 AI 生成')
+    // P0-1 回归：项目根下的散文件会聚成 root 为空串的模块，卡片要显示「项目根目录」
+    // （而不是一片空白）——它能不能**点进去**由 client 侧的 null 哨兵保证
+    expect(html, '根目录模块没渲染出来').toContain('项目根目录')
+  })
+
+  it('第二层：进模块后的功能域（通讯）与面包屑', () => {
+    const html = render(['--summary', '--drill', '2'], 'codegraph-summary-features-d2.html')
+    expect(html, '面包屑没出现').toContain('class="cgs_crumb"')
+    expect(html, '没有通讯功能域').toContain('通讯')
+    expect(html, '没有子功能').toContain('设备通讯')
+  })
+
+  it('第三层：文件清单（文件名 + 定义数），不再是难懂的符号全名', () => {
+    const html = render(['--summary', '--drill', '3'], 'codegraph-summary-features-d3.html')
+    expect(html, '没有文件行').toContain('class="cgs_treeFileRow"')
+    expect(html, '没有真实文件名').toContain('usart.c')
+    expect(html, '缺少定义数').toContain('个定义')
+  })
+
+  it('--tab structure：页签真的切换了（内容区不是空白）', () => {
+    const html = render(['--summary', '--tab', 'structure'], 'codegraph-summary-structure.html')
+    expect(html, '结构页没渲染出目录行').toContain('class="cgs_dirRow"')
+    expect(html, '结构页不该出现功能树').not.toContain('class="cgs_treeCard"')
+  })
+
+  it('--tab overview：三个大数字真的渲染了（Fragment 里的函数组件不能被静默跳过）', () => {
+    /*
+     * 概览页的 文件 / 定义 / 关系 是 `React.Fragment` 里的函数组件（`SummaryMetric`）。
+     * 假 React 少了 `Fragment`、或 `expandAll` 遇到 `type === undefined` 不递归时，
+     * 这一块会渲染成**空的** `<div class="cgs_metrics"></div>`：页签切了、内容全没，
+     * 且不报任何错——PR 那轮的 --summary 截图就是这么缺了三个大数字的。
+     */
+    const html = render(['--summary', '--tab', 'overview'], 'codegraph-summary-overview.html')
+    expect(html, '三个大数字没渲染（Fragment 展开丢了）').toContain('class="cgs_metricValue"')
+    expect(html, '文件数没渲染出来').toContain('>173<')
+    expect(html, '缺少指标标签').toContain('class="cgs_metricLabel"')
+  })
+
+  it('未知 --tab 当场报错：不静默渲染成 features，也不写到 .preview 之外', () => {
+    expect(() => render(['--summary', '--tab', '../evil'], 'codegraph-summary-evil.html')).toThrow()
+    expect(existsSync(join(previewDir, 'codegraph-summary-evil.html')), '不该产出文件').toBe(false)
+  })
+})

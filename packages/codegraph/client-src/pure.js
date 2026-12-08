@@ -223,3 +223,300 @@ export function fmtTime(value) {
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : value
 }
+
+/* ------------------------------------------------------------------ *
+ * 功能页：可下钻的「功能树」
+ *
+ * 用户原话（2026-12-06）：「打开功能界面后，显示的是这个项目的总功能，分别是
+ * 小程序、服务器、数据库、后台程序。我点击小程序后，就会显示小程序里的功能，
+ * 有通讯、界面显示，点击通讯后分为服务器通讯与设备通讯。像这样的，而不是一行
+ * 一行我看不懂的路径。」
+ *
+ * 所以这一页不是「按几个横切类别列符号」，而是**模块 → 功能域 → 子功能 → 文件**
+ * 的下钻。判定全部是规则（特征文件 + 目录 + 文件名），不调模型——交接文档里用户
+ * 拍板过「功能页由插件规则统计，不是 AI 生成」。
+ *
+ * 设计上有一条硬边界：**第三方库和一次性脚本必须先摘出去**。眼疗仪实测 1726 个
+ * 文件里 1382 个是 miniprogram_npm / ST 的 Drivers / FreeRTOS，不收起来的话
+ * 「通讯」这一类会被厂商库塞满，树就没法看了。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 旁支类别：从「这个项目有哪些功能」的视角看，这些不是功能。
+ *
+ * 判定**按顺序**（见 `sideKindOf`），顺序本身是决策：
+ * - `backup` 最先：备份目录里的测试文件也算备份，不该让它们污染「测试」统计；
+ * - `ide` 次之：`.idea/workspace.xml` 是 IDE 缓存，不是配置也不是功能；
+ * - `thirdParty` 在 `tests` 之前：`node_modules/**\/test/**` 是别人的测试。
+ */
+const SIDE_RE = {
+  // `\.?backup`：`.backup/` 也曾被漏掉（实测 default-workspace 有 358 个文件躺在
+  // `.backup/` 里，被当成业务模块，占全部业务文件的 1/3）
+  backup: /(^|\/)(\.?backup)[-_0-9a-z.]*\//i,
+  ide: /(^|\/)(\.idea|\.vscode|\.git|\.gradle|\.settings|\.cache|\.next|\.nuxt|\.tmp)\//i,
+  thirdParty: /(^|\/)(node_modules|miniprogram_npm|bower_components|jspm_packages|vendor|third[_-]?party|Drivers|FreeRTOS|\.pnpm|dist|build|out)\//,
+  // 顶层的临时/分析/产物目录：`_box_analysis`、`_s1test`、`asar-out`…
+  // 只认**顶层**（`^`）：`packages/_internal/` 里可能是真业务，不能一刀切。
+  scratch: /^(?:_[^/]+|asar-out|out|obj|target|release|coverage)\//i,
+  // 顶层的隐藏目录（`.graphflow`、`.cache`）。`.idea/.vscode/.git` 已被上面的 ide 规则
+  // 先捕获，这里只兜「认不出来的隐藏目录」。
+  hiddenDir: /^\.[^/]+\//,
+  scripts: /^(scripts|tools)\//,
+  tests: /(^|\/)(__tests__|test|tests|spec|specs|UTest)\/|(test|spec)\.[a-z]+$|_test\.[a-z]+$|\.test\.[a-z]+$/i,
+  docs: /(^|\/)(docs?|documentation)\//i,
+  assets: /\.(png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|mp3|mp4|wav|avi|zip|gz|7z|pdf)$/i,
+  config: /\.(xml|json|yml|yaml|toml|ini|properties|conf|md|txt|ioc|ld|dict)$/i,
+  tooling: /(^|\/)(eslint|prettier|babel|tsconfig|jsconfig|vite|rollup|webpack|postcss|tailwind|jest|vitest|playwright)\.config\.[a-z]+$|(^|\/)\.(eslintrc|prettierrc|babelrc|editorconfig)(\.[a-z]+)?$/i,
+}
+
+export const SIDE_KINDS = ['thirdParty', 'tests', 'scripts', 'docs', 'assets', 'config', 'backup', 'scratch']
+
+/** 单个路径 → 旁支类别；是业务代码就返回 undefined。 */
+export function sideKindOf(path) {
+  const value = String(path ?? '')
+  if (value === '') return 'config'
+  if (SIDE_RE.backup.test(value)) return 'backup'
+  if (SIDE_RE.ide.test(value)) return 'config'
+  if (SIDE_RE.thirdParty.test(value)) return 'thirdParty'
+  if (SIDE_RE.scratch.test(value)) return 'scratch'
+  if (SIDE_RE.hiddenDir.test(value)) return 'scratch'
+  // 工具链配置（eslint / vite / tsconfig…）是工程脚手架，不是功能代码
+  if (SIDE_RE.tooling.test(value)) return 'config'
+  if (SIDE_RE.scripts.test(value)) return 'scripts'
+  if (SIDE_RE.tests.test(value)) return 'tests'
+  if (SIDE_RE.docs.test(value)) return 'docs'
+  if (SIDE_RE.assets.test(value)) return 'assets'
+  if (SIDE_RE.config.test(value)) return 'config'
+  return undefined
+}
+
+/**
+ * 「容器目录」：单仓库项目常见的 `src/` `packages/` 这类，它本身不是模块，
+ * 需要再下钻一层才看得见模块（`src/api`、`src/ui`、`packages/foo`）。
+ *
+ * 不把它们下钻的话，`src/a.js` 和 `src/b/c.js` 会全挤进一个叫 `src` 的模块。
+ */
+const CONTAINER_DIRS = new Set([
+  'src', 'source', 'lib', 'libs', 'packages', 'apps', 'modules', 'services',
+  'components', 'includes', 'internal', 'pkg', 'cmd',
+])
+// 注意：**不要**把 `app` / `main` / `code` 这类放进来。它们太常见了，`app/utils/x.js`
+// 这种路径一被当容器，模块就碎成 `app/utils`、`app/pages/index`——实测踩过，
+// 结果是「小程序」模块找不到了。
+
+/**
+ * 模块类型：决定图标与默认显示名（文案在 i18n 的 `summary.module.<kind>`）。
+ *
+ * 判定看**特征文件**而不是目录名——`bust-app-master`、`bustionTJ2-new` 这类目录
+ * 名对人不说明任何事，但 `miniprogram_npm/` + `app.js` 能确定是小程序，
+ * `pom.xml` + `src/main/java` 能确定是 Java 服务端。
+ */
+export function moduleKindOf(paths) {
+  const has = (re) => paths.some((p) => re.test(p))
+  if (has(/(^|\/)app\.json$/i) || has(/(^|\/)miniprogram_npm\//) || (has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//))) {
+    return 'miniapp'
+  }
+  if (has(/(^|\/)pom\.xml$/) || has(/(^|\/)build\.gradle(\.kts)?$/) || has(/(^|\/)src\/main\/java\//)) {
+    return 'server'
+  }
+  // 固件：单看 CMakeLists.txt 不够——眼疗仪是 Keil/MDK 工程，没有 CMakeLists.txt，
+  // 但 `APP/` + `Drivers/`（ST HAL）+ `FreeRTOS/` + `Core/` 的组合只会是嵌入式固件。
+  if (
+    (has(/(^|\/)(Core|APP|Middleware)\//) && has(/(^|\/)(Drivers|FreeRTOS|Board|Libraries|CMSIS)\//))
+    || has(/(^|\/)(stm32|gd32|nrf5?|cmsis)[^/]*\.(h|c)$/i)
+  ) {
+    return 'firmware'
+  }
+  // 一堆 .c/.h 且没有 C++ 特征：多半是嵌入式固件（demo 里 `src/firmware/` 就是这种，
+  // 没有 Drivers/FreeRTOS 可供识别——厂商库被折叠后看不见，只能看代码构成）。
+  const cFiles = paths.filter((p) => /\.(c|h|s)$/i.test(p)).length
+  const cppFiles = paths.filter((p) => /\.(cpp|cc|cxx|hpp)$/i.test(p)).length
+  if (cFiles >= 3 && cppFiles === 0 && cFiles / Math.max(1, paths.length) > 0.6) {
+    return 'firmware'
+  }
+  if (has(/\.(pro|pri|ui|qrc)$/i) || has(/(^|\/)mainwindow\.(cpp|h)$/i)) {
+    return 'desktop'
+  }
+  if (has(/\.sql$/i) || has(/(^|\/)migrations?\//i)) {
+    return 'database'
+  }
+  if (has(/(^|\/)package\.json$/)) return 'library'
+  return 'other'
+}
+
+/**
+ * 每个模块类型的功能域规则。`group` 是功能域，`sub` 是可选子功能，
+ * 规则**按顺序**匹配——第一条命中为准，所以越具体的放越前。
+ *
+ * 为什么按目录而不是按文件名：文件名里的 `service` 会把 `ServiceException.java`
+ * 误判成「数据存储」（实测踩过），而 `/service/` 目录名几乎不会错。
+ */
+const FEATURE_SPEC = {
+  miniapp: [
+    { group: 'comm', sub: 'deviceComm', re: /(ble|bluetooth|handshake|deviceprotocol|firmwaretask|wifiscan|wifiprefs|ota)/i },
+    { group: 'comm', sub: 'serverComm', re: /(^|\/)(api|apis)\/|http|apihost|trendfetch|request/i },
+    { group: 'ui', re: /(^|\/)(pages|components|ec-canvas|canvas|views?)\/|chart|render/i },
+    { group: 'storage', re: /(trendstore|globaldata|wifiremember|storage|store|database)/i },
+    { group: 'config', re: /(^|\/)app\.js$|(^|\/)config\/|(^|\/)utils\/(tool|logger|helper)/i },
+  ],
+  server: [
+    { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
+    { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
+    { group: 'storage', re: /(^|\/)(dao|domain|entity|entities|repository|mapper|service)\//i },
+    { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule)\//i },
+    { group: 'ota', re: /(^|\/)ota\//i },
+    { group: 'entry', re: /(^|\/)[A-Z][A-Za-z0-9]*Application\.java$|(^|\/)main\.java$/ },
+    { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants)\//i },
+  ],
+  firmware: [
+    { group: 'comm', sub: 'deviceComm', re: /(^|\/)(comm|protocol|net|usart|uart|can|ble|wifi|mqtt)/i },
+    { group: 'business', re: /(^|\/)(APP|app|tasks?|logic)\// },
+    { group: 'middleware', re: /(^|\/)Middleware\//i },
+    { group: 'boot', re: /(^|\/)(Core|core)\// },
+    { group: 'ui', re: /(^|\/)(ui|display|screen|lcd|oled|gui)\//i },
+    { group: 'storage', re: /(^|\/)(storage|flash|fs|eeprom|nvm)\//i },
+    { group: 'tests', re: /(^|\/)UTest\//i },
+  ],
+  desktop: [
+    { group: 'entry', re: /(^|\/)main\.(cpp|c|cc)$/i },
+    { group: 'comm', sub: 'serverComm', re: /(client|net|socket|http|mqtt|tcp)/i },
+    { group: 'ui', re: /(mainwindow|dialog|widget|view|form|panel)/i },
+    { group: 'storage', re: /(db|store|config|settings|pref)/i },
+  ],
+  database: [
+    { group: 'schema', re: /(^|\/)(migrations?|schema|tables?)\//i },
+  ],
+  library: [],
+  other: [],
+}
+
+/** 某条路径 → 规则命中；没命中返回 undefined（前端归到「其他」）。 */
+export function featureRuleOf(kind, path) {
+  const rules = FEATURE_SPEC[kind] ?? []
+  return rules.find((rule) => rule.re.test(String(path)))
+}
+
+/**
+ * 一个路径属于哪个模块。
+ *
+ * 规则按**顶层目录逐个**判断，而不是「整个项目只有一个顶层目录时才下钻」：
+ * `src/firmware/x.c` 与 `miniapp/pages/index.js` 并列时，前者该是 `src/firmware`，
+ * 后者该是 `miniapp`——一旦按全局判断，`src/` 会被整块当成一个模块，firmware
+ * 就被埋进「其他」里了（实测踩过）。
+ */
+export function moduleRootOf(path) {
+  const parts = String(path).split('/')
+  if (parts.length <= 1) return ''
+  const first = parts[0]
+  if (CONTAINER_DIRS.has(first.toLowerCase()) && parts.length > 2) {
+    return parts.slice(0, 2).join('/')
+  }
+  return first
+}
+
+/**
+ * 文件列表 → 功能树。纯函数，不碰网络。
+ *
+ * 返回：
+ * ```
+ * {
+ *   modules: [{ root, kind, files, nodes, groups: [{ key, files, nodes, subs: [{ key, files, nodes, items: [{ path, nodes }] }] }] }],
+ *   side: { thirdParty, tests, scripts, docs, config, backup },
+ *   total,       // 业务文件数
+ * }
+ * ```
+ * `items` 有上限（每个子功能最多 40 个文件）：功能页只看「有哪些文件」，
+ * 不列全部——真实项目一个功能域可能有几百个文件。
+ */
+export function buildFunctionTree(files) {
+  const list = Array.isArray(files) ? files : []
+  const side = { thirdParty: 0, tests: 0, scripts: 0, docs: 0, assets: 0, config: 0, backup: 0, scratch: 0 }
+  const business = []
+  const allPaths = []
+  for (const file of list) {
+    const path = String(file?.path ?? '')
+    if (path === '') continue
+    allPaths.push(path)
+    const kind = sideKindOf(path)
+    if (kind !== undefined) { side[kind] += 1; continue }
+    business.push({ path, nodes: Number(file?.nodeCount) || 0 })
+  }
+
+  const groups = new Map()
+  for (const item of business) {
+    const root = moduleRootOf(item.path)
+    const arr = groups.get(root) ?? []
+    arr.push(item)
+    groups.set(root, arr)
+  }
+
+  const roots = [...groups.keys()]
+  const modules = []
+  for (const [root, items] of groups) {
+    /*
+     * 模块类型要拿**全部**路径判（含第三方）：固件正是靠 Drivers/FreeRTOS 认出来的。
+     *
+     * 但要**排除更深模块的路径**：容器目录会让浅模块与深模块并存（`src/index.js`
+     * 归 `src`，`src/api/a.js` 归 `src/api`），不排除的话 `src` 的类型判定会被
+     * `src/api/` 里的 pom.xml / Drivers 污染，一个文件的小模块会显示成「服务端」。
+     */
+    const deeper = roots.filter((other) => other !== root && root !== '' && other.startsWith(root + '/'))
+    const scope = root === ''
+      ? allPaths.filter((p) => !p.includes('/'))
+      : allPaths.filter((p) => p.startsWith(root + '/') && !deeper.some((d) => p.startsWith(d + '/')))
+    const kind = moduleKindOf(scope)
+    modules.push({
+      root,
+      kind,
+      files: items.length,
+      nodes: items.reduce((sum, item) => sum + item.nodes, 0),
+      groups: buildGroupTree(kind, items),
+    })
+  }
+  modules.sort((a, b) => b.files - a.files)
+  return { modules, side, total: business.length }
+}
+
+const ITEMS_PER_SUB = 40
+
+function buildGroupTree(kind, items) {
+  const buckets = new Map()
+  for (const item of items) {
+    const rule = featureRuleOf(kind, item.path)
+    const groupKey = rule === undefined ? 'other' : rule.group
+    const subKey = rule?.sub ?? ''
+    const bySub = buckets.get(groupKey) ?? new Map()
+    const arr = bySub.get(subKey) ?? []
+    arr.push(item)
+    bySub.set(subKey, arr)
+    buckets.set(groupKey, bySub)
+  }
+
+  const out = []
+  for (const [key, bySub] of buckets) {
+    const subs = []
+    for (const [subKey, arr] of bySub) {
+      subs.push({
+        key: subKey,
+        files: arr.length,
+        nodes: arr.reduce((sum, item) => sum + item.nodes, 0),
+        items: [...arr].sort((a, b) => b.nodes - a.nodes).slice(0, ITEMS_PER_SUB),
+      })
+    }
+    // 子功能多的排前面，同数量按文件数
+    subs.sort((a, b) => b.files - a.files)
+    out.push({
+      key,
+      files: subs.reduce((sum, sub) => sum + sub.files, 0),
+      nodes: subs.reduce((sum, sub) => sum + sub.nodes, 0),
+      subs,
+    })
+  }
+  // 「其他」永远最后；其余按文件数降序
+  out.sort((a, b) => {
+    if (a.key === 'other') return 1
+    if (b.key === 'other') return -1
+    return b.files - a.files
+  })
+  return out
+}
