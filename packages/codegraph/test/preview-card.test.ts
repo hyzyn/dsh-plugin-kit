@@ -243,6 +243,20 @@ describe('「项目汇总」整页预览（--summary）', () => {
     expect(html, '结构页不该出现功能树').not.toContain('class="cgs_treeCard"')
   })
 
+  it('标题右侧是「显示/全部」开关（点开可选项目，隐藏的也能勾回来）', () => {
+    /*
+     * 用户先问「隐藏没有找回的途径了吗」，随后否掉了「左栏底部加一行恢复」的方案：
+     * 「把恢复按钮放在头部，头部数字改成 显示/全部^，点击展开可选项目」。
+     * 夹具里放了一个 hidden:true 的项目，所以计数是 2/3——这同时验证了
+     * 「显示/全部」两侧各取哪一份名单（隐藏前 / 全量）。
+     */
+    const html = render(['--summary'], 'codegraph-summary-features.html')
+    expect(html, '标题右侧应是可展开的开关').toContain('class="cgs_railCount"')
+    expect(html, '开关要带 aria-expanded').toContain('aria-expanded="false"')
+    expect(html, '计数应是「显示/全部」').toContain('2/3')
+    expect(html, '旧的底部恢复行应已移除').not.toContain('cgs_railHint')
+  })
+
   it('--tab overview：三个大数字真的渲染了（Fragment 里的函数组件不能被静默跳过）', () => {
     /*
      * 概览页的 文件 / 定义 / 关系 是 `React.Fragment` 里的函数组件（`SummaryMetric`）。
@@ -261,3 +275,112 @@ describe('「项目汇总」整页预览（--summary）', () => {
     expect(existsSync(join(previewDir, 'codegraph-summary-evil.html')), '不该产出文件').toBe(false)
   })
 })
+
+/*
+ * 2026-12 的分工调整：卡片的「索引维护」「搜索与查询」搬到「项目汇总」页。
+ *
+ * 但汇总页挂的是**可选**槽位（sidebar.panellist + main）——老宿主上它根本不存在。
+ * 所以卡片按「汇总页是否挂上」分流：新宿主瘦身、老宿主全量。两条路径都必须有守卫：
+ *   - 老宿主：夹具默认形态，索引维护 / 符号查询必须还在（否则那些用户失去入口）；
+ *   - 新宿主：只剩接线 / 状态 / 诊断，并且**要说明搬到哪去了**（否则用户以为功能没了）。
+ */
+describe('卡片的两种宿主形态（汇总页在 / 不在）', () => {
+  it('默认按老宿主渲染：索引维护与符号查询都还在卡片里', () => {
+    const html = render([], 'codegraph-card.html')
+    expect(html, '老宿主上必须有 Sync').toContain('Sync')
+    expect(html, '老宿主上必须保留符号搜索').toContain('placeholder="搜索符号，例如 definePlugin"')
+    expect(html, '老宿主上不该出现「已移走」的说明').not.toContain('索引维护与符号查询已移到')
+  })
+
+  it('--summary-host：卡片瘦身，并指向汇总页（不静默少掉功能）', () => {
+    const html = render(['--summary-host'], 'codegraph-card-summary-host.html')
+    expect(html, '缺少「搬到哪去了」的说明').toContain('索引维护与符号查询已移到')
+    expect(html, '诊断类动作要留在卡片里').toContain('诊断包')
+    expect(html, '索引维护的日常动作不该再出现').not.toContain('>Sync<')
+    expect(html, '符号搜索不该再出现').not.toContain('placeholder="搜索符号，例如 definePlugin"')
+    // 目标项目 / 索引状态 / Agent 集成是「接线」，任何时候都留在卡片里
+    expect(html, '接线部分不该被裁掉').toContain('MCP 挂载')
+    expect(html, '索引状态不该被裁掉').toContain('class="cg_grid"')
+  })
+})
+
+describe('汇总页：从卡片搬过来的两档查询 + 初始化索引', () => {
+  it('--tab query：四档都在（上下文 / 影响面 已从卡片搬来）', () => {
+    const html = render(['--summary', '--tab', 'query'], 'codegraph-summary-query.html')
+    expect(html, '缺少符号搜索档').toContain('搜索符号')
+    expect(html, '缺少上下文档').toContain('上下文')
+    expect(html, '缺少影响面档').toContain('影响面')
+  })
+
+  it('--tab maintenance：已索引时不出现「初始化索引」', () => {
+    const html = render(['--summary', '--tab', 'maintenance'], 'codegraph-summary-maintenance.html')
+    expect(html, '已索引的项目不该有初始化按钮').not.toContain('初始化索引')
+    expect(html, '删除索引要在').toContain('删除索引')
+  })
+
+  it('--tab maintenance --unindexed：只在未索引时给「初始化索引」，且不给删除', () => {
+    const html = render(['--summary', '--tab', 'maintenance', '--unindexed'], 'codegraph-summary-maintenance-unindexed.html')
+    expect(html, '未索引时必须给初始化入口').toContain('初始化索引')
+    expect(html, '未索引时要说清楚这一步会写盘').toContain('初始化会往项目里写 .codegraph/')
+    expect(html, '未索引的项目没有索引可删').not.toContain('删除索引')
+  })
+})
+
+  it('--tab overview --unindexed：页头直接给「初始化索引」（不用先切维护页）', () => {
+    /*
+     * 用户反馈：「对没有初始化的项目进行初始化不够快捷」。未索引的项目在维护页里
+     * 其它动作全是死路（sync / index 都要求先 init），所以把入口提到页头——
+     * **任何页签**都看得见，选完项目就能点。这里钉住两件事：
+     *   ① 未索引时才出现（已索引的项目页头不该有动作）；
+     *   ② 它真的渲染在页头动作位上（.cgs_headAction），不是又塞回维护页。
+     */
+    const html = render(['--summary', '--tab', 'overview', '--unindexed'], 'codegraph-summary-overview-unindexed.html')
+    expect(html, '未索引时页头必须有初始化入口').toContain('class="cgs_btn cgs_headAction"')
+    expect(html).toContain('初始化索引')
+  })
+
+  it('--tab overview（已索引）：页头没有任何动作按钮', () => {
+    const html = render(['--summary', '--tab', 'overview'], 'codegraph-summary-overview.html')
+    // 断言的是**标记**不是样式表：cgs_headAction 这条规则内联在页面的 <style> 里，
+    // 直接查类名会把样式表也数进去（首版就是这么红的）。
+    expect(html, '已索引的项目不该出现页头初始化').not.toContain('class="cgs_btn cgs_headAction"')
+    expect(html, '已索引的项目不该有初始化按钮').not.toContain('>初始化索引<')
+  })
+
+  it('索引操作分三行（日常 / 排障 / 危险），主按钮由状态决定', () => {
+    /*
+     * 用户反馈「索引操作下的按钮不够清晰」。三处改动，各钉一条：
+     *   ① 分组：日常 / 排障 / 危险三行小标签（此前四个按钮拍平成一排、等权）；
+     *   ② 主次：state=complete 时「同步」是实心主按钮（重建降为描边）；
+     *   ③ 代价：每个动作旁边一句说明（秒级 / 可能数分钟 / 无副作用 / 删了要重建）。
+     */
+    const html = render(['--summary', '--tab', 'maintenance'], 'codegraph-summary-maintenance.html')
+    expect(html, '缺少日常分组').toContain('class="cgs_opsLabel">日常<')
+    expect(html, '缺少排障分组').toContain('class="cgs_opsLabel">排障<')
+    expect(html, '缺少危险分组').toContain('class="cgs_opsLabel">危险<')
+    expect(html, 'complete 时「同步」应是主按钮').toContain('class="cgs_btn" disabled="false">同步<')
+    expect(html, '「重建索引」此时不该是主按钮').toContain('class="cgs_footBtn" disabled="false">重建索引<')
+    expect(html, '代价说明丢了').toContain('增量更新，秒级')
+    // 「原始 JSON」与「全局设置」都不再用描边小按钮：前者是整行抽屉头（箭头旋转），
+    // 后者是左栏页脚的整行导航（图标 + 文字）——用户反馈这两种按钮「不好看」。
+    expect(html, '原始 JSON 应是整行抽屉头').toContain('class="cgs_disclosure"')
+    expect(html, '抽屉头要带展开态').toContain('aria-expanded="false"')
+    expect(html, '左栏页脚应是整行导航').toContain('class="cgs_footNav"')
+    expect(html, '危险区说明丢了').toContain('删除 .codegraph/；之后要重新初始化才能用')
+    /*
+     * 三行之间必须有间距：它们被包在一个 wrapper 里，而 .cgs_sectionBody 的 gap 只管
+     * 直接子节点——首版没给 wrapper 加 .cgs_stack，真机上三行行距是 **0px**（贴在一起）。
+     * 这里同时钉「类在标记上」与「规则在样式表里」：少任何一半都不会有间距。
+     */
+    expect(html, '三行缺少数间距容器').toContain('class="cgs_stack"')
+    expect(html, '缺少数间距规则').toContain('.cgs_stack{display:flex;flex-direction:column;gap:10px;min-width:0}')
+  })
+
+  it('未索引时索引操作只剩「初始化」一行（sync / 重建 / 清理锁是死路）', () => {
+    const html = render(['--summary', '--tab', 'maintenance', '--unindexed'], 'codegraph-summary-maintenance-unindexed.html')
+    expect(html, '未索引时只该有日常这一组').not.toContain('class="cgs_opsLabel">排障<')
+    expect(html, '未索引时不该有危险分组').not.toContain('class="cgs_opsLabel">危险<')
+    expect(html, '未索引时初始化应是主按钮').toContain('class="cgs_btn" disabled="false"')
+    expect(html, '未索引时不该再摆出同步').not.toContain('>同步<')
+    expect(html, '未索引时不该再摆出清理锁').not.toContain('>清理锁<')
+  })

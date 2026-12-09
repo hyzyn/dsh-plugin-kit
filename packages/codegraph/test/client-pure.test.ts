@@ -373,11 +373,11 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
   }
 
   it('状态先于操作：索引状态 必须排在 索引维护 之前', () => {
-    expect(pos("group(t('panel.groupStatus')")).toBeLessThan(pos("group(t('panel.groupMaintenance')"))
+    expect(pos("group(t('panel.groupStatus')")).toBeLessThan(pos("t('panel.groupMaintenance')"))
   })
 
   it('自上而下顺序：目标项目 → 索引状态 → 索引维护 → 搜索与查询 → Agent 集成', () => {
-    const order = ["group(t('panel.groupTarget')", "group(t('panel.groupStatus')", "group(t('panel.groupMaintenance')", "group(t('panel.groupSearch')", "group(t('panel.groupAgent')"]
+    const order = ["group(t('panel.groupTarget')", "group(t('panel.groupStatus')", "t('panel.groupMaintenance')", "t('panel.groupSearch')", "group(t('panel.groupAgent')"]
     for (let index = 1; index < order.length; index++) {
       expect(pos(order[index]), `${order[index - 1]} 应在 ${order[index]} 之前`).toBeGreaterThan(pos(order[index - 1]))
     }
@@ -426,10 +426,10 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
      * 这条钉住：文件按钮在「搜索与查询」组内、且在结果区之前（= 与结果区同处一区）。
      */
     const fileButton = pos("busyOr('files'")
-    expect(fileButton, '文件按钮应在「搜索与查询」组内').toBeGreaterThan(pos("group(t('panel.groupSearch')"))
+    expect(fileButton, '文件按钮应在「搜索与查询」组内').toBeGreaterThan(pos("t('panel.groupSearch')"))
     expect(fileButton, '文件按钮应在结果区之前（同处一区）').toBeLessThan(pos("group(t('panel.groupResults')"))
     // 且不该再出现在「查看与诊断」里（那是卡片/CLI 自检动作，不产生查询结果）
-    const diagnostics = src.slice(pos("t('panel.rowDiagnostics')"), pos("group(t('panel.groupSearch')"))
+    const diagnostics = src.slice(pos("t('panel.rowDiagnostics')"), pos("t('panel.groupSearch')"))
     expect(diagnostics, '「查看与诊断」里不该再有文件按钮').not.toContain("busyOr('files'")
   })
 
@@ -444,7 +444,7 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
      */
     const refresh = pos('onClick: loadStatus')
     expect(refresh, '刷新应在「索引状态」组内').toBeGreaterThan(pos("group(t('panel.groupStatus')"))
-    expect(refresh, '刷新应在「索引维护」之前（即属于索引状态组）').toBeLessThan(pos("group(t('panel.groupMaintenance')"))
+    expect(refresh, '刷新应在「索引维护」之前（即属于索引状态组）').toBeLessThan(pos("t('panel.groupMaintenance')"))
     // 组头里的辅助动作用**图标**而不是文字按钮（不抢组内主控件的视觉重量）
     const button = src.slice(refresh - 700, refresh + 700)
     expect(button, '刷新应是图标按钮').toContain('cg_iconBtn')
@@ -452,7 +452,7 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
     expect(button, '图标按钮必须带 title（悬停可读）').toContain('title:')
     expect(button, '应使用刷新图标路径').toContain('REFRESH_PATH')
     // 「查看与诊断」里不该再有它
-    const diagnostics = src.slice(pos("t('panel.rowDiagnostics')"), pos("group(t('panel.groupSearch')"))
+    const diagnostics = src.slice(pos("t('panel.rowDiagnostics')"), pos("t('panel.groupSearch')"))
     expect(diagnostics, '「查看与诊断」里不该再有刷新').not.toContain('onClick: loadStatus')
   })
 
@@ -612,7 +612,7 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
     // 脚注在源码顺序上必须晚于反馈容器（= 晚于结果）
     expect(pos('cg_feedback')).toBeLessThan(pos("t('panel.telemetryOn')"))
     // 且脚注不该再留在「索引维护」组内（那正是它夹在中间的原因）
-    const maintenance = src.slice(pos("group(t('panel.groupMaintenance')"), pos('cg_feedback'))
+    const maintenance = src.slice(pos("t('panel.groupMaintenance')"), pos('cg_feedback'))
     expect(maintenance, '遥测脚注不该留在索引维护组里').not.toContain("t('panel.telemetryOn')")
   })
 
@@ -629,7 +629,7 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
     expect(src, '组头槽里不该出现按钮行').not.toMatch(/\],\s*jsxs?\('div',\s*\{\s*className: 'cg_toolbarBtns'/)
     // 生命周期那排必须在「索引维护」组**体内**
     const sync = pos("busyOr('sync'")
-    expect(pos("group(t('panel.groupMaintenance')")).toBeLessThan(pos("t('panel.rowLifecycle')"))
+    expect(pos("t('panel.groupMaintenance')")).toBeLessThan(pos("t('panel.rowLifecycle')"))
     expect(pos("t('panel.rowLifecycle')")).toBeLessThan(sync)
   })
 
@@ -640,7 +640,7 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
      */
     expect(src).toContain("group(t('panel.groupResults')")
     const resultAt = pos("group(t('panel.groupResults')")
-    expect(resultAt, '结果区应在搜索与查询之后').toBeGreaterThan(pos("group(t('panel.groupSearch')"))
+    expect(resultAt, '结果区应在搜索与查询之后').toBeGreaterThan(pos("t('panel.groupSearch')"))
     expect(resultAt, '结果区应在 Agent 集成之前（这是本次修复的核心）').toBeLessThan(pos("group(t('panel.groupAgent')"))
   })
 

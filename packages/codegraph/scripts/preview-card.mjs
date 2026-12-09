@@ -107,12 +107,39 @@ const summaryTab = tabFlag === -1 ? 'features' : (process.argv[tabFlag + 1] ?? '
 /** --drill <n>：功能页下钻几层（0 模块 / 1 功能域 / 2 子功能或文件）。 */
 const drillFlag = process.argv.indexOf('--drill')
 const drillLevel = drillFlag === -1 ? 0 : Math.max(0, Number(process.argv[drillFlag + 1] ?? '0') || 0)
+/**
+ * `--summary-host`：把设置卡片按**新宿主**预演（模拟 `main` 槽可用）。
+ *
+ * 默认是**老宿主**形态（卡片全量）——那条兜底路径在新宿主上走不到，只有夹具能守住它；
+ * 而新宿主形态（卡片只剩接线/状态/诊断 + 一行跳转说明）才是绝大多数用户看到的。
+ * 两种都要能单独看，所以做成开关而不是二选一。
+ */
+const summaryHost = process.argv.includes('--summary-host')
+/** `--unindexed`：把 /status 改成「未索引」，用来验「初始化索引」这个只在该状态下出现的按钮。 */
+const unindexed = process.argv.includes('--unindexed')
+const htmlName = (ext) => (perAgent
+  ? 'codegraph-card-per-agent.' + ext
+  : fallback
+    ? 'codegraph-card-fallback.' + ext
+    : busy
+      ? 'codegraph-card-busy.' + ext
+      : result
+        ? 'codegraph-card-result.' + ext
+        : feedback
+          ? 'codegraph-card-feedback.' + ext
+          : alert
+            ? 'codegraph-card-alert.' + ext
+            : adoption
+              ? 'codegraph-card-adoption.' + ext
+              : summaryHost
+                ? 'codegraph-card-summary-host.' + ext
+                : 'codegraph-card.' + ext)
 const htmlPath = join(outDir, summary
-  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}.html`
-  : (perAgent ? 'codegraph-card-per-agent.html' : fallback ? 'codegraph-card-fallback.html' : busy ? 'codegraph-card-busy.html' : result ? 'codegraph-card-result.html' : feedback ? 'codegraph-card-feedback.html' : alert ? 'codegraph-card-alert.html' : adoption ? 'codegraph-card-adoption.html' : 'codegraph-card.html'))
+  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}${unindexed ? '-unindexed' : ''}.html`
+  : htmlName('html'))
 const pngPath = join(outDir, summary
-  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}.png`
-  : (perAgent ? 'codegraph-card-per-agent.png' : fallback ? 'codegraph-card-fallback.png' : busy ? 'codegraph-card-busy.png' : result ? 'codegraph-card-result.png' : feedback ? 'codegraph-card-feedback.png' : alert ? 'codegraph-card-alert.png' : adoption ? 'codegraph-card-adoption.png' : 'codegraph-card.png'))
+  ? `codegraph-summary-${summaryTab}${drillLevel === 0 ? '' : '-d' + String(drillLevel)}${unindexed ? '-unindexed' : ''}.png`
+  : htmlName('png'))
 
 /**
  * 「项目汇总」预览用的演示项目：一个多端监测工程（小程序 + 服务端 + 固件）。
@@ -358,6 +385,17 @@ Object.assign(RESPONSES, {
         },
       },
       {
+        // 第三个项目**故意隐藏**：左栏底部「N 个项目已隐藏 · 恢复」只在有隐藏项时出现，
+        // 夹具里没有隐藏项就永远验不到那条找回入口（用户反馈「隐藏没有找回的途径了吗」）。
+        path: '/Users/zz/code/legacy-portal',
+        name: 'legacy-portal',
+        indexed: false,
+        seenAgoMs: 86_400_000,
+        via: 'session',
+        hidden: true,
+        summary: { text: '', at: 0, source: 'manual' },
+      },
+      {
         path: '/Users/zz/code/eye-therapy',
         name: 'eye-therapy',
         indexed: true,
@@ -409,6 +447,14 @@ const TOKENS = `:root{
   --dsw-specific-input-major:#fff; --dsw-alias-interactive-bg-hover:#2631480f; --dsw-alias-interactive-bg-active:#2631481a;
   --dsw-alias-state-success-primary:#22c55e; --dsw-alias-state-error-primary:#ec1313;
   --dsw-alias-state-warn-primary:#f59e0b; --dsw-alias-state-business-primary:#4176e6;
+  /* 分段控件的选中段（宿主 SegmentedControl）：选中底走 elevation-soft。 */
+  --dsw-elevation-soft:0 1px 2px #00000014;
+  /* 未索引的状态圆点（列表项左侧那个 6px 点）。 */
+  --dsw-alias-state-idle-primary:#b0b5bd;
+  /* 等宽字体：客户端半体读的是宿主契约变量 --ds-font-family-code（--ds-* 前缀归宿主，
+     client-lint 检查五豁免）。夹具里不给值，所有 mono 文字在预览里会退回正文字体。 */
+  --dsh-font-family-code-default:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  --ds-font-family-code:var(--dsh-font-family-code-default);
 }
 /* 宿主 corner-shape.css：全局超椭圆（不带这一条，预览就看不到「胶囊被拉变形」这件事，
    也就验不出补上的 corner-shape:round 到底有没有用） */
@@ -422,12 +468,34 @@ body.summaryBody{padding:18px}
 .summaryPanel{width:1140px;margin:0 auto;background:#fff;border:1px solid #e6e8ec;border-radius:12px;overflow:hidden}
 `
 
-/** 最小 fake React：够跑卡片用到的几个 hook，hook 顺序与真实一致。 */
+/**
+ * 最小 fake React：够跑卡片用到的几个 hook，hook 顺序与真实一致。
+ *
+ * **状态按「组件 + 槽位号」存，不是只按槽位号**（2026-12-09）。原先只按槽位号，而整页
+ * 预览在**切换页签**时组件树会换一批：查询页的 `mode`、维护页的 `showRaw` 会读到上一个
+ * 页签里别的组件留下的值——预览图于是显示出一个「两档分段都没选中」「原始 JSON 默认展开」
+ * 的假状态（真实宿主里不会发生，因为那是各自组件自己的 useState）。
+ * owner 由 `expandAll` 在调用每个组件前注入（见它的注释）。
+ */
 function makeReact() {
   let hookIndex = 0
-  const states = []
+  let owner = null
+  const ownerIds = new WeakMap()
+  let ownerSeq = 0
+  const idOf = (fn) => {
+    if (fn === null || typeof fn !== 'function') return 0
+    let id = ownerIds.get(fn)
+    if (id === undefined) {
+      id = ++ownerSeq
+      ownerIds.set(fn, id)
+    }
+    return id
+  }
+  const states = new Map()
   let effects = []
   return {
+    /** 由 expandAll 在调组件函数之前调用：之后的 useState 都记在这个组件名下。 */
+    setOwner(fn) { owner = fn },
     React: {
       // Fragment 必须给：客户端有三处 `jsxs(React.Fragment, …)`，缺了它就是
       // `jsx(undefined, …)`——元素 type 为 undefined，expandAll 会当成普通节点跳过，
@@ -436,8 +504,9 @@ function makeReact() {
       Fragment: Symbol.for('react.fragment'),
       useState(init) {
         const i = hookIndex++
-        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
-        return [states[i], (v) => { states[i] = typeof v === 'function' ? v(states[i]) : v }]
+        const key = String(idOf(owner)) + ':' + String(i)
+        if (!states.has(key)) states.set(key, typeof init === 'function' ? init() : init)
+        return [states.get(key), (v) => { states.set(key, typeof v === 'function' ? v(states.get(key)) : v) }]
       },
       useMemo(fn) { hookIndex++; return fn() },
       useCallback(fn) { hookIndex++; return fn },
@@ -474,15 +543,20 @@ function flatten(node, acc = []) {
  * 用深度优先顺序手动展开：与 React「父组件 render 完、再按 children 顺序渲染子组件」
  * 一致，从而 mock 的 hook 索引也按同样顺序推进，状态不会错位。
  */
-function expandAll(node) {
+function expandAll(node, onComponent) {
   if (node === null || node === undefined || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map((child) => expandAll(child))
+  if (Array.isArray(node)) return node.map((child) => expandAll(child, onComponent))
   const { type, props = {} } = node
-  if (typeof type === 'function') return expandAll(type(props ?? {}))
+  if (typeof type === 'function') {
+    // 调用前先告诉假 React「现在渲染的是哪个组件」：状态要按组件存，不能只按槽位号
+    // （见 makeReact 的 owner 注释）。
+    if (onComponent !== undefined) onComponent(type)
+    return expandAll(type(props ?? {}), onComponent)
+  }
   // type === undefined 不是「没有子节点」：假 React 的 Fragment 会走到这里（见下方
   // Fragment 注释）。只跳过它、不递归，等于把 Fragment 里的内容整块丢掉——那正是
   // 「页签切了、内容空白」的来源。
-  return { ...node, props: { ...props, children: expandAll(props.children) } }
+  return { ...node, props: { ...props, children: expandAll(props.children, onComponent) } }
 }
 
 function toHtml(node) {
@@ -525,6 +599,31 @@ function installGlobals(onCss = () => {}) {
     const key = Object.keys(RESPONSES).find((k) => text.includes(k))
     // --busy：让 /status 挂住不返回 → 组件停在 loading 态（见 busy 的注释）
     if (busy && key === '/api/dsh-codegraph/status') return new Promise(() => {})
+    // --unindexed：模拟「这个项目还没建索引」。演示项目默认是已索引的，而
+    // 「初始化索引」只在未索引时出现——不改这份响应就永远验不到那个按钮。
+    if (unindexed && key === '/api/dsh-codegraph/status') {
+      // 载荷是 { ok, path, status: <CLI status --json> }：改的是里面那层 status，
+      // 外面那层盖一遍等于没改（首版就是这么写错的，预览里按钮照样不出现）。
+      const base = RESPONSES[key]
+      const inner = base.status ?? {}
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ...base,
+          status: {
+            ...inner,
+            initialized: false,
+            lastIndexed: null,
+            index: { ...(inner.index ?? {}), state: 'uninitialized' },
+            fileCount: 0,
+            nodeCount: 0,
+            edgeCount: 0,
+            languages: [],
+          },
+        }),
+      }
+    }
     return { ok: true, status: 200, json: async () => (key === undefined ? {} : RESPONSES[key]) }
   }
   globalThis.document = {
@@ -589,7 +688,15 @@ async function renderCardHtml() {
   exports.apply({
     sessions: { list: { subscribe: () => () => {}, getSnapshot: () => SESSION } },
     slots: {
-      inject: (_ns, cb) => cb(),
+      /*
+       * 槽位注入：默认按**老宿主**预演——不触发 `main`，于是卡片的「汇总页是否挂上」
+       * 为 false，渲染**全量**卡片（索引维护 + 搜索查询都还在）。这条兜底路径同样需要
+       * 守卫：新宿主上它们搬走了，老宿主上必须原样保留。
+       *
+       * `--summary-host` 时模拟新宿主（main 槽可用 → 卡片瘦身，只剩接线 / 状态 / 诊断）：
+       * 那是绝大多数用户实际看到的形态，改它之前要能一眼看到。
+       */
+      inject: (ns, cb) => (summaryHost === true || ns !== 'main' ? cb() : () => {}),
       /*
        * 只把「设置卡片」那几个槽的注册当作 Card。
        *
@@ -751,7 +858,10 @@ async function renderSummaryHtml() {
       fake.start()
       // expandAll 顺带把各页签子组件的 hooks 跑一遍（它们自己的 effect 也进队列），
       // 所以下面一次 takeEffects 就能拿到整棵树的 effect。
-      tree = expandAll(Page({}))
+      // 根组件自己先渲染一次，之后每次 expandAll 都要把「当前是哪个组件」注入假 React，
+      // 否则状态会按槽位号串到别的页签上（见 makeReact 的 owner 注释）。
+      fake.setOwner(Page)
+      tree = expandAll(Page({}), (fn) => fake.setOwner(fn))
       for (const fn of fake.takeEffects()) {
         // effect 里的滚动/清理在假 DOM 下可能抛；渲染结果不受影响，不该让预览失败
         try { fn() } catch { /* 忽略 */ }

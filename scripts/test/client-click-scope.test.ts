@@ -152,14 +152,20 @@ describe('真实语料：全部客户端半体 0 命中', () => {
     })
   }
 
-  it('四张绑了 document 点击的卡片都真的带守卫（漏一张就会跨卡误触）', () => {
-    const bound = []
+  it('绑了 document 点击的卡片都真的带守卫（漏一张就会跨卡误触）', () => {
+    // 按**包**去重：同一个包会同时命中 client-src/*.js 与构建产物 client.js（两个文件
+    // 内容一样），不去重的话名单里会出现两次同名包，快照就成了「源码/产物各一份」的噪音。
+    const bound = new Set()
     for (const name of packages) {
       for (const { file, source } of listClickScopeTargets(join(repoRoot, 'packages', name))) {
-        if (/document\s*\.\s*addEventListener\s*\(\s*['"]click['"]/.test(source)) bound.push(name)
+        if (/document\s*\.\s*addEventListener\s*\(\s*['"]click['"]/.test(source)) bound.add(name)
       }
     }
     // 名单是「谁绑了 document」的事实快照：多一张少一张都要在这里显式改数字，别让它悄悄漂。
-    expect(bound.sort()).toEqual(['mcp', 'profile', 'prompt', 'rss'])
+    //
+    // 2026-12：codegraph 加入——「项目汇总」左栏的可见性面板是**浮层**（position:absolute），
+    // 点面板外面要收起，所以在 document 上挂了一个 click 监听。它的处理器里有作用域判定
+    // （visibilityPanelRef / visibilityChipRef 的 contains），归上面那条「0 命中」扫描管。
+    expect([...bound].sort()).toEqual(['codegraph', 'mcp', 'profile', 'prompt', 'rss'])
   })
 })
