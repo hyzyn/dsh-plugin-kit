@@ -1226,6 +1226,11 @@ window.__ModuleLoader__.load({
       // 搜索框走宿主输入档：显式 height + token 圆角（否则与同排控件上下沿差 2px）。
       '.cgs_search{width:100%;height:30px;box-sizing:border-box;padding:0 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
       '.cgs_search:focus{border-color:var(--dsw-alias-state-business-primary)}',
+      '.cgs_searchRow{display:flex;align-items:center;gap:6px}',
+      '.cgs_searchRow .cgs_search{flex:1;min-width:0}',
+      // 与宿主侧栏「工作区」头那三个小图标同形：幽灵按钮、20px、三级文字色
+      '.cgs_iconBtn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:var(--dsw-radius-xs);cursor:pointer}',
+      '.cgs_iconBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
       '.cgs_addRow{display:flex;flex-direction:column;gap:6px;margin-top:6px}',
       '.cgs_addActions{display:flex;align-items:center;gap:6px}',
       '.cgs_addError{font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary)}',
@@ -5947,13 +5952,42 @@ window.__ModuleLoader__.load({
                     : null,
                 ],
               }),
-              jsx('input', {
-                className: 'cgs_search',
-                type: 'search',
-                value: query,
-                placeholder: t('summary.search'),
-                'aria-label': t('summary.search'),
-                onChange: (event) => setQuery(event.target.value),
+              jsxs('div', {
+                className: 'cgs_searchRow',
+                children: [
+                  jsx('input', {
+                    className: 'cgs_search',
+                    type: 'search',
+                    value: query,
+                    placeholder: t('summary.search'),
+                    'aria-label': t('summary.search'),
+                    onChange: (event) => setQuery(event.target.value),
+                  }),
+                  // 「添加项目」收成一个 ＋ 图标：通栏按钮在列表上方等于第二个输入框
+                  jsx('button', {
+                    type: 'button',
+                    className: 'cgs_iconBtn',
+                    title: t('summary.addProject'),
+                    'aria-label': t('summary.addProject'),
+                    'aria-expanded': addOpen,
+                    onClick: () => {
+                      setAddOpen(true)
+                      setAddError('')
+                    },
+                    children: jsx('svg', {
+                      width: 14,
+                      height: 14,
+                      viewBox: '0 0 24 24',
+                      fill: 'none',
+                      stroke: 'currentColor',
+                      strokeWidth: 1.8,
+                      strokeLinecap: 'round',
+                      strokeLinejoin: 'round',
+                      'aria-hidden': 'true',
+                      children: jsx('path', { d: 'M12 5v14M5 12h14' }),
+                    }),
+                  }),
+                ],
               }),
               addOpen
                 ? jsxs('div', {
@@ -6001,16 +6035,7 @@ window.__ModuleLoader__.load({
                     addError === '' ? null : jsx('div', { className: 'cgs_addError', children: addError }),
                   ],
                 })
-                : jsx('button', {
-                  type: 'button',
-                  className: 'cgs_footBtn',
-                  'aria-expanded': addOpen,
-                  onClick: () => {
-                    setAddOpen(true)
-                    setAddError('')
-                  },
-                  children: t('summary.addProject'),
-                }),
+                : null,
               listState.kind === 'loading'
                 ? jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
                 : null,
