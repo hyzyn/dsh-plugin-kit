@@ -416,9 +416,16 @@ window.__ModuleLoader__.load({
         // 入口只认 src 根下的 main/index/app：pages/index.tsx 是页面，不是入口
         { group: 'entry', re: /(^|\/)src\/(main|index|app)\.(js|jsx|ts|tsx|vue)$|(^|\/)main\.(js|jsx|ts|tsx)$/i },
         { group: 'ui', re: /(^|\/)(pages|views|components|containers|layouts|widgets)\//i },
-        { group: 'api', re: /(^|\/)(services?|apis?|requests?)\//i },
-        { group: 'storage', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
-        { group: 'middleware', re: /(^|\/)(routers?|routes|guards?|interceptors?|middlewares?)\//i },
+        /*
+         * 前端**没有「对外接口」**：`services/` 是调后端的入口，不是暴露给别人。
+         * 服务端语义照搬过来会在卡片上出现「对外接口」——实测被用户直接指出来。
+         * 所以 web 用自己的三个组：接口调用 / 数据模型 / 路由。
+         */
+        { group: 'request', re: /(^|\/)(services?|apis?|requests?|interceptors?)\//i },
+        // `models/`（Redux / dva 的 state）是数据模型，不是「数据存储」
+        { group: 'model', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
+        // 路由是前端自己的一层，塞进「中间件与协议」等于没名字
+        { group: 'route', re: /(^|\/)(routers?|routes|guards?)\//i },
         { group: 'task', re: /(^|\/)(workers?|cron)\//i },
         { group: 'task', re: /(^|\/)service-worker\.[a-z]+$/i },
         { group: 'comm', re: /(^|\/)(socket|sockets|websocket|ws|mqtt)\//i },
@@ -965,6 +972,8 @@ window.__ModuleLoader__.load({
       'summary.group.ui': '界面显示',
       'summary.group.storage': '数据存储',
       'summary.group.model': '数据模型',
+      'summary.group.request': '接口调用',
+      'summary.group.route': '路由',
       'summary.group.api': '对外接口',
       'summary.group.task': '后台任务',
       'summary.group.ota': 'OTA 升级',
@@ -1400,6 +1409,8 @@ window.__ModuleLoader__.load({
       'summary.group.ui': 'Interface',
       'summary.group.storage': 'Data storage',
       'summary.group.model': 'Data model',
+      'summary.group.request': 'API calls',
+      'summary.group.route': 'Routing',
       'summary.group.api': 'External API',
       'summary.group.task': 'Background jobs',
       'summary.group.ota': 'OTA update',
@@ -4572,6 +4583,8 @@ window.__ModuleLoader__.load({
         library: 'M4 6l8-3 8 3-8 3zM4 6v12l8 3 8-3V6',
         web: 'M3 5h18v13H3zM3 9h18M6.5 7h.01M9.2 7h.01',
         model: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
+        request: 'M4 12h13M12 6l6 6-6 6M21 4v16',
+        route: 'M5 20V9a4 4 0 0 1 4-4h9M14 1l4 4-4 4',
         other: 'M12 16.5h.01M9.2 9.2a2.9 2.9 0 1 1 4 2.7c-.8.5-1.2 1.2-1.2 2.1',
         // 功能域
         comm: 'M3 12h3l2.5-6 3.5 12 3-9 2 3h4',

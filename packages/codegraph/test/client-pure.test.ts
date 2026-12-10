@@ -825,8 +825,12 @@ describe('功能树：服务端功能域归属', () => {
     expect(featureRuleOf('web', 'ui/src/pages/Home.tsx')?.group).toBe('ui')
     expect(featureRuleOf('web', 'ui/src/components/Button.tsx')?.group).toBe('ui')
     expect(featureRuleOf('web', 'ui/src/layouts/Basic.tsx')?.group).toBe('ui')
-    expect(featureRuleOf('web', 'ui/src/services/user.ts')?.group).toBe('api')
-    expect(featureRuleOf('web', 'ui/src/models/user.ts')?.group).toBe('storage')
+    // 前端没有「对外接口」：services 是调后端 → 接口调用
+    expect(featureRuleOf('web', 'ui/src/services/user.ts')?.group).toBe('request')
+    expect(featureRuleOf('web', 'ui/src/interceptors/http.ts')?.group).toBe('request')
+    // models 是数据模型，不是「数据存储」
+    expect(featureRuleOf('web', 'ui/src/models/user.ts')?.group).toBe('model')
+    expect(featureRuleOf('web', 'ui/src/router/index.ts')?.group).toBe('route')
     expect(featureRuleOf('web', 'ui/src/utils/format.ts')?.group).toBe('config')
     expect(featureRuleOf('web', 'ui/src/main.tsx')?.group).toBe('entry')
     // pages/index.tsx 是页面，不是入口

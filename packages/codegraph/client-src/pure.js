@@ -393,9 +393,16 @@ const FEATURE_SPEC = {
     // 入口只认 src 根下的 main/index/app：pages/index.tsx 是页面，不是入口
     { group: 'entry', re: /(^|\/)src\/(main|index|app)\.(js|jsx|ts|tsx|vue)$|(^|\/)main\.(js|jsx|ts|tsx)$/i },
     { group: 'ui', re: /(^|\/)(pages|views|components|containers|layouts|widgets)\//i },
-    { group: 'api', re: /(^|\/)(services?|apis?|requests?)\//i },
-    { group: 'storage', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
-    { group: 'middleware', re: /(^|\/)(routers?|routes|guards?|interceptors?|middlewares?)\//i },
+    /*
+     * 前端**没有「对外接口」**：`services/` 是调后端的入口，不是暴露给别人。
+     * 服务端语义照搬过来会在卡片上出现「对外接口」——实测被用户直接指出来。
+     * 所以 web 用自己的三个组：接口调用 / 数据模型 / 路由。
+     */
+    { group: 'request', re: /(^|\/)(services?|apis?|requests?|interceptors?)\//i },
+    // `models/`（Redux / dva 的 state）是数据模型，不是「数据存储」
+    { group: 'model', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
+    // 路由是前端自己的一层，塞进「中间件与协议」等于没名字
+    { group: 'route', re: /(^|\/)(routers?|routes|guards?)\//i },
     { group: 'task', re: /(^|\/)(workers?|cron)\//i },
     { group: 'task', re: /(^|\/)service-worker\.[a-z]+$/i },
     { group: 'comm', re: /(^|\/)(socket|sockets|websocket|ws|mqtt)\//i },
