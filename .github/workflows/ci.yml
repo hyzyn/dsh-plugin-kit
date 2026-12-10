@@ -59,11 +59,14 @@ jobs:
       # （codegraph ROADMAP.md §「cli-route.test.ts 在 Windows 上的负载敏感」），共同点是
       # 「真子进程（cmd.exe → node）在负载下起不来」——单独跑就没有别的文件的进程创建跟它抢。
       # `inputs.test_filter == ''` 时才跑：手动指名单个文件的那条道保持原样，不额外多跑一遍。
+      # 用 `pnpm exec` 而不是 `npx`：Windows 上 npx 是 `npx.cmd`，npm 会把命令名当路径解析——
+      # 2026-12-09 实测报 `Cannot find module 'D:\a\<repo>\vitest\vitest.mjs'`（同 commit 重跑又绿，
+      # 说明是解析路径不稳定的偶发）。`pnpm exec` 走 workspace 的 `node_modules/.bin`，三平台同一条路径。
       - name: Test (Windows - spawn-heavy file gets the machine to itself)
         if: matrix.os == 'windows-latest' && inputs.test_filter == ''
         shell: bash
         run: |
-          npx vitest run packages/codegraph/test/cli-route.test.ts
+          pnpm exec vitest run packages/codegraph/test/cli-route.test.ts
       # shell 显式指定 bash：三个 runner 上都有，免得 Windows 默认走 pwsh 而分叉行为
       - name: Test
         shell: bash
@@ -74,7 +77,7 @@ jobs:
           DSH_SKIP_CLI_ROUTE: ${{ matrix.os == 'windows-latest' && '1' || '' }}
         run: |
           if [ -n "$TEST_FILTER" ]; then
-            npx vitest run "$TEST_FILTER"
+            pnpm exec vitest run "$TEST_FILTER"
           else
             pnpm test
           fi

@@ -89,4 +89,4 @@ jobs:
         if: failure()
         run: |
           echo "::error::宿主半体覆盖率低于基线——要么给新代码补用例（首选），要么 pnpm coverage:write 显式接受。"
-          echo "::error::报告用 npx vitest run --coverage --reporter=html 打开看红行；范围与理由见 scripts/coverage-ratchet.mjs 文件头。"
+          echo "::error::报告用 pnpm exec vitest run --coverage --reporter=html 打开看红行；范围与理由见 scripts/coverage-ratchet.mjs 文件头。"
