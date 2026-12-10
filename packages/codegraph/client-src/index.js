@@ -352,6 +352,7 @@ window.__ModuleLoader__.load({
       'summary.module.desktop': '后台程序',
       'summary.module.database': '数据库',
       'summary.module.library': '代码库',
+      'summary.module.web': '网页前端',
       'summary.module.other': '其他',
       'summary.module.evidence': '类型判定依据：{evidence}',
       // 功能域
@@ -786,6 +787,7 @@ window.__ModuleLoader__.load({
       'summary.module.desktop': 'Desktop app',
       'summary.module.database': 'Database',
       'summary.module.library': 'Library',
+      'summary.module.web': 'Web frontend',
       'summary.module.other': 'Other',
       'summary.module.evidence': 'Type inferred from {evidence}',
       // Feature groups
@@ -3963,6 +3965,7 @@ window.__ModuleLoader__.load({
         desktop: 'M3 4h18v12H3zM9 20h6M12 16v4',
         database: 'M4 6.5C4 4.8 7.6 3.5 12 3.5s8 1.3 8 3v11c0 1.7-3.6 3-8 3s-8-1.3-8-3zM4 6.5c0 1.7 3.6 3 8 3s8-1.3 8-3',
         library: 'M4 6l8-3 8 3-8 3zM4 6v12l8 3 8-3V6',
+        web: 'M3 5h18v13H3zM3 9h18M6.5 7h.01M9.2 7h.01',
         model: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
         other: 'M12 16.5h.01M9.2 9.2a2.9 2.9 0 1 1 4 2.7c-.8.5-1.2 1.2-1.2 2.1',
         // 功能域

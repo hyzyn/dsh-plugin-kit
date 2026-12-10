@@ -277,7 +277,9 @@ window.__ModuleLoader__.load({
       // `.backup/` 里，被当成业务模块，占全部业务文件的 1/3）
       backup: /(^|\/)(\.?backup)[-_0-9a-z.]*\//i,
       ide: /(^|\/)(\.idea|\.vscode|\.git|\.gradle|\.settings|\.cache|\.next|\.nuxt|\.tmp)\//i,
-      thirdParty: /(^|\/)(node_modules|miniprogram_npm|bower_components|jspm_packages|vendor|third[_-]?party|Drivers|FreeRTOS|\.pnpm|dist|build|out)\//,
+      // `dist` 要带后缀一起认：Web 工程常见 `dist-dm` / `dist-test`（实测 150 个产物
+      // 文件因此混进业务代码，把一个 480 文件的工程说成 630）；`.umi` 是框架生成的临时目录。
+      thirdParty: /(^|\/)(node_modules|miniprogram_npm|bower_components|jspm_packages|vendor|third[_-]?party|Drivers|FreeRTOS|\.pnpm|\.umi|dist([-_.][^/]+)?|build|out)\//,
       // 顶层的临时/分析/产物目录：`_box_analysis`、`_s1test`、`asar-out`…
       // 只认**顶层**（`^`）：`packages/_internal/` 里可能是真业务，不能一刀切。
       scratch: /^(?:_[^/]+|asar-out|out|obj|target|release|coverage)\//i,
@@ -285,7 +287,7 @@ window.__ModuleLoader__.load({
       // 先捕获，这里只兜「认不出来的隐藏目录」。
       hiddenDir: /^\.[^/]+\//,
       scripts: /^(scripts|tools)\//,
-      tests: /(^|\/)(__tests__|test|tests|spec|specs|UTest)\/|(test|spec)\.[a-z]+$|_test\.[a-z]+$|\.test\.[a-z]+$/i,
+      tests: /(^|\/)(__tests__|test|tests|spec|specs|e2e|UTest)\/|(test|spec)\.[a-z]+$|_test\.[a-z]+$|\.test\.[a-z]+$/i,
       docs: /(^|\/)(docs?|documentation)\//i,
       assets: /\.(png|jpe?g|gif|svg|ico|webp|bmp|woff2?|ttf|eot|otf|mp3|mp4|wav|avi|zip|gz|7z|pdf)$/i,
       config: /\.(xml|json|yml|yaml|toml|ini|properties|conf|md|txt|ioc|ld|dict)$/i,
@@ -340,9 +342,35 @@ window.__ModuleLoader__.load({
      */
     function moduleKindEvidence(paths) {
       const has = (re) => paths.some((p) => re.test(p))
+      /*
+       * 小程序只认 **WeChat 专有标记**。旧规则「app.js + pages/」太松：Web 工程里
+       * `src/utils/app.js` + `src/pages/` 到处都是——实测把一个 React 中台
+       * 判成了小程序。带 app.js 的项目要同时有 wxml / app.wxss / project.config.json
+       * 才算，否则往下走 Web 判定。
+       */
       if (has(/(^|\/)app\.json$/i)) return { kind: 'miniapp', evidence: 'app.json' }
       if (has(/(^|\/)miniprogram_npm\//)) return { kind: 'miniapp', evidence: 'miniprogram_npm/' }
-      if (has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//)) return { kind: 'miniapp', evidence: 'app.js + pages/' }
+      if (
+        has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//)
+        && (has(/\.wxml$/) || has(/(^|\/)app\.wxss$/) || has(/(^|\/)project\.config\.json$/))
+      ) {
+        return { kind: 'miniapp', evidence: 'app.js + pages/ + wxml' }
+      }
+      /*
+       * Web 前端。**只能用索引里真能看到的标记**：`package.json` / `index.html`
+       * 这类清单与静态文件不进代码索引（实测 950 个文件的 React 工程里一个都没有），
+       * 拿它们当判据等于永远判不出来。构建配置与框架入口都是 .ts/.js，索引里有。
+       * umi / Ant Design Pro 既没有 index.html 也没有 src/App.*，靠
+       * `config/config.ts` 与 `src/pages/` 同时存在才认得出（实测 React 中台的形状）。
+       */
+      if (has(/(^|\/)(vite|vue|next|nuxt|svelte|astro)\.config\.[a-z]+$/i)) {
+        return { kind: 'web', evidence: '*.config.*' }
+      }
+      if (has(/(^|\/)\.umirc\.(ts|js)$/)) return { kind: 'web', evidence: '.umirc' }
+      if (has(/(^|\/)config\/config\.[a-z]+$/) && has(/(^|\/)src\/pages\//)) {
+        return { kind: 'web', evidence: 'config/config.* + src/pages/' }
+      }
+      if (has(/(^|\/)src\/App\.(vue|jsx|tsx|svelte)$/)) return { kind: 'web', evidence: 'src/App.*' }
       if (has(/(^|\/)pom\.xml$/)) return { kind: 'server', evidence: 'pom.xml' }
       if (has(/(^|\/)build\.gradle(\.kts)?$/)) return { kind: 'server', evidence: 'build.gradle' }
       if (has(/(^|\/)src\/main\/java\//)) return { kind: 'server', evidence: 'src/main/java/' }
@@ -384,6 +412,20 @@ window.__ModuleLoader__.load({
      * 误判成「数据存储」（实测踩过），而 `/service/` 目录名几乎不会错。
      */
     const FEATURE_SPEC = {
+      web: [
+        // 入口只认 src 根下的 main/index/app：pages/index.tsx 是页面，不是入口
+        { group: 'entry', re: /(^|\/)src\/(main|index|app)\.(js|jsx|ts|tsx|vue)$|(^|\/)main\.(js|jsx|ts|tsx)$/i },
+        { group: 'ui', re: /(^|\/)(pages|views|components|containers|layouts|widgets)\//i },
+        { group: 'api', re: /(^|\/)(services?|apis?|requests?)\//i },
+        { group: 'storage', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
+        { group: 'middleware', re: /(^|\/)(routers?|routes|guards?|interceptors?|middlewares?)\//i },
+        { group: 'task', re: /(^|\/)(workers?|cron)\//i },
+        { group: 'task', re: /(^|\/)service-worker\.[a-z]+$/i },
+        { group: 'comm', re: /(^|\/)(socket|sockets|websocket|ws|mqtt)\//i },
+        { group: 'business', re: /(^|\/)(modules?|features?|domain)\//i },
+        { group: 'config', re: /(^|\/)(utils?|helpers?|config|configs|constants?|locales?|i18n|typings?|assets?)\//i },
+        { group: 'config', re: /(^|\/)global\.(less|css|scss|tsx?|js)$/i },
+      ],
       miniapp: [
         { group: 'comm', sub: 'deviceComm', re: /(ble|bluetooth|handshake|deviceprotocol|firmwaretask|wifiscan|wifiprefs|ota)/i },
         { group: 'comm', sub: 'serverComm', re: /(^|\/)(api|apis)\/|http|apihost|trendfetch|request/i },
@@ -915,6 +957,7 @@ window.__ModuleLoader__.load({
       'summary.module.desktop': '后台程序',
       'summary.module.database': '数据库',
       'summary.module.library': '代码库',
+      'summary.module.web': '网页前端',
       'summary.module.other': '其他',
       'summary.module.evidence': '类型判定依据：{evidence}',
       // 功能域
@@ -1349,6 +1392,7 @@ window.__ModuleLoader__.load({
       'summary.module.desktop': 'Desktop app',
       'summary.module.database': 'Database',
       'summary.module.library': 'Library',
+      'summary.module.web': 'Web frontend',
       'summary.module.other': 'Other',
       'summary.module.evidence': 'Type inferred from {evidence}',
       // Feature groups
@@ -4526,6 +4570,7 @@ window.__ModuleLoader__.load({
         desktop: 'M3 4h18v12H3zM9 20h6M12 16v4',
         database: 'M4 6.5C4 4.8 7.6 3.5 12 3.5s8 1.3 8 3v11c0 1.7-3.6 3-8 3s-8-1.3-8-3zM4 6.5c0 1.7 3.6 3 8 3s8-1.3 8-3',
         library: 'M4 6l8-3 8 3-8 3zM4 6v12l8 3 8-3V6',
+        web: 'M3 5h18v13H3zM3 9h18M6.5 7h.01M9.2 7h.01',
         model: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
         other: 'M12 16.5h.01M9.2 9.2a2.9 2.9 0 1 1 4 2.7c-.8.5-1.2 1.2-1.2 2.1',
         // 功能域

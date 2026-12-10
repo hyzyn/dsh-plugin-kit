@@ -120,16 +120,17 @@
 4. **未归类可见**：卡片提示行不再 `filter` 掉 `other`，改为追加「未归类 N」。
 5. **判定依据**：`moduleKindOf` 拆出 `moduleKindEvidence` 回 `{ kind, evidence }`（技术词，措辞归 i18n），卡片 `title` 显示「类型判定依据：pom.xml」。
 
-**回修（真机当场抓到两例）**：
+**回修（真机当场抓到三例）**：
 
 1. 通知目录规则排在 api 前面，`.../web/notice/OssNoticeInfoController.java` 被目录名压成「通讯」。`*Controller` / `*Endpoint` 提到所有目录规则之前；同仓复跑 16 个 `OssNotice*Controller` 全部回到「对外接口」。
 2. 同类问题的更根本一版：**领域目录压过分层目录**——`notice/dao`、`notice/model`、`notice/service/impl` 全被判成「通讯」（整个 notice 包 24 个文件）。规则顺序改成「**角色 > 分层目录 > 领域/通道名**」：类名后缀 → 分层目录（controller/dao/model/service/…）→ 通道目录（sms/email/push/notice…）。同仓复跑该包回到 storage 6 / model 6 / business 12。
+3. 模块类型误判：React/umi 中台因 `src/utils/app.js` + `src/pages/` 被判成小程序。小程序收紧到 WeChat 专有标记（`wxml` / `app.wxss` / `project.config.json`），并新增**「网页前端」类型**（`vite/vue/next` 配置、`.umirc`、umi 的 `config/config.ts` + `src/pages/`、`src/App.*`）；判据只用**索引里看得到的文件**——`package.json` / `index.html` 不进索引，一开始靠它们判、结果判不出来。同仓复跑：该模块 630 → 441 个业务文件（`dist-*` / `.umi` / `e2e` 一并折叠），未归类 7 个。
 
-**门槛（同一份索引复跑）**：`application` 未归类 **979（41%）→ 14（0.6%）**，「数据存储」1026 → 245；`common` 未归类 0。全仓 `pnpm test` 4465 条通过、`typecheck`（含 client-lint 十六条）通过、`i18n:check` 通过。
+**门槛（同一份索引复跑）**：`application` 未归类 **979（41%）→ 14（0.6%）**，「数据存储」1026 → 245；`common` 未归类 0。全仓 `pnpm test` 4467 条通过、`typecheck`（含 client-lint 十六条）通过、`i18n:check` 通过。
 
-**用例（7 条）**：`client-pure.test.ts` 新增「服务端功能域归属」一组——service/业务 vs dao/存储、vo/dto 优先于 business、下游/缓存/任务/横切/通知归属、入口类住在 service/ 下仍是入口、强后缀兜底且 `ServiceException` 不误判；另有 evidence 与 `buildFunctionTree` 透传两条。
+**用例（新增 6 条 + 收紧 1 条）**：`client-pure.test.ts` 新增「服务端功能域归属」与「Web 前端」两组——service/业务 vs dao/存储、vo/dto 优先于 business、下游/缓存/任务/横切/通知归属、入口类住在 service/ 下仍是入口、notice 包四层归属、强后缀兜底且 `ServiceException` 不误判、Web 的页面/服务/模型/工具/入口分组；另有类型判定依据、`buildFunctionTree` 透传、Web 识别三条；原「app.js + pages/」用例收紧为必须带 wxml 等小程序专有标记。
 
-**落点**：`client-src/pure.js`（`moduleKindEvidence` / `FEATURE_SPEC.server` / `buildFunctionTree`）、`client-src/index.js`（`moduleHintText`、卡片 `title`、i18n 三键）、`test/client-pure.test.ts`、README 中英两份。
+**落点**：`client-src/pure.js`（`moduleKindEvidence` / `FEATURE_SPEC.server` / `FEATURE_SPEC.web` / `sideKindOf` / `buildFunctionTree`）、`client-src/index.js`（`moduleHintText`、卡片 `title`、i18n 四键、`web` 图标）、`test/client-pure.test.ts`、README 中英两份。
 
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 

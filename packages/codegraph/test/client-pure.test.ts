@@ -739,8 +739,35 @@ describe('功能树：旁支识别', () => {
 })
 
 describe('功能树：模块识别', () => {
-  it('小程序（app.js + pages/ 或 miniprogram_npm）', () => {
-    expect(moduleKindOf(['bust-app-master/app.js', 'bust-app-master/pages/index/index.js'])).toBe('miniapp')
+  it('小程序（app.json / miniprogram_npm / app.js + pages/ + wxml）', () => {
+    expect(moduleKindOf(['bust-app-master/app.js', 'bust-app-master/app.json', 'bust-app-master/pages/index/index.js'])).toBe('miniapp')
+    // 只有 app.js + pages/ 不够：Web 工程里 src/utils/app.js + src/pages/ 到处都是
+    expect(moduleKindOf(['bust-app-master/app.js', 'bust-app-master/pages/index/index.js'])).not.toBe('miniapp')
+    expect(moduleKindOf([
+      'bust-app-master/app.js',
+      'bust-app-master/app.wxss',
+      'bust-app-master/pages/index/index.wxml',
+    ])).toBe('miniapp')
+  })
+
+  it('Web 前端：index.html / 构建配置 / umi 的 config+pages（不再判成小程序）', () => {
+    // 实测形状：React 中台有 src/utils/app.js + src/pages/ + config/config.ts
+    // 注意夹具里**没有 package.json / index.html**——索引只收代码文件，判据不能靠它们
+    expect(moduleKindOf([
+      'ui/src/utils/app.js',
+      'ui/src/pages/Home.tsx',
+      'ui/config/config.ts',
+      'ui/config/routes.ts',
+    ])).toBe('web')
+    expect(moduleKindEvidence([
+      'ui/src/utils/app.js',
+      'ui/src/pages/Home.tsx',
+      'ui/config/config.ts',
+    ])).toEqual({ kind: 'web', evidence: 'config/config.* + src/pages/' })
+    expect(moduleKindOf(['web/vite.config.ts', 'web/src/App.vue'])).toBe('web')
+    expect(moduleKindOf(['web/src/App.tsx'])).toBe('web')
+    // Java 模块里塞个演示页不会被判成网页前端
+    expect(moduleKindOf(['svc/pom.xml', 'svc/docs/index.html'])).toBe('server')
   })
 
   it('Java 服务端（pom.xml / src/main/java）', () => {
@@ -793,6 +820,18 @@ describe('功能树：模块识别', () => {
  */
 describe('功能树：服务端功能域归属', () => {
   const groupOf = (path: string) => featureRuleOf('server', path)?.group
+
+  it('网页前端按前端分工归类（页面/服务/模型/工具/入口各就各位）', () => {
+    expect(featureRuleOf('web', 'ui/src/pages/Home.tsx')?.group).toBe('ui')
+    expect(featureRuleOf('web', 'ui/src/components/Button.tsx')?.group).toBe('ui')
+    expect(featureRuleOf('web', 'ui/src/layouts/Basic.tsx')?.group).toBe('ui')
+    expect(featureRuleOf('web', 'ui/src/services/user.ts')?.group).toBe('api')
+    expect(featureRuleOf('web', 'ui/src/models/user.ts')?.group).toBe('storage')
+    expect(featureRuleOf('web', 'ui/src/utils/format.ts')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/src/main.tsx')?.group).toBe('entry')
+    // pages/index.tsx 是页面，不是入口
+    expect(featureRuleOf('web', 'ui/src/pages/index.tsx')?.group).toBe('ui')
+  })
 
   it('service/ 是业务逻辑，dao/mapper/repository 才是数据存储', () => {
     expect(groupOf('app/src/main/java/com/x/service/UserService.java')).toBe('business')
