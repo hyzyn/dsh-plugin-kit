@@ -426,8 +426,14 @@ window.__ModuleLoader__.load({
         { group: 'model', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
         // 路由是前端自己的一层，塞进「中间件与协议」等于没名字
         { group: 'route', re: /(^|\/)(routers?|routes|guards?)\//i },
-        { group: 'task', re: /(^|\/)(workers?|cron)\//i },
-        { group: 'task', re: /(^|\/)service-worker\.[a-z]+$/i },
+        /*
+         * 前端**没有「后台任务」**：浏览器里跑的不是定时任务/批处理（那是服务端的语义）。
+         * `service-worker.js` 是 PWA 运行时，`public/` 的静态资源也不是业务代码——
+         * 把它算成「后台任务」实测被用户指出。这里统一归「公共与配置」。
+         */
+        { group: 'config', re: /(^|\/)(service-worker|sw)\.[a-z]+$/i },
+        { group: 'config', re: /(^|\/)(mocks?)\//i },
+        { group: 'config', re: /(^|\/)[^/]*\.d\.ts$/i },
         { group: 'comm', re: /(^|\/)(socket|sockets|websocket|ws|mqtt)\//i },
         { group: 'business', re: /(^|\/)(modules?|features?|domain)\//i },
         { group: 'config', re: /(^|\/)(utils?|helpers?|config|configs|constants?|locales?|i18n|typings?|assets?)\//i },

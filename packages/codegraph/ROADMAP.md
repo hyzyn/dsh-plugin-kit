@@ -126,7 +126,7 @@
 2. 同类问题的更根本一版：**领域目录压过分层目录**——`notice/dao`、`notice/model`、`notice/service/impl` 全被判成「通讯」（整个 notice 包 24 个文件）。规则顺序改成「**角色 > 分层目录 > 领域/通道名**」：类名后缀 → 分层目录（controller/dao/model/service/…）→ 通道目录（sms/email/push/notice…）。同仓复跑该包回到 storage 6 / model 6 / business 12。
 3. 模块类型误判：React/umi 中台因 `src/utils/app.js` + `src/pages/` 被判成小程序。小程序收紧到 WeChat 专有标记（`wxml` / `app.wxss` / `project.config.json`），并新增**「网页前端」类型**（`vite/vue/next` 配置、`.umirc`、umi 的 `config/config.ts` + `src/pages/`、`src/App.*`）；判据只用**索引里看得到的文件**——`package.json` / `index.html` 不进索引，一开始靠它们判、结果判不出来。同仓复跑：该模块 630 → 441 个业务文件（`dist-*` / `.umi` / `e2e` 一并折叠），未归类 7 个。
 
-4. 前端分组语义：web 不复用服务端的「对外接口 / 数据存储」——`services/` → **接口调用**（前端调后端，不是暴露给别人）、`models/` → **数据模型**、`routes/` → **路由**（新增两个 i18n 组 + 图标）。实测卡片上出现「对外接口」时用户直接指出「前端怎么会有对外接口」。
+4. 前端分组语义：web 不复用服务端的「对外接口 / 数据存储 / 后台任务」——`services/` → **接口调用**（前端调后端，不是暴露给别人）、`models/` → **数据模型**、`routes/` → **路由**（新增两个 i18n 组 + 图标）；`service-worker` / `mock` / `*.d.ts` 归**公共与配置**（浏览器里没有定时任务/批处理）。实测这两种错位都被用户当场指出。
 
 **门槛（同一份索引复跑）**：`application` 未归类 **979（41%）→ 14（0.6%）**，「数据存储」1026 → 245；`common` 未归类 0。全仓 `pnpm test` 4467 条通过、`typecheck`（含 client-lint 十六条）通过、`i18n:check` 通过。
 

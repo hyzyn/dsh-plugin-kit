@@ -831,6 +831,10 @@ describe('功能树：服务端功能域归属', () => {
     // models 是数据模型，不是「数据存储」
     expect(featureRuleOf('web', 'ui/src/models/user.ts')?.group).toBe('model')
     expect(featureRuleOf('web', 'ui/src/router/index.ts')?.group).toBe('route')
+    // 前端没有「后台任务」：service-worker 是 PWA 运行时，不是定时任务
+    expect(featureRuleOf('web', 'ui/src/service-worker.js')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/src/typings.d.ts')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/mock/user.ts')?.group).toBe('config')
     expect(featureRuleOf('web', 'ui/src/utils/format.ts')?.group).toBe('config')
     expect(featureRuleOf('web', 'ui/src/main.tsx')?.group).toBe('entry')
     // pages/index.tsx 是页面，不是入口
