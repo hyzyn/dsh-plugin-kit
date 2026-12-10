@@ -8,9 +8,11 @@ import {
   adoptionText,
   buildFunctionTree,
   buildQuery,
+  featureRuleOf,
   fmtBytes,
   fmtNum,
   fmtTime,
+  moduleKindEvidence,
   moduleKindOf,
   nextRetryDelayMs,
   seenAgoText,
@@ -760,6 +762,76 @@ describe('功能树：模块识别', () => {
     expect(moduleKindOf(['db/migrations/001_init.sql'])).toBe('database')
     expect(moduleKindOf(['pkg/package.json'])).toBe('library')
     expect(moduleKindOf(['misc/whatever.txt'])).toBe('other')
+  })
+
+  it('类型判定带依据（卡片 tooltip 用它解释「凭什么」）', () => {
+    expect(moduleKindEvidence(['x/pom.xml'])).toEqual({ kind: 'server', evidence: 'pom.xml' })
+    expect(moduleKindEvidence(['x/app.json']).evidence).toBe('app.json')
+    expect(moduleKindEvidence(['x/package.json']).evidence).toBe('package.json')
+    // 认不出时没有依据，卡片就不该渲染 tooltip
+    expect(moduleKindEvidence(['x/whatever.txt'])).toEqual({ kind: 'other', evidence: '' })
+    // 只要类型的老调用点与带依据的新函数必须同一判据
+    expect(moduleKindOf(['x/src/main/java/A.java'])).toBe('server')
+  })
+
+  it('模块对象带上依据（buildFunctionTree 透传，不在这里再判一遍）', () => {
+    const tree = buildFunctionTree([
+      { path: 'svc/pom.xml', nodeCount: 0 },
+      { path: 'svc/src/main/java/A.java', nodeCount: 3 },
+    ])
+    expect(tree.modules[0]?.kind).toBe('server')
+    expect(tree.modules[0]?.evidence).toBe('pom.xml')
+  })
+})
+
+/*
+ * 服务端功能域扩表（2026-12-10）。
+ *
+ * 起因是拿一份真实 Java 工程的索引跑覆盖率：979 / 2374 个文件落进「其他」，其中
+ * vo 337 + dto 287 + model 142；而「数据存储」里 87% 其实是 `service/` 业务代码。
+ * 规则改完后同一份索引未归类降到个位数。这几条钉的是**语义归属**，不只是「能匹配上」。
+ */
+describe('功能树：服务端功能域归属', () => {
+  const groupOf = (path: string) => featureRuleOf('server', path)?.group
+
+  it('service/ 是业务逻辑，dao/mapper/repository 才是数据存储', () => {
+    expect(groupOf('app/src/main/java/com/x/service/UserService.java')).toBe('business')
+    expect(groupOf('app/src/main/java/com/x/dao/UserDao.java')).toBe('storage')
+    expect(groupOf('app/src/main/java/com/x/mapper/UserMapper.java')).toBe('storage')
+    expect(groupOf('app/src/main/java/com/x/repository/UserRepository.java')).toBe('storage')
+  })
+
+  it('vo/dto/model 归数据模型，且 service/vo 也算模型（顺序是决策）', () => {
+    expect(groupOf('a/vo/UserVo.java')).toBe('model')
+    expect(groupOf('a/dto/UserDto.java')).toBe('model')
+    expect(groupOf('a/src/main/java/com/x/model/User.java')).toBe('model')
+    expect(groupOf('a/src/main/java/com/x/service/vo/UserVo.java')).toBe('model')
+  })
+
+  it('下游调用 / 缓存 / 定时与 MQ / 横切件 / 通知各有归属', () => {
+    expect(groupOf('a/client/UserClient.java')).toBe('api')
+    expect(groupOf('a/feign/RemoteClient.java')).toBe('api')
+    expect(groupOf('a/cache/UserCache.java')).toBe('storage')
+    expect(groupOf('a/consumer/OrderConsumer.java')).toBe('task')
+    expect(groupOf('a/scheduler/JobRunner.java')).toBe('task')
+    expect(groupOf('a/interceptor/AuthInterceptor.java')).toBe('middleware')
+    expect(groupOf('a/filter/TraceFilter.java')).toBe('middleware')
+    expect(groupOf('a/sms/SmsSender.java')).toBe('comm')
+  })
+
+  it('入口类住在 service/ 下也还是入口（被业务规则抢走就少一个）', () => {
+    expect(groupOf('app/src/main/java/com/x/service/DemoApplication.java')).toBe('entry')
+  })
+
+  it('扁平包结构靠强类名后缀兜底；弱词不兜（ServiceException 不能变成存储）', () => {
+    expect(groupOf('server/src/main/java/ApiController.java')).toBe('api')
+    expect(groupOf('server/src/main/java/RecordStore.java')).toBe('storage')
+    expect(groupOf('server/src/main/java/PersistJob.java')).toBe('task')
+    expect(groupOf('server/src/main/java/FrameDecoder.java')).toBe('comm')
+    // 目录规则优先：类名后缀只是兜底
+    expect(groupOf('app/src/main/java/com/x/service/UserService.java')).toBe('business')
+    // 文件名里的 "Service" 不能当成角色词——这正是「只认强后缀」的由来
+    expect(groupOf('a/ServiceException.java')).toBeUndefined()
   })
 })
 

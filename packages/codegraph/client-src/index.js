@@ -343,6 +343,7 @@ window.__ModuleLoader__.load({
       'summary.tree.fileCount': '{n} 个文件',
       'summary.tree.defCount': '{n} 个定义',
       'summary.tree.fileListHead': '{n} 个文件（列出前 {shown} 个，按定义数排序）',
+      'summary.tree.unclassified': '未归类 {n}',
       'summary.tree.side': '已折叠：第三方 {third} · 测试 {tests} · 脚本 {scripts} · 文档 {docs} · 资源 {assets} · 配置 {config} · 备份 {backup} · 临时与产物 {scratch}',
       // 模块类型
       'summary.module.miniapp': '小程序',
@@ -352,10 +353,12 @@ window.__ModuleLoader__.load({
       'summary.module.database': '数据库',
       'summary.module.library': '代码库',
       'summary.module.other': '其他',
+      'summary.module.evidence': '类型判定依据：{evidence}',
       // 功能域
       'summary.group.comm': '通讯',
       'summary.group.ui': '界面显示',
       'summary.group.storage': '数据存储',
+      'summary.group.model': '数据模型',
       'summary.group.api': '对外接口',
       'summary.group.task': '后台任务',
       'summary.group.ota': 'OTA 升级',
@@ -774,6 +777,7 @@ window.__ModuleLoader__.load({
       'summary.tree.fileCount': '{n} files',
       'summary.tree.defCount': '{n} definitions',
       'summary.tree.fileListHead': '{n} files (first {shown} listed, sorted by definitions)',
+      'summary.tree.unclassified': 'Unclassified {n}',
       'summary.tree.side': 'Folded: third-party {third} · tests {tests} · scripts {scripts} · docs {docs} · assets {assets} · config {config} · backups {backup} · scratch {scratch}',
       // Module kinds
       'summary.module.miniapp': 'Mini program',
@@ -783,10 +787,12 @@ window.__ModuleLoader__.load({
       'summary.module.database': 'Database',
       'summary.module.library': 'Library',
       'summary.module.other': 'Other',
+      'summary.module.evidence': 'Type inferred from {evidence}',
       // Feature groups
       'summary.group.comm': 'Communication',
       'summary.group.ui': 'Interface',
       'summary.group.storage': 'Data storage',
+      'summary.group.model': 'Data model',
       'summary.group.api': 'External API',
       'summary.group.task': 'Background jobs',
       'summary.group.ota': 'OTA update',
@@ -3957,6 +3963,7 @@ window.__ModuleLoader__.load({
         desktop: 'M3 4h18v12H3zM9 20h6M12 16v4',
         database: 'M4 6.5C4 4.8 7.6 3.5 12 3.5s8 1.3 8 3v11c0 1.7-3.6 3-8 3s-8-1.3-8-3zM4 6.5c0 1.7 3.6 3 8 3s8-1.3 8-3',
         library: 'M4 6l8-3 8 3-8 3zM4 6v12l8 3 8-3V6',
+        model: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
         other: 'M12 16.5h.01M9.2 9.2a2.9 2.9 0 1 1 4 2.7c-.8.5-1.2 1.2-1.2 2.1',
         // 功能域
         comm: 'M3 12h3l2.5-6 3.5 12 3-9 2 3h4',
@@ -4003,6 +4010,24 @@ window.__ModuleLoader__.load({
         children: jsx('path', { d: 'M9 6l6 6-6 6' }),
       }),
     })
+
+    /**
+     * 模块卡片的提示行：前 4 个功能域 + 「未归类 N」。
+     *
+     * 「其他」以前在渲染时被 filter 掉，于是 41% 的文件没归类也看不出来——卡片是
+     * 用户判断这套规则准不准的唯一入口，未归类数必须可见，哪怕它很难看。
+     */
+    function moduleHintText(module) {
+      const names = module.groups
+        .filter((item) => item.key !== 'other')
+        .slice(0, 4)
+        .map((item) => t('summary.group.' + item.key))
+      const other = module.groups.find((item) => item.key === 'other')
+      if (other !== undefined && other.files > 0) {
+        names.push(t('summary.tree.unclassified', { n: fmtNum(other.files) }))
+      }
+      return names.join(' · ')
+    }
 
     /** 功能卡里的「计数 + 进去箭头」行。 */
     const treeMetaRow = (text) => jsxs('span', {
@@ -4093,6 +4118,8 @@ window.__ModuleLoader__.load({
           children: tree.modules.map((module) => jsxs('button', {
             type: 'button',
             className: 'cgs_treeCard',
+            // 一排「服务端」卡片里，「凭什么」是用户判断归类可信度的唯一线索
+            title: module.evidence ? t('summary.module.evidence', { evidence: module.evidence }) : undefined,
             onClick: () => setView({ module: module.root, group: null, sub: null }),
             children: [
               jsx('span', { className: 'cgs_treeIcon cgs_treeIconModule', children: jsx(SummaryFuncIcon, { name: module.kind, size: 18 }) }),
@@ -4101,11 +4128,7 @@ window.__ModuleLoader__.load({
               treeMetaRow(t('summary.tree.counts', { files: fmtNum(module.files), nodes: fmtNum(module.nodes) })),
               jsx('span', {
                 className: 'cgs_treeHint',
-                children: module.groups
-                  .filter((item) => item.key !== 'other')
-                  .slice(0, 4)
-                  .map((item) => t('summary.group.' + item.key))
-                  .join(' · '),
+                children: moduleHintText(module),
               }),
             ],
           }, module.root)),

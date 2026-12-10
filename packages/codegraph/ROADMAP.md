@@ -108,6 +108,24 @@
 
 ## 已完成（0.4.2 之后的工作树）
 
+### 功能页归类扩容：未归类可见 + 判定依据 ✅
+
+**问题**：拿一份真实 Java 工程的索引跑覆盖率，`application` 模块 2374 个业务文件里有 **979 个（41%）** 落进「其他」——其中 vo 337 + dto 287 + model 142 是数据模型；而「数据存储」1026 个里 **889 个其实是 `service/` 业务代码**（真 dao/mapper/repository 只有 235）。更糟的是卡片渲染时把 `other` 直接 `filter` 掉，最大的那个桶在界面上根本不存在，用户没有任何线索判断归类准不准。
+
+**做法**：
+
+1. **功能域扩表**（`FEATURE_SPEC.server`）：`service/` 从「数据存储」拆到「业务逻辑」，新增「数据模型」（`vo|dto|model|po|bo|object|record|enum`）；下游客户端（`client|feign|remote|rpc|sdk`）归对外接口，`cache|redis` 归存储，`timer|consumer|producer|mq|queue|scheduler` 归后台任务，`interceptor|filter|aspect|handler|processor` 归中间件，`sms|email|push|notice|wechat` 归通讯。
+2. **入口规则提到最前**：入口类常被放进 `.../service/`，排在存储/业务规则后面就被抢走（入口组从 9 恢复成 10）。
+3. **强类名后缀兜底**：扁平包结构（类全在 java 包根下）光靠目录会整块落进「其他」，补 `*Controller|Endpoint|Handler`、`*Dao|Mapper|Repository|Store`、`*Job|Task|Scheduler`、`*Decoder|Encoder|Codec|Protocol`；**只认强后缀**，`service` 这类弱词不进来（`ServiceException.java` 踩过）。
+4. **未归类可见**：卡片提示行不再 `filter` 掉 `other`，改为追加「未归类 N」。
+5. **判定依据**：`moduleKindOf` 拆出 `moduleKindEvidence` 回 `{ kind, evidence }`（技术词，措辞归 i18n），卡片 `title` 显示「类型判定依据：pom.xml」。
+
+**门槛（同一份索引复跑）**：`application` 未归类 **979（41%）→ 14（0.6%）**，「数据存储」1026 → 245；`common` 未归类 0。全仓 `pnpm test` 4465 条通过、`typecheck`（含 client-lint 十六条）通过、`i18n:check` 通过。
+
+**用例（7 条）**：`client-pure.test.ts` 新增「服务端功能域归属」一组——service/业务 vs dao/存储、vo/dto 优先于 business、下游/缓存/任务/横切/通知归属、入口类住在 service/ 下仍是入口、强后缀兜底且 `ServiceException` 不误判；另有 evidence 与 `buildFunctionTree` 透传两条。
+
+**落点**：`client-src/pure.js`（`moduleKindEvidence` / `FEATURE_SPEC.server` / `buildFunctionTree`）、`client-src/index.js`（`moduleHintText`、卡片 `title`、i18n 三键）、`test/client-pure.test.ts`、README 中英两份。
+
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 
 **问题**：PS1 落地「项目汇总」之后，**同一组能力有了两个入口**：设置卡片里有「索引维护」（Sync / 重建 / 清理锁 / 撤销索引）和「搜索与查询 + 结果区」（搜索 / 探索 / 上下文 / 文件 / 影响面），汇总页的维护页与查询页又各来一套。这与 [docs/conventions.md](../../docs/conventions.md) § 客户端设置面「内联优先」批评过的「同一份表单两个入口会让人以为有两套设置」是同一类病，只是从「表单」换成了「操作」。反过来也不能直接砍掉卡片：汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`），老宿主上它根本不存在。

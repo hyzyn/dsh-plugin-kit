@@ -328,43 +328,52 @@ window.__ModuleLoader__.load({
     // 结果是「小程序」模块找不到了。
 
     /**
-     * 模块类型：决定图标与默认显示名（文案在 i18n 的 `summary.module.<kind>`）。
+     * 模块类型 + **判定依据**：类型决定图标与默认显示名（文案在 i18n 的
+     * `summary.module.<kind>`），依据用来在卡片上解释「为什么判成服务端」。
      *
      * 判定看**特征文件**而不是目录名——`bust-app-master`、`bustionTJ2-new` 这类目录
      * 名对人不说明任何事，但 `miniprogram_npm/` + `app.js` 能确定是小程序，
      * `pom.xml` + `src/main/java` 能确定是 Java 服务端。
+     *
+     * `evidence` 是**技术词**（命中的那个文件名/目录名），不是句子：措辞归 i18n
+     * （`summary.module.evidence`），纯函数里出现自然语言就再也翻译不走了。
      */
-    function moduleKindOf(paths) {
+    function moduleKindEvidence(paths) {
       const has = (re) => paths.some((p) => re.test(p))
-      if (has(/(^|\/)app\.json$/i) || has(/(^|\/)miniprogram_npm\//) || (has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//))) {
-        return 'miniapp'
-      }
-      if (has(/(^|\/)pom\.xml$/) || has(/(^|\/)build\.gradle(\.kts)?$/) || has(/(^|\/)src\/main\/java\//)) {
-        return 'server'
-      }
+      if (has(/(^|\/)app\.json$/i)) return { kind: 'miniapp', evidence: 'app.json' }
+      if (has(/(^|\/)miniprogram_npm\//)) return { kind: 'miniapp', evidence: 'miniprogram_npm/' }
+      if (has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//)) return { kind: 'miniapp', evidence: 'app.js + pages/' }
+      if (has(/(^|\/)pom\.xml$/)) return { kind: 'server', evidence: 'pom.xml' }
+      if (has(/(^|\/)build\.gradle(\.kts)?$/)) return { kind: 'server', evidence: 'build.gradle' }
+      if (has(/(^|\/)src\/main\/java\//)) return { kind: 'server', evidence: 'src/main/java/' }
       // 固件：单看 CMakeLists.txt 不够——眼疗仪是 Keil/MDK 工程，没有 CMakeLists.txt，
       // 但 `APP/` + `Drivers/`（ST HAL）+ `FreeRTOS/` + `Core/` 的组合只会是嵌入式固件。
-      if (
-        (has(/(^|\/)(Core|APP|Middleware)\//) && has(/(^|\/)(Drivers|FreeRTOS|Board|Libraries|CMSIS)\//))
-        || has(/(^|\/)(stm32|gd32|nrf5?|cmsis)[^/]*\.(h|c)$/i)
-      ) {
-        return 'firmware'
+      if (has(/(^|\/)(Core|APP|Middleware)\//) && has(/(^|\/)(Drivers|FreeRTOS|Board|Libraries|CMSIS)\//)) {
+        return { kind: 'firmware', evidence: 'Core/ + Drivers/' }
+      }
+      if (has(/(^|\/)(stm32|gd32|nrf5?|cmsis)[^/]*\.(h|c)$/i)) {
+        return { kind: 'firmware', evidence: 'stm32/gd32/nrf*.c' }
       }
       // 一堆 .c/.h 且没有 C++ 特征：多半是嵌入式固件（demo 里 `src/firmware/` 就是这种，
       // 没有 Drivers/FreeRTOS 可供识别——厂商库被折叠后看不见，只能看代码构成）。
       const cFiles = paths.filter((p) => /\.(c|h|s)$/i.test(p)).length
       const cppFiles = paths.filter((p) => /\.(cpp|cc|cxx|hpp)$/i.test(p)).length
       if (cFiles >= 3 && cppFiles === 0 && cFiles / Math.max(1, paths.length) > 0.6) {
-        return 'firmware'
+        return { kind: 'firmware', evidence: '.c/.h > 60%' }
       }
       if (has(/\.(pro|pri|ui|qrc)$/i) || has(/(^|\/)mainwindow\.(cpp|h)$/i)) {
-        return 'desktop'
+        return { kind: 'desktop', evidence: '.pro/.ui/mainwindow' }
       }
       if (has(/\.sql$/i) || has(/(^|\/)migrations?\//i)) {
-        return 'database'
+        return { kind: 'database', evidence: '.sql/migrations' }
       }
-      if (has(/(^|\/)package\.json$/)) return 'library'
-      return 'other'
+      if (has(/(^|\/)package\.json$/)) return { kind: 'library', evidence: 'package.json' }
+      return { kind: 'other', evidence: '' }
+    }
+
+    /** 只要类型时用这个（与 `moduleKindEvidence` 同一判据，避免两处规则各写一遍）。 */
+    function moduleKindOf(paths) {
+      return moduleKindEvidence(paths).kind
     }
 
     /**
@@ -383,13 +392,43 @@ window.__ModuleLoader__.load({
         { group: 'config', re: /(^|\/)app\.js$|(^|\/)config\/|(^|\/)utils\/(tool|logger|helper)/i },
       ],
       server: [
-        { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
-        { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
-        { group: 'storage', re: /(^|\/)(dao|domain|entity|entities|repository|mapper|service)\//i },
-        { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule)\//i },
-        { group: 'ota', re: /(^|\/)ota\//i },
+        /*
+         * 入口排**第一**：`XxxApplication.java` 常住在根包，但也会被放进业务目录——
+         * 实测某个多模块工程里，入口类就住在 `.../service/` 下，排在
+         * storage / business 后面就被抢走，入口组凭空少一个。
+         */
         { group: 'entry', re: /(^|\/)[A-Z][A-Za-z0-9]*Application\.java$|(^|\/)main\.java$/ },
-        { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants)\//i },
+        { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
+        // 通知渠道（短信 / 邮件 / 推送）也是对外通讯，不该掉进「其他」
+        { group: 'comm', re: /(^|\/)(sms|email|mail|push|notice|notify|wechat)\//i },
+        { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
+        // 下游客户端（Feign / RPC / SDK）：调用的是别人的接口，同样是接口边界
+        { group: 'api', re: /(^|\/)(client|clients|feign|remote|rpc|sdk)\//i },
+        { group: 'storage', re: /(^|\/)(dao|mapper|repository|entity|entities|domain)\//i },
+        { group: 'storage', re: /(^|\/)(cache|caches|redis)\//i },
+        /*
+         * 数据模型必须排在 business 前面：`service/vo/` 是模型，不是业务逻辑。
+         * `service/` 曾经和 dao/mapper 一起算「数据存储」——实测一份 Java 索引里有
+         * 889 个文件住在 service/ 下，卡片上的「数据存储」87% 其实是业务代码。
+         */
+        { group: 'model', re: /(^|\/)(vo|dto|model|models|po|bo|object|record|enums?)\//i },
+        { group: 'business', re: /(^|\/)(service|services|biz|impl|manager|logic)\//i },
+        { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers|consumer|consumers|producer|producers|mq|queue)\//i },
+        { group: 'ota', re: /(^|\/)ota\//i },
+        // 横切件（拦截器 / 过滤器 / 切面 / 处理器）：按 Spring 的分层归中间件
+        { group: 'middleware', re: /(^|\/)(interceptor|interceptors|filter|filters|aspect|aop|handler|handlers|processor|processors)\//i },
+        /*
+         * 目录之后再看**强命名后缀**：扁平包结构的工程（类全放在 java 包根下，靠类名
+         * 表意）光靠目录会整块落进「其他」——实测 demo 的 6 个 server 文件全部未归类。
+         * 只认角色强词；`service` 这种弱词不进来（`ServiceException.java` 踩过）。
+         * 这组必须排在目录规则**之后**：目录是工程约定，类名是兜底。
+         */
+        { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*(Controller|Endpoint)\.java$/ },
+        { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*Handler\.java$/ },
+        { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store)\.java$/ },
+        { group: 'task', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
+        { group: 'comm', re: /(^|\/)[A-Z][A-Za-z0-9]*(Decoder|Encoder|Codec|Protocol)\.java$/ },
+        { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants|helper|helpers)\//i },
       ],
       firmware: [
         { group: 'comm', sub: 'deviceComm', re: /(^|\/)(comm|protocol|net|usart|uart|can|ble|wifi|mqtt)/i },
@@ -487,10 +526,11 @@ window.__ModuleLoader__.load({
         const scope = root === ''
           ? allPaths.filter((p) => !p.includes('/'))
           : allPaths.filter((p) => p.startsWith(root + '/') && !deeper.some((d) => p.startsWith(d + '/')))
-        const kind = moduleKindOf(scope)
+        const { kind, evidence } = moduleKindEvidence(scope)
         modules.push({
           root,
           kind,
+          evidence,
           files: items.length,
           nodes: items.reduce((sum, item) => sum + item.nodes, 0),
           groups: buildGroupTree(kind, items),
@@ -850,6 +890,7 @@ window.__ModuleLoader__.load({
       'summary.tree.fileCount': '{n} 个文件',
       'summary.tree.defCount': '{n} 个定义',
       'summary.tree.fileListHead': '{n} 个文件（列出前 {shown} 个，按定义数排序）',
+      'summary.tree.unclassified': '未归类 {n}',
       'summary.tree.side': '已折叠：第三方 {third} · 测试 {tests} · 脚本 {scripts} · 文档 {docs} · 资源 {assets} · 配置 {config} · 备份 {backup} · 临时与产物 {scratch}',
       // 模块类型
       'summary.module.miniapp': '小程序',
@@ -859,10 +900,12 @@ window.__ModuleLoader__.load({
       'summary.module.database': '数据库',
       'summary.module.library': '代码库',
       'summary.module.other': '其他',
+      'summary.module.evidence': '类型判定依据：{evidence}',
       // 功能域
       'summary.group.comm': '通讯',
       'summary.group.ui': '界面显示',
       'summary.group.storage': '数据存储',
+      'summary.group.model': '数据模型',
       'summary.group.api': '对外接口',
       'summary.group.task': '后台任务',
       'summary.group.ota': 'OTA 升级',
@@ -1281,6 +1324,7 @@ window.__ModuleLoader__.load({
       'summary.tree.fileCount': '{n} files',
       'summary.tree.defCount': '{n} definitions',
       'summary.tree.fileListHead': '{n} files (first {shown} listed, sorted by definitions)',
+      'summary.tree.unclassified': 'Unclassified {n}',
       'summary.tree.side': 'Folded: third-party {third} · tests {tests} · scripts {scripts} · docs {docs} · assets {assets} · config {config} · backups {backup} · scratch {scratch}',
       // Module kinds
       'summary.module.miniapp': 'Mini program',
@@ -1290,10 +1334,12 @@ window.__ModuleLoader__.load({
       'summary.module.database': 'Database',
       'summary.module.library': 'Library',
       'summary.module.other': 'Other',
+      'summary.module.evidence': 'Type inferred from {evidence}',
       // Feature groups
       'summary.group.comm': 'Communication',
       'summary.group.ui': 'Interface',
       'summary.group.storage': 'Data storage',
+      'summary.group.model': 'Data model',
       'summary.group.api': 'External API',
       'summary.group.task': 'Background jobs',
       'summary.group.ota': 'OTA update',
@@ -4464,6 +4510,7 @@ window.__ModuleLoader__.load({
         desktop: 'M3 4h18v12H3zM9 20h6M12 16v4',
         database: 'M4 6.5C4 4.8 7.6 3.5 12 3.5s8 1.3 8 3v11c0 1.7-3.6 3-8 3s-8-1.3-8-3zM4 6.5c0 1.7 3.6 3 8 3s8-1.3 8-3',
         library: 'M4 6l8-3 8 3-8 3zM4 6v12l8 3 8-3V6',
+        model: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
         other: 'M12 16.5h.01M9.2 9.2a2.9 2.9 0 1 1 4 2.7c-.8.5-1.2 1.2-1.2 2.1',
         // 功能域
         comm: 'M3 12h3l2.5-6 3.5 12 3-9 2 3h4',
@@ -4510,6 +4557,24 @@ window.__ModuleLoader__.load({
         children: jsx('path', { d: 'M9 6l6 6-6 6' }),
       }),
     })
+
+    /**
+     * 模块卡片的提示行：前 4 个功能域 + 「未归类 N」。
+     *
+     * 「其他」以前在渲染时被 filter 掉，于是 41% 的文件没归类也看不出来——卡片是
+     * 用户判断这套规则准不准的唯一入口，未归类数必须可见，哪怕它很难看。
+     */
+    function moduleHintText(module) {
+      const names = module.groups
+        .filter((item) => item.key !== 'other')
+        .slice(0, 4)
+        .map((item) => t('summary.group.' + item.key))
+      const other = module.groups.find((item) => item.key === 'other')
+      if (other !== undefined && other.files > 0) {
+        names.push(t('summary.tree.unclassified', { n: fmtNum(other.files) }))
+      }
+      return names.join(' · ')
+    }
 
     /** 功能卡里的「计数 + 进去箭头」行。 */
     const treeMetaRow = (text) => jsxs('span', {
@@ -4600,6 +4665,8 @@ window.__ModuleLoader__.load({
           children: tree.modules.map((module) => jsxs('button', {
             type: 'button',
             className: 'cgs_treeCard',
+            // 一排「服务端」卡片里，「凭什么」是用户判断归类可信度的唯一线索
+            title: module.evidence ? t('summary.module.evidence', { evidence: module.evidence }) : undefined,
             onClick: () => setView({ module: module.root, group: null, sub: null }),
             children: [
               jsx('span', { className: 'cgs_treeIcon cgs_treeIconModule', children: jsx(SummaryFuncIcon, { name: module.kind, size: 18 }) }),
@@ -4608,11 +4675,7 @@ window.__ModuleLoader__.load({
               treeMetaRow(t('summary.tree.counts', { files: fmtNum(module.files), nodes: fmtNum(module.nodes) })),
               jsx('span', {
                 className: 'cgs_treeHint',
-                children: module.groups
-                  .filter((item) => item.key !== 'other')
-                  .slice(0, 4)
-                  .map((item) => t('summary.group.' + item.key))
-                  .join(' · '),
+                children: moduleHintText(module),
               }),
             ],
           }, module.root)),
