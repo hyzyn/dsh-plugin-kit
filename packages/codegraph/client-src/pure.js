@@ -375,6 +375,13 @@ const FEATURE_SPEC = {
      * storage / business 后面就被抢走，入口组凭空少一个。
      */
     { group: 'entry', re: /(^|\/)[A-Z][A-Za-z0-9]*Application\.java$|(^|\/)main\.java$/ },
+    /*
+     * **类名角色优先于目录暗示**：`notice/OssNoticeInfoController.java` 这类路径里，
+     * 目录名说的是「通知渠道」、类名说的是「接口」，目录先命中就会把 controller 算成
+     * 「通讯」——实测被用户当场抓到（`全部模块 → 服务端 → 通讯` 里挂着 4 个 Controller）。
+     * `*Controller` / `*Endpoint` 是不含糊的角色，排在所有目录规则之前。
+     */
+    { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*(Controller|Endpoint)\.java$/ },
     { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
     // 通知渠道（短信 / 邮件 / 推送）也是对外通讯，不该掉进「其他」
     { group: 'comm', re: /(^|\/)(sms|email|mail|push|notice|notify|wechat)\//i },
@@ -398,9 +405,9 @@ const FEATURE_SPEC = {
      * 目录之后再看**强命名后缀**：扁平包结构的工程（类全放在 java 包根下，靠类名
      * 表意）光靠目录会整块落进「其他」——实测 demo 的 6 个 server 文件全部未归类。
      * 只认角色强词；`service` 这种弱词不进来（`ServiceException.java` 踩过）。
-     * 这组必须排在目录规则**之后**：目录是工程约定，类名是兜底。
+     * 这里放的是**弱于目录约定**的后缀（`handler/` 目录已归中间件，`*Handler` 才兜到
+     * 接口）；`*Controller` 因为强到能压过目录，已经提到入口规则后面。
      */
-    { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*(Controller|Endpoint)\.java$/ },
     { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*Handler\.java$/ },
     { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store)\.java$/ },
     { group: 'task', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },

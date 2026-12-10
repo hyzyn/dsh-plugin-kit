@@ -823,6 +823,15 @@ describe('功能树：服务端功能域归属', () => {
     expect(groupOf('app/src/main/java/com/x/service/DemoApplication.java')).toBe('entry')
   })
 
+  it('目录暗示不能压过类名角色：notice/ 下的 Controller 仍是接口（实测回归）', () => {
+    // 用户当场抓到的形状：通知目录 + Controller 类名，旧顺序判成了「通讯」
+    expect(groupOf('app/src/main/java/com/x/notice/NoticeInfoController.java')).toBe('api')
+    expect(groupOf('app/src/main/java/com/x/notice/NoticeTypeController.java')).toBe('api')
+    // 通知渠道本身仍归通讯（类名不是接口角色时，目录照旧生效）
+    expect(groupOf('app/src/main/java/com/x/notice/NoticeSender.java')).toBe('comm')
+    expect(groupOf('app/src/main/java/com/x/push/PushClient.java')).toBe('comm')
+  })
+
   it('扁平包结构靠强类名后缀兜底；弱词不兜（ServiceException 不能变成存储）', () => {
     expect(groupOf('server/src/main/java/ApiController.java')).toBe('api')
     expect(groupOf('server/src/main/java/RecordStore.java')).toBe('storage')

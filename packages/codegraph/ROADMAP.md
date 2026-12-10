@@ -120,6 +120,8 @@
 4. **未归类可见**：卡片提示行不再 `filter` 掉 `other`，改为追加「未归类 N」。
 5. **判定依据**：`moduleKindOf` 拆出 `moduleKindEvidence` 回 `{ kind, evidence }`（技术词，措辞归 i18n），卡片 `title` 显示「类型判定依据：pom.xml」。
 
+**回修（真机当场抓到）**：通知目录规则排在了 api 前面，`.../web/notice/OssNoticeInfoController.java` 被目录名压成「通讯」。`*Controller` / `*Endpoint` 已提到所有目录规则之前（类名角色 > 目录暗示）；用该仓索引复跑，16 个 `OssNotice*Controller` 全部回到「对外接口」。用例见同组第 5 条。
+
 **门槛（同一份索引复跑）**：`application` 未归类 **979（41%）→ 14（0.6%）**，「数据存储」1026 → 245；`common` 未归类 0。全仓 `pnpm test` 4465 条通过、`typecheck`（含 client-lint 十六条）通过、`i18n:check` 通过。
 
 **用例（7 条）**：`client-pure.test.ts` 新增「服务端功能域归属」一组——service/业务 vs dao/存储、vo/dto 优先于 business、下游/缓存/任务/横切/通知归属、入口类住在 service/ 下仍是入口、强后缀兜底且 `ServiceException` 不误判；另有 evidence 与 `buildFunctionTree` 透传两条。
