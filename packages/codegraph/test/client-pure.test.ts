@@ -832,6 +832,23 @@ describe('功能树：服务端功能域归属', () => {
     expect(groupOf('app/src/main/java/com/x/push/PushClient.java')).toBe('comm')
   })
 
+  it('领域目录不能压过分层：notice/ 下的 dao/model/service 各归各位（实测回归二）', () => {
+    // 用户当场抓到的形状：整个 notice 包（24 个文件）被判成「通讯」
+    expect(groupOf('app/src/main/java/com/x/notice/model/NoticeInfo.java')).toBe('model')
+    expect(groupOf('app/src/main/java/com/x/notice/dto/NoticeInfoDto.java')).toBe('model')
+    expect(groupOf('app/src/main/java/com/x/notice/vo/NoticeInfoVo.java')).toBe('model')
+    expect(groupOf('app/src/main/java/com/x/notice/dao/NoticeInfoMapper.java')).toBe('storage')
+    expect(groupOf('app/src/main/java/com/x/notice/service/NoticeInfoService.java')).toBe('business')
+    expect(groupOf('app/src/main/java/com/x/notice/service/impl/NoticeInfoServiceImpl.java')).toBe('business')
+    expect(groupOf('app/src/main/java/com/x/notice/client/NoticeInfoClient.java')).toBe('api')
+    // 只有「通道本身」才是通讯：邮件 / 推送的处理器，以及没有分层信息的通道文件
+    expect(groupOf('app/src/main/java/com/x/notice/email/EmailProcessor.java')).toBe('comm')
+    expect(groupOf('app/src/main/java/com/x/notice/push/PushExample.java')).toBe('comm')
+    expect(groupOf('app/src/main/java/com/x/notice/NoticeSender.java')).toBe('comm')
+    // 类名角色同样压过领域目录（MailVo 在 email/ 下）
+    expect(groupOf('app/src/main/java/com/x/email/MailVo.java')).toBe('model')
+  })
+
   it('扁平包结构靠强类名后缀兜底；弱词不兜（ServiceException 不能变成存储）', () => {
     expect(groupOf('server/src/main/java/ApiController.java')).toBe('api')
     expect(groupOf('server/src/main/java/RecordStore.java')).toBe('storage')

@@ -382,12 +382,21 @@ const FEATURE_SPEC = {
      * `*Controller` / `*Endpoint` 是不含糊的角色，排在所有目录规则之前。
      */
     { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*(Controller|Endpoint)\.java$/ },
-    { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
-    // 通知渠道（短信 / 邮件 / 推送）也是对外通讯，不该掉进「其他」
-    { group: 'comm', re: /(^|\/)(sms|email|mail|push|notice|notify|wechat)\//i },
+    /*
+     * **顺序的总原则：角色 > 分层目录 > 领域/通道名。**
+     * 一个路径里同时出现「这是什么层」与「做什么业务」时，说的是层：
+     * `notice/dto/` 是数据模型、`notice/dao/` 是存储、`notice/service/impl/` 是业务逻辑。
+     * 旧顺序把「通知渠道」目录排在前面，实测整个 notice 包的 24 个文件
+     * （dao / model / service / impl）全被算成「通讯」——用户当场抓到第二例。
+     *
+     * 第二段：**类名角色**（扁平包结构也认；强到能压过目录）。
+     */
+    { group: 'model', re: /(^|\/)[A-Z][A-Za-z0-9]*(Vo|VO|Dto|DTO|DO|PO|BO|Pojo)\.java$/ },
+    { group: 'business', re: /(^|\/)[A-Z][A-Za-z0-9]*(Service|ServiceImpl|Manager|Biz)\.java$/ },
+    { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store|Entity)\.java$/ },
+    { group: 'task', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
+    // 第三段：**分层目录**（角色）
     { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
-    // 下游客户端（Feign / RPC / SDK）：调用的是别人的接口，同样是接口边界
-    { group: 'api', re: /(^|\/)(client|clients|feign|remote|rpc|sdk)\//i },
     { group: 'storage', re: /(^|\/)(dao|mapper|repository|entity|entities|domain)\//i },
     { group: 'storage', re: /(^|\/)(cache|caches|redis)\//i },
     /*
@@ -398,21 +407,21 @@ const FEATURE_SPEC = {
     { group: 'model', re: /(^|\/)(vo|dto|model|models|po|bo|object|record|enums?)\//i },
     { group: 'business', re: /(^|\/)(service|services|biz|impl|manager|logic)\//i },
     { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers|consumer|consumers|producer|producers|mq|queue)\//i },
-    { group: 'ota', re: /(^|\/)ota\//i },
     // 横切件（拦截器 / 过滤器 / 切面 / 处理器）：按 Spring 的分层归中间件
     { group: 'middleware', re: /(^|\/)(interceptor|interceptors|filter|filters|aspect|aop|handler|handlers|processor|processors)\//i },
-    /*
-     * 目录之后再看**强命名后缀**：扁平包结构的工程（类全放在 java 包根下，靠类名
-     * 表意）光靠目录会整块落进「其他」——实测 demo 的 6 个 server 文件全部未归类。
-     * 只认角色强词；`service` 这种弱词不进来（`ServiceException.java` 踩过）。
-     * 这里放的是**弱于目录约定**的后缀（`handler/` 目录已归中间件，`*Handler` 才兜到
-     * 接口）；`*Controller` 因为强到能压过目录，已经提到入口规则后面。
-     */
-    { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*Handler\.java$/ },
-    { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store)\.java$/ },
-    { group: 'task', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
-    { group: 'comm', re: /(^|\/)[A-Z][A-Za-z0-9]*(Decoder|Encoder|Codec|Protocol)\.java$/ },
     { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants|helper|helpers)\//i },
+    /*
+     * 第四段：**接口 / 通道**（对外的东西，弱于分层）。
+     * 走到这里说明路径里既没有角色类名、也没有分层目录，剩下的才是「这是哪条通道」；
+     * 通知渠道（短信 / 邮件 / 推送）属于这一层，不能压在上面的分类依据之上。
+     */
+    { group: 'api', re: /(^|\/)(client|clients|feign|remote|rpc|sdk)\//i },
+    { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
+    { group: 'comm', re: /(^|\/)(sms|email|mail|push|notice|notify|wechat)\//i },
+    { group: 'comm', re: /(^|\/)[A-Z][A-Za-z0-9]*(Decoder|Encoder|Codec|Protocol)\.java$/ },
+    { group: 'ota', re: /(^|\/)ota\//i },
+    // `handler/` 目录已归中间件；只有不在该目录下的 `*Handler` 才兜到接口
+    { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*Handler\.java$/ },
   ],
   firmware: [
     { group: 'comm', sub: 'deviceComm', re: /(^|\/)(comm|protocol|net|usart|uart|can|ble|wifi|mqtt)/i },

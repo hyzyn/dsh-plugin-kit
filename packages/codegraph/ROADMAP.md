@@ -120,7 +120,10 @@
 4. **未归类可见**：卡片提示行不再 `filter` 掉 `other`，改为追加「未归类 N」。
 5. **判定依据**：`moduleKindOf` 拆出 `moduleKindEvidence` 回 `{ kind, evidence }`（技术词，措辞归 i18n），卡片 `title` 显示「类型判定依据：pom.xml」。
 
-**回修（真机当场抓到）**：通知目录规则排在了 api 前面，`.../web/notice/OssNoticeInfoController.java` 被目录名压成「通讯」。`*Controller` / `*Endpoint` 已提到所有目录规则之前（类名角色 > 目录暗示）；用该仓索引复跑，16 个 `OssNotice*Controller` 全部回到「对外接口」。用例见同组第 5 条。
+**回修（真机当场抓到两例）**：
+
+1. 通知目录规则排在 api 前面，`.../web/notice/OssNoticeInfoController.java` 被目录名压成「通讯」。`*Controller` / `*Endpoint` 提到所有目录规则之前；同仓复跑 16 个 `OssNotice*Controller` 全部回到「对外接口」。
+2. 同类问题的更根本一版：**领域目录压过分层目录**——`notice/dao`、`notice/model`、`notice/service/impl` 全被判成「通讯」（整个 notice 包 24 个文件）。规则顺序改成「**角色 > 分层目录 > 领域/通道名**」：类名后缀 → 分层目录（controller/dao/model/service/…）→ 通道目录（sms/email/push/notice…）。同仓复跑该包回到 storage 6 / model 6 / business 12。
 
 **门槛（同一份索引复跑）**：`application` 未归类 **979（41%）→ 14（0.6%）**，「数据存储」1026 → 245；`common` 未归类 0。全仓 `pnpm test` 4465 条通过、`typecheck`（含 client-lint 十六条）通过、`i18n:check` 通过。
 
