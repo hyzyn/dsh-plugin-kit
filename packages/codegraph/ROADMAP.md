@@ -134,6 +134,16 @@
 
 **落点**：`client-src/pure.js`（`moduleKindEvidence` / `FEATURE_SPEC.server` / `FEATURE_SPEC.web` / `sideKindOf` / `buildFunctionTree`）、`client-src/index.js`（`moduleHintText`、卡片 `title`、i18n 四键、`web` 图标）、`test/client-pure.test.ts`、README 中英两份。
 
+### 项目汇总左栏：手动添加项目 ✅
+
+**问题**：左栏候选只能**被动**登记（默认项目 / 活动会话 / 生效路径 / 查过状态的 cwd），用户想加一个没在这里开过会话的目录，只能离开面板去改设置或新开一个会话——「新增项目很麻烦」。注册表本身也没有 add 入口（只有可见性、改名、描述、进程）。
+
+**做法**：`POST /api/dsh-codegraph/summary/add`——校验目标是真目录（`~/ ` 与相对路径先展开），按 `note()` 同一套键归一化（命中已索引祖先时登记根），来源记「手动添加」，显式动作立即 `flush()` 落盘不等防抖。左栏搜索框下方加「添加项目」：展开成输入框（Enter 提交 / Esc 取消），成功后自动选中该项目并刷新列表；失败把 400 文案就地显示。
+
+**用例（3 条）**：真目录 200 且来源是「手动添加」；不存在 / 不是目录 → 400 且不写登记；只认 POST + 回环来源。
+
+**落点**：`src/index.ts`（`makeRoutes` 的 deps 类型补 `flush`）、`client-src/index.js`（左栏 UI、i18n 六键、三条样式）、`test/cli-route.test.ts`、README 中英两份。
+
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 
 **问题**：PS1 落地「项目汇总」之后，**同一组能力有了两个入口**：设置卡片里有「索引维护」（Sync / 重建 / 清理锁 / 撤销索引）和「搜索与查询 + 结果区」（搜索 / 探索 / 上下文 / 文件 / 影响面），汇总页的维护页与查询页又各来一套。这与 [docs/conventions.md](../../docs/conventions.md) § 客户端设置面「内联优先」批评过的「同一份表单两个入口会让人以为有两套设置」是同一类病，只是从「表单」换成了「操作」。反过来也不能直接砍掉卡片：汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`），老宿主上它根本不存在。

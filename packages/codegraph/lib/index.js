@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
  *  把宿主里其它定时器（探测超时、测试超时）的节奏全打乱。 */
 const execFileAsync = promisify(execFile);
 import { cpus, freemem, homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import yaml from 'js-yaml';
 import { DEFAULT_MCP_SCOPE, MCP_SCOPE_MODES, createAgentMounter, defaultMaxMcpProcesses, normalizeMcpScope, recommendMaxMcpProcesses, resolveScopeMode, } from './scope.js';
 import { whenEnvReady } from './env-gate.js';
@@ -3815,6 +3815,44 @@ generateSummary) {
                     effectivePath: effective,
                     defaultPath: current?.defaultPath ?? null,
                 });
+            },
+        },
+        {
+            kind: 'exact',
+            path: '/api/dsh-codegraph/summary/add',
+            handler: async (req, res) => {
+                /*
+                 * PS1 补口：左栏「添加项目」。
+                 *
+                 * 候选清单原本只能**被动**登记（默认项目 / 活动会话 / 生效路径 / 查过状态的
+                 * cwd），想加一个没在这里开过会话的目录，只能离开面板去改设置或新开会话。
+                 * 这里给一个显式入口：验证目录存在后登记一笔，来源记「手动添加」，列表上
+                 * 能看出它是怎么进来的（与自动登记的项目区分开）。
+                 */
+                if (!guard(req, res, 'POST'))
+                    return;
+                const body = await readPostBody(req, res);
+                if (body === undefined)
+                    return;
+                const raw = typeof body.path === 'string' ? body.path.trim() : '';
+                if (raw === '') {
+                    writeJson(res, 400, { error: '缺少 path 参数' });
+                    return;
+                }
+                // 粘贴来的路径可能是 `~/...` 或相对路径：展开后再判目录，别拿字符串直接登记
+                const target = resolve(raw.replace(/^~(?=$|\/)/, homedir()));
+                const invalid = directoryError(target);
+                if (invalid !== undefined) {
+                    writeJson(res, 400, { error: invalid });
+                    return;
+                }
+                // 与 note() 同一套键归一化：命中已索引祖先时登记的是根，返回的也必须是它——
+                // 否则前端拿子目录去选中，会选中一个不在列表里的路径。
+                const key = resolveIndexedRoot(target) ?? target;
+                projects.note(key, '手动添加');
+                // 显式动作立即落盘：防抖窗口（SAVE_DEBOUNCE_MS）里崩溃不该把刚加的项目弄丢
+                projects.flush();
+                writeJson(res, 200, { ok: true, path: key, projects: projects.list() });
             },
         },
         {

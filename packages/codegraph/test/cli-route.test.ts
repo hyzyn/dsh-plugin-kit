@@ -1482,6 +1482,51 @@ describe('P1-b：诊断包（GET /diagnose）', () => {
 })
 
 /* ------------------------------------------------------------------ *
+ * 项目注册表：左栏「添加项目」（summary/add）
+ *
+ * 候选原本只能被动登记（默认项目 / 活动会话 / 生效路径），这条路由补的是
+ * **显式**入口：用户粘贴一个没开过会话的目录也能进列表。判据三条——真目录才收、
+ * 失败不写登记、来源要能看出是「手动添加」。
+ * ------------------------------------------------------------------ */
+
+describe('项目列表：/summary/add', () => {
+  it('添加真实目录：200、来源记「手动添加」、列表立即包含它', async () => {
+    const routes = mountRoutes(echoCli())
+    const target = mkdtempSync(join(sandbox, 'add-ok-'))
+    const capture = await call(routes, '/api/dsh-codegraph/summary/add', { method: 'POST', body: { path: target } })
+    expect(capture.status).toBe(200)
+    expect(capture.body?.path).toBe(target)
+    const list = (capture.body?.projects as Array<{ path: string, via: string }> | undefined) ?? []
+    expect(list.find((item) => item.path === target)?.via).toBe('手动添加')
+  })
+
+  it('路径不存在 / 不是目录 → 400，且不写进注册表', async () => {
+    const routes = mountRoutes(echoCli())
+    const missing = await call(routes, '/api/dsh-codegraph/summary/add', {
+      method: 'POST',
+      body: { path: join(sandbox, 'no-such-project') },
+    })
+    expect(missing.status).toBe(400)
+    expect(String(missing.body?.error)).toContain('路径不存在')
+
+    const notDir = await call(routes, '/api/dsh-codegraph/summary/add', { method: 'POST', body: { path: someFile } })
+    expect(notDir.status).toBe(400)
+    expect(String(notDir.body?.error)).toContain('路径不是目录')
+  })
+
+  it('只认 POST + 回环来源', async () => {
+    const routes = mountRoutes(echoCli())
+    expect((await call(routes, '/api/dsh-codegraph/summary/add')).status).toBe(405)
+    const remote = await call(routes, '/api/dsh-codegraph/summary/add', {
+      method: 'POST',
+      remoteAddress: '10.0.0.9',
+      body: { path: project },
+    })
+    expect(remote.status).toBe(403)
+  })
+})
+
+/* ------------------------------------------------------------------ *
  * P1「索引生命周期」：解锁 + 过期信号（含自动重建的判定核心）
  * ------------------------------------------------------------------ */
 
