@@ -232,10 +232,18 @@ function fakeRes(onEvent?: (event: string, listener: () => void) => void): { rea
 }
 
 /** 只提供 webServer 的假宿主上下文；settings / systemPrompt 刻意不给。 */
-function mountRoutes(command: string, extra: Record<string, unknown> = {}): Map<string, CapturedRoute> {
+function mountRoutes(
+  command: string,
+  extra: Record<string, unknown> = {},
+  /** 假宿主的工作区目录：模拟侧栏里用户已经加过的那一列。 */
+  workspaces: string[] = [],
+): Map<string, CapturedRoute> {
   const routes = new Map<string, CapturedRoute>()
   const ctx = {
     inject(names: string[], callback: (sub: unknown) => void) {
+      if (names.includes('workspaceRegistry')) {
+        callback({ workspaceRegistry: { list: () => workspaces.map((path) => ({ path })) } })
+      }
       if (!names.includes('webServer')) return
       callback({
         effect: (fn: () => unknown) => fn(),
@@ -1482,47 +1490,21 @@ describe('P1-b：诊断包（GET /diagnose）', () => {
 })
 
 /* ------------------------------------------------------------------ *
- * 项目注册表：左栏「添加项目」（summary/add）
+ * 项目注册表：宿主工作区自动同步
  *
- * 候选原本只能被动登记（默认项目 / 活动会话 / 生效路径），这条路由补的是
- * **显式**入口：用户粘贴一个没开过会话的目录也能进列表。判据三条——真目录才收、
- * 失败不写登记、来源要能看出是「手动添加」。
+ * 侧栏的「工作区」是用户已经加过的目录，项目列表不该再让他加第二次。判据一条：
+ * 工作区里没有会话的目录，打开列表时也要在，来源标「宿主工作区」。
  * ------------------------------------------------------------------ */
 
-describe('项目列表：/summary/add', () => {
-  it('添加真实目录：200、来源记「手动添加」、列表立即包含它', async () => {
-    const routes = mountRoutes(echoCli())
-    const target = mkdtempSync(join(sandbox, 'add-ok-'))
-    const capture = await call(routes, '/api/dsh-codegraph/summary/add', { method: 'POST', body: { path: target } })
+describe('项目列表：宿主工作区自动同步', () => {
+  it('工作区目录即使没有会话，也直接出现在列表里', async () => {
+    const workspace = join(sandbox, 'workspace-a')
+    mkdirSync(workspace, { recursive: true })
+    const routes = mountRoutes(echoCli(), {}, [workspace])
+    const capture = await call(routes, '/api/dsh-codegraph/summary/list')
     expect(capture.status).toBe(200)
-    expect(capture.body?.path).toBe(target)
     const list = (capture.body?.projects as Array<{ path: string, via: string }> | undefined) ?? []
-    expect(list.find((item) => item.path === target)?.via).toBe('手动添加')
-  })
-
-  it('路径不存在 / 不是目录 → 400，且不写进注册表', async () => {
-    const routes = mountRoutes(echoCli())
-    const missing = await call(routes, '/api/dsh-codegraph/summary/add', {
-      method: 'POST',
-      body: { path: join(sandbox, 'no-such-project') },
-    })
-    expect(missing.status).toBe(400)
-    expect(String(missing.body?.error)).toContain('路径不存在')
-
-    const notDir = await call(routes, '/api/dsh-codegraph/summary/add', { method: 'POST', body: { path: someFile } })
-    expect(notDir.status).toBe(400)
-    expect(String(notDir.body?.error)).toContain('路径不是目录')
-  })
-
-  it('只认 POST + 回环来源', async () => {
-    const routes = mountRoutes(echoCli())
-    expect((await call(routes, '/api/dsh-codegraph/summary/add')).status).toBe(405)
-    const remote = await call(routes, '/api/dsh-codegraph/summary/add', {
-      method: 'POST',
-      remoteAddress: '10.0.0.9',
-      body: { path: project },
-    })
-    expect(remote.status).toBe(403)
+    expect(list.find((item) => item.path === workspace)?.via).toBe('宿主工作区')
   })
 })
 

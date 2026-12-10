@@ -134,15 +134,15 @@
 
 **落点**：`client-src/pure.js`（`moduleKindEvidence` / `FEATURE_SPEC.server` / `FEATURE_SPEC.web` / `sideKindOf` / `buildFunctionTree`）、`client-src/index.js`（`moduleHintText`、卡片 `title`、i18n 四键、`web` 图标）、`test/client-pure.test.ts`、README 中英两份。
 
-### 项目汇总左栏：手动添加项目 ✅
+### 项目列表并入宿主工作区 ✅
 
-**问题**：左栏候选只能**被动**登记（默认项目 / 活动会话 / 生效路径 / 查过状态的 cwd），用户想加一个没在这里开过会话的目录，只能离开面板去改设置或新开一个会话——「新增项目很麻烦」。注册表本身也没有 add 入口（只有可见性、改名、描述、进程）。
+**问题**：左栏候选只能**被动**登记（默认项目 / 活动会话 / 生效路径 / 查过状态的 cwd）。而宿主侧栏的「工作区」里躺着用户**已经加过**的目录——同一个目录要在两个地方各加一次（先加工作区，再到 codegraph 选目录），用户原话「又要加工作区，又要加 codegraph 目录，多麻烦」。中间试过两版手动入口（粘贴路径、面板内目录浏览），都被否掉：浏览主机目录本身就是多余的。
 
-**做法**：`POST /api/dsh-codegraph/summary/add`——校验目标是真目录（`~/ ` 与相对路径先展开），按 `note()` 同一套键归一化（命中已索引祖先时登记根），来源记「手动添加」，显式动作立即 `flush()` 落盘不等防抖。左栏搜索框**右侧**加一个 ＋ 幽灵图标（与宿主侧栏「工作区」头那三个小图标同形；早先的通栏描边按钮在列表上方等于第二个输入框，被用户指出难看），点开才展开输入行（Enter 提交 / Esc 取消），成功后自动选中并刷新列表；失败把 400 文案就地显示。
+**做法**：把宿主工作区并进注册表——`ctx.inject(['workspaceRegistry'])` 读 `list()`（同步、内存缓存），每条 `path` 按来源「宿主工作区」登记；`/projects` 与 `/summary/list` 每次打开前都重新同步一次，所以新加的工作区不用重启就能看到。手动添加那套（路由 / 输入框 / 目录浏览器 / 六条 i18n）整组删掉。登记表上限同时 50 → 200：工作区整列并进来后，50 条会把久没打开的会话目录挤出去、看起来像项目凭空消失。
 
-**用例（3 条）**：真目录 200 且来源是「手动添加」；不存在 / 不是目录 → 400 且不写登记；只认 POST + 回环来源。
+**用例（1 条）**：工作区里**没有会话**的目录，打开 `/summary/list` 时也在列表里，来源标「宿主工作区」（测试 harness 的假 ctx 补了 `workspaceRegistry`）。
 
-**落点**：`src/index.ts`（`makeRoutes` 的 deps 类型补 `flush`）、`client-src/index.js`（左栏 UI、i18n 六键、三条样式）、`test/cli-route.test.ts`、README 中英两份。
+**落点**：`src/index.ts`（`syncWorkspaces` 闭包 + 两处路由调用 + `makeRoutes` 新依赖）、`test/cli-route.test.ts`、README 中英两份。
 
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 

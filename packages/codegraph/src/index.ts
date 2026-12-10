@@ -45,7 +45,7 @@ import { promisify } from 'node:util'
  *  把宿主里其它定时器（探测超时、测试超时）的节奏全打乱。 */
 const execFileAsync = promisify(execFile)
 import { cpus, freemem, homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import yaml from 'js-yaml'
 import {
   DEFAULT_MCP_SCOPE,
@@ -2521,8 +2521,13 @@ export interface ProjectSummary {
   source: 'ai' | 'manual'
 }
 
-/** 有界登记表：容量固定，避免长期运行无限增长。 */
-const REGISTRY_LIMIT = 50
+/**
+ * 有界登记表：容量固定，避免长期运行无限增长。
+ *
+ * 200 而不是 50：宿主「工作区」会整列并进来（实测一个 profile 就有 38 个），
+ * 50 条时工作区+会话一挤，最近没打开过的项目会被淘汰出列表、看起来像「凭空消失」。
+ */
+const REGISTRY_LIMIT = 200
 
 /**
  * 项目注册表的落盘位置（PS1「项目汇总」）。
@@ -3185,13 +3190,17 @@ function makeRoutes(
   projects: {
     note(path: unknown, via: string): void
     list(): ProjectEntry[]
-    /** 显式动作（`/summary/add`）立刻落盘，不等防抖窗口。 */
-    flush(): void
     setHidden(path: unknown, hidden: boolean): boolean
     setSummary(path: unknown, summary: ProjectSummary | undefined): boolean
     /** 设置自定义项目名；`undefined` = 恢复目录名。 */
     setDisplayName(path: unknown, displayName: string | undefined): boolean
   },
+  /**
+   * 把宿主的「工作区」并进项目登记表：每个工作区都是用户**已经加过**的目录，
+   * 项目列表不该再让他加第二次。路由每次打开时调一次（服务是内存缓存，
+   * 新加的工作区不用重启就能看到）。
+   */
+  syncWorkspaces: () => void,
   /**
    * P0：per-agent 挂载状态访问口（`/agents` 读它）。与 runtime / metrics 同理走闭包：
    * 挂载器在 apply 里创建，而路由注册可能早于/晚于它。
@@ -4351,9 +4360,11 @@ function makeRoutes(
       kind: 'exact',
       path: '/api/dsh-codegraph/projects',
       handler: async (req, res) => {
-        // 项目列表（P2）：候选来自活跃会话与插件自己观察到的 cwd，每条现算索引态。
-        // 只读；列出的都是「用户真的在这里工作过」的目录，不做全盘扫描。
+        // 项目列表（P2）：候选来自宿主工作区、活跃会话与插件自己观察到的 cwd，
+        // 每条现算索引态。只读；列出的都是「用户真的在这里工作过」的目录，不做全盘扫描。
         if (!guard(req, res, 'GET')) return
+        // 宿主侧栏的工作区是用户已经加过的目录：每次取列表时并进来，不再要求重复添加
+        syncWorkspaces()
         const rt = runtime()
         // 当前生效/默认/会话路径每次都补登记一次：它们必须始终在列表里，
         // 否则「一键切换」的目标列表会缺掉用户此刻正在用的那个。
@@ -4380,6 +4391,8 @@ function makeRoutes(
         //  ② 每条带 `name`（目录名），左栏直接当显示名，省掉前端再切一次路径。
         // 三个大数字（文件 / 定义 / 关系）等用户选中项目后由 /status 拉——那是详情页的事。
         if (!guard(req, res, 'GET')) return
+        // 宿主工作区优先并入：它们不该出现在「加项目」的候选之外
+        syncWorkspaces()
         const rt = runtime()
         const current = rt?.current
         // 与 /projects 同一条约定：当前生效 / 默认 / 会话路径每次都补登记，
@@ -4396,42 +4409,6 @@ function makeRoutes(
           effectivePath: effective,
           defaultPath: current?.defaultPath ?? null,
         })
-      },
-    },
-    {
-      kind: 'exact',
-      path: '/api/dsh-codegraph/summary/add',
-      handler: async (req, res) => {
-        /*
-         * PS1 补口：左栏「添加项目」。
-         *
-         * 候选清单原本只能**被动**登记（默认项目 / 活动会话 / 生效路径 / 查过状态的
-         * cwd），想加一个没在这里开过会话的目录，只能离开面板去改设置或新开会话。
-         * 这里给一个显式入口：验证目录存在后登记一笔，来源记「手动添加」，列表上
-         * 能看出它是怎么进来的（与自动登记的项目区分开）。
-         */
-        if (!guard(req, res, 'POST')) return
-        const body = await readPostBody(req, res)
-        if (body === undefined) return
-        const raw = typeof body.path === 'string' ? body.path.trim() : ''
-        if (raw === '') {
-          writeJson(res, 400, { error: '缺少 path 参数' })
-          return
-        }
-        // 粘贴来的路径可能是 `~/...` 或相对路径：展开后再判目录，别拿字符串直接登记
-        const target = resolve(raw.replace(/^~(?=$|\/)/, homedir()))
-        const invalid = directoryError(target)
-        if (invalid !== undefined) {
-          writeJson(res, 400, { error: invalid })
-          return
-        }
-        // 与 note() 同一套键归一化：命中已索引祖先时登记的是根，返回的也必须是它——
-        // 否则前端拿子目录去选中，会选中一个不在列表里的路径。
-        const key = resolveIndexedRoot(target) ?? target
-        projects.note(key, '手动添加')
-        // 显式动作立即落盘：防抖窗口（SAVE_DEBOUNCE_MS）里崩溃不该把刚加的项目弄丢
-        projects.flush()
-        writeJson(res, 200, { ok: true, path: key, projects: projects.list() })
       },
     },
     {
@@ -4882,6 +4859,28 @@ const plugin = definePlugin<Config>({
      * 里为什么不用 ~/.dsh/sessions 的内部格式）。
      */
     const projectRegistry = createProjectRegistry()
+    /*
+     * 宿主「工作区」（侧栏那一列）优先并入项目列表：那些目录是用户**已经加过**的，
+     * 再让他到 codegraph 里选一次纯属重复劳动。服务是内存缓存（`list()` 同步返回），
+     * 所以路由每次打开时重新同步一次即可——新加的工作区不用重启。
+     */
+    let workspacePaths = (): string[] => []
+    const syncWorkspaces = (): void => {
+      for (const path of workspacePaths()) projectRegistry.note(path, '宿主工作区')
+    }
+    ctx.inject(['workspaceRegistry'], (wsCtx: Context) => {
+      try {
+        const registry = (wsCtx as unknown as { workspaceRegistry?: { list?: () => unknown[] } }).workspaceRegistry
+        workspacePaths = () => (registry?.list?.() ?? [])
+          .map((workspace) => (workspace as { path?: unknown } | undefined)?.path)
+          .filter((path): path is string => typeof path === 'string' && path.trim() !== '')
+        syncWorkspaces()
+      } catch (error) {
+        // 服务形状随版本可能变：拿不到就少几个候选，不影响其余功能
+        console.warn('[dsh-codegraph] 读取宿主工作区失败（项目列表仍会随会话增长）：'
+          + (error instanceof Error ? error.message : String(error)))
+      }
+    })
     ctx.inject(['sessions'], (sessionCtx: Context) => {
       try {
         const sessions = (sessionCtx as unknown as { sessions?: { list?: () => unknown[] } }).sessions
@@ -5724,7 +5723,7 @@ const plugin = definePlugin<Config>({
     const routes = makeRoutes(ctx, cli, config?.defaultPath?.trim() || process.cwd(), {
       get: () => ({ available: cliProbeState.available, error: cliProbeState.error, at: cliProbeState.at }),
       reprobe: () => runProbe(true),
-    }, getRuntime, () => metricsCollector.access, projectRegistry, () => {
+    }, getRuntime, () => metricsCollector.access, projectRegistry, syncWorkspaces, () => {
       const rt = runtimeRef
       return { mounter: rt?.mounter, decision: rt?.scopeDecision }
     }, () => patchPath(ctx), (path) => generateProjectSummary(path, {

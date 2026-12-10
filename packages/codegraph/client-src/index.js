@@ -273,12 +273,6 @@ window.__ModuleLoader__.load({
       // —— PS1「项目汇总」：左栏项目名单 + 右栏六页签 ——
       'summary.title': '项目汇总',
       'summary.search': '搜索项目',
-      'summary.addProject': '添加项目',
-      'summary.addProjectHint': '粘贴项目目录路径（支持 ~/）',
-      'summary.addProjectConfirm': '添加',
-      'summary.addProjectCancel': '取消',
-      'summary.adding': '添加中…',
-      'summary.addProjectFailed': '添加失败：{error}',
       'summary.empty': '还没有登记任何项目。在任意项目里用过 codegraph 之后，它会自动出现在这里。',
       'summary.loading': '正在读取项目列表…',
       'summary.loadFailed': '读取项目列表失败：{error}',
@@ -716,12 +710,6 @@ window.__ModuleLoader__.load({
       // —— PS1 "Project summary": project rail + six tabs ——
       'summary.title': 'Projects',
       'summary.search': 'Search projects',
-      'summary.addProject': 'Add project',
-      'summary.addProjectHint': 'Paste a project directory path (~/ works)',
-      'summary.addProjectConfirm': 'Add',
-      'summary.addProjectCancel': 'Cancel',
-      'summary.adding': 'Adding…',
-      'summary.addProjectFailed': 'Add failed: {error}',
       'summary.empty': 'No projects registered yet. Any project that has used codegraph shows up here automatically.',
       'summary.loading': 'Reading the project list…',
       'summary.loadFailed': 'Could not read the project list: {error}',
@@ -1226,14 +1214,6 @@ window.__ModuleLoader__.load({
       // 搜索框走宿主输入档：显式 height + token 圆角（否则与同排控件上下沿差 2px）。
       '.cgs_search{width:100%;height:30px;box-sizing:border-box;padding:0 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
       '.cgs_search:focus{border-color:var(--dsw-alias-state-business-primary)}',
-      '.cgs_searchRow{display:flex;align-items:center;gap:6px}',
-      '.cgs_searchRow .cgs_search{flex:1;min-width:0}',
-      // 与宿主侧栏「工作区」头那三个小图标同形：幽灵按钮、20px、三级文字色
-      '.cgs_iconBtn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:var(--dsw-radius-xs);cursor:pointer}',
-      '.cgs_iconBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}',
-      '.cgs_addRow{display:flex;flex-direction:column;gap:6px;margin-top:6px}',
-      '.cgs_addActions{display:flex;align-items:center;gap:6px}',
-      '.cgs_addError{font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary)}',
       '.cgs_list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:2px;padding-right:2px}',
       // 列表项：圆角升到 md（与卡片同档）。选中态不再画一圈蓝框——那看起来像焦点环，
       // 而「选中」是位置状态；改成底色 + 左侧 2px 强调条（内投影），层级一眼可辨。
@@ -5412,12 +5392,6 @@ window.__ModuleLoader__.load({
       const [listState, setListState] = React.useState({ kind: 'loading' })
       const [selectedPath, setSelectedPath] = React.useState('')
       const [query, setQuery] = React.useState('')
-      // 左栏「添加项目」：展开态 / 输入框 / 提交中 / 错误文案。
-      // 候选原本只能被动登记，这里让用户能把一个没开过会话的目录显式加进来。
-      const [addOpen, setAddOpen] = React.useState(false)
-      const [addPath, setAddPath] = React.useState('')
-      const [addingProject, setAddingProject] = React.useState(false)
-      const [addError, setAddError] = React.useState('')
       // 标题右侧「显示/全部」面板是否展开（浮层，不参与布局）。
       const [showVisibility, setShowVisibility] = React.useState(false)
       const visibilityChipRef = React.useRef(null)
@@ -5808,33 +5782,6 @@ window.__ModuleLoader__.load({
           body: JSON.stringify({ path: String(entry.path ?? ''), hidden: false }),
         }).catch(() => undefined))).then(() => loadList())
       }
-      /**
-       * 左栏「添加项目」：显式登记一个目录。
-       *
-       * 为什么需要：候选原本只能被动登记（默认项目 / 活动会话 / 生效路径），
-       * 想加一个没开过会话的目录，只能离开面板去改设置或新开一个会话。
-       * 成功后直接选中它——用户刚加的目录就是他接下来想看的那个。
-       */
-      const addProject = () => {
-        const target = addPath.trim()
-        if (target === '' || addingProject) return
-        setAddingProject(true)
-        setAddError('')
-        api('/api/dsh-codegraph/summary/add', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ path: target }),
-        })
-          .then((data) => {
-            setAddOpen(false)
-            setAddPath('')
-            setShowSettings(false)
-            if (typeof data.path === 'string' && data.path !== '') setSelectedPath(data.path)
-            loadList()
-          })
-          .catch((error) => setAddError(t('summary.addProjectFailed', { error: summaryErrorText(error) })))
-          .finally(() => setAddingProject(false))
-      }
       const keyword = query.trim().toLowerCase()
       // 左栏只列未隐藏的项目；全局设置页用的 state.projects 才是完整列表（那里要能勾回来）。
       const visible = (keyword === ''
@@ -5952,90 +5899,14 @@ window.__ModuleLoader__.load({
                     : null,
                 ],
               }),
-              jsxs('div', {
-                className: 'cgs_searchRow',
-                children: [
-                  jsx('input', {
-                    className: 'cgs_search',
-                    type: 'search',
-                    value: query,
-                    placeholder: t('summary.search'),
-                    'aria-label': t('summary.search'),
-                    onChange: (event) => setQuery(event.target.value),
-                  }),
-                  // 「添加项目」收成一个 ＋ 图标：通栏按钮在列表上方等于第二个输入框
-                  jsx('button', {
-                    type: 'button',
-                    className: 'cgs_iconBtn',
-                    title: t('summary.addProject'),
-                    'aria-label': t('summary.addProject'),
-                    'aria-expanded': addOpen,
-                    onClick: () => {
-                      setAddOpen(true)
-                      setAddError('')
-                    },
-                    children: jsx('svg', {
-                      width: 14,
-                      height: 14,
-                      viewBox: '0 0 24 24',
-                      fill: 'none',
-                      stroke: 'currentColor',
-                      strokeWidth: 1.8,
-                      strokeLinecap: 'round',
-                      strokeLinejoin: 'round',
-                      'aria-hidden': 'true',
-                      children: jsx('path', { d: 'M12 5v14M5 12h14' }),
-                    }),
-                  }),
-                ],
+              jsx('input', {
+                className: 'cgs_search',
+                type: 'search',
+                value: query,
+                placeholder: t('summary.search'),
+                'aria-label': t('summary.search'),
+                onChange: (event) => setQuery(event.target.value),
               }),
-              addOpen
-                ? jsxs('div', {
-                  className: 'cgs_addRow',
-                  children: [
-                    jsx('input', {
-                      className: 'cgs_search',
-                      type: 'text',
-                      value: addPath,
-                      placeholder: t('summary.addProjectHint'),
-                      'aria-label': t('summary.addProjectHint'),
-                      autoFocus: true,
-                      onChange: (event) => setAddPath(event.target.value),
-                      onKeyDown: (event) => {
-                        if (event.key === 'Enter') addProject()
-                        if (event.key === 'Escape') {
-                          setAddOpen(false)
-                          setAddPath('')
-                          setAddError('')
-                        }
-                      },
-                    }),
-                    jsxs('div', {
-                      className: 'cgs_addActions',
-                      children: [
-                        jsx('button', {
-                          type: 'button',
-                          className: 'cgs_btn',
-                          disabled: addingProject || addPath.trim() === '',
-                          onClick: addProject,
-                          children: addingProject ? t('summary.adding') : t('summary.addProjectConfirm'),
-                        }),
-                        jsx('button', {
-                          type: 'button',
-                          className: 'cgs_footBtn',
-                          onClick: () => {
-                            setAddOpen(false)
-                            setAddPath('')
-                            setAddError('')
-                          },
-                          children: t('summary.addProjectCancel'),
-                        }),
-                      ],
-                    }),
-                    addError === '' ? null : jsx('div', { className: 'cgs_addError', children: addError }),
-                  ],
-                })
-                : null,
               listState.kind === 'loading'
                 ? jsx('div', { className: 'cgs_empty', children: t('summary.loading') })
                 : null,
