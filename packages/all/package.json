@@ -1,6 +1,6 @@
 {
   "name": "@hyzyn/dsh-all",
-  "version": "0.1.93",
+  "version": "0.1.94",
   "description": "dsh-plugin-kit 聚合安装包：一条 bundle patch 挂载仓库内全部插件（cordis.patch.yml 与 dependencies 由 scripts/aggregate.mjs 自动生成，勿手改）。",
   "keywords": [
     "dsh",
@@ -41,7 +41,7 @@
     }
   },
   "dependencies": {
-    "@hyzyn/dsh-codegraph": "0.7.0",
+    "@hyzyn/dsh-codegraph": "0.8.0",
     "@hyzyn/dsh-docker": "0.18.0",
     "@hyzyn/dsh-env": "0.3.20",
     "@hyzyn/dsh-kit-settings": "0.2.11",
