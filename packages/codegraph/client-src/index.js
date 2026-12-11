@@ -378,6 +378,8 @@ window.__ModuleLoader__.load({
       'summary.sub.deviceComm': '设备通讯',
       'summary.sub.serverComm': '服务器通讯',
       'summary.sub.mqttComm': 'MQTT 接入',
+      'summary.sub.mq': 'MQ 消息',
+      'summary.sub.timer': '定时任务',
       // —— 构成页 ——
       'summary.composition.kinds': '符号类型',
       'summary.composition.hot': '定义最多的文件',
@@ -816,6 +818,8 @@ window.__ModuleLoader__.load({
       'summary.sub.deviceComm': 'Device comms',
       'summary.sub.serverComm': 'Server comms',
       'summary.sub.mqttComm': 'MQTT intake',
+      'summary.sub.mq': 'MQ messages',
+      'summary.sub.timer': 'Scheduled jobs',
       // —— Composition tab ——
       'summary.composition.kinds': 'Symbol kinds',
       'summary.composition.hot': 'Files with the most definitions',
@@ -1204,7 +1208,11 @@ window.__ModuleLoader__.load({
       // 展开的可见性面板：**浮层**（绝对定位，盖在搜索框与名单上），展开/收起都不改布局。
       // 高层级表面按官方 elevation 规范写：border:0 + elevation-panel（中性描边不许与投影配对，
       // 判据是 client-lint 检查八）。
-      '.cgs_visPanel{position:absolute;top:calc(100% + 6px);right:0;left:0;z-index:30;display:flex;flex-direction:column;gap:2px;max-height:320px;overflow:hidden;padding:6px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:0;border-radius:var(--dsw-radius-md);box-shadow:var(--dsw-elevation-panel)}',
+      '.cgs_visPanel{position:absolute;top:calc(100% + 6px);right:0;left:0;z-index:30;display:flex;flex-direction:column;gap:6px;max-height:340px;overflow:hidden;padding:8px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:0;border-radius:var(--dsw-radius-md);box-shadow:var(--dsw-elevation-panel)}',
+      // 面板内搜索按宿主 md 输入档（36px / 14px 字），不再借左栏的 30px 小搜索框——
+      // 用户实测指出「怎么这么小」。底色比面板浅一层，看得出是个能输入的框。
+      '.cgs_visSearch{flex:none;width:100%;height:36px;box-sizing:border-box;padding:0 12px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);outline:0;font-family:inherit}',
+      '.cgs_visSearch:focus{border-color:var(--dsw-alias-state-business-primary)}',
       // 搜索框固定在面板顶部，只有列表滚动：50 个项目时滚起来还能改关键词
       '.cgs_visList{display:flex;flex-direction:column;gap:2px;min-height:0;overflow-y:auto}',
       '.cgs_visEmpty{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);padding:6px 2px}',
@@ -5473,7 +5481,9 @@ window.__ModuleLoader__.load({
       }, [])
 
       const loadList = React.useCallback(() => {
-        setListState({ kind: 'loading' })
+        // 刷新时别先卸成 loading：可见性面板挂在 ready 上，卸掉重挂滚动位置就归零了
+        // （勾选完「抖动滚回顶部」实测）。已有数据就留着原样，只补第一次加载的 loading。
+        setListState((prev) => (prev.kind === 'ready' ? prev : { kind: 'loading' }))
         api('/api/dsh-codegraph/summary/list')
           .then((data) => setListState({
             kind: 'ready',
@@ -5567,9 +5577,16 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ path, hidden }),
         })
-          .then(() => {
+          .then((data) => {
             if (hidden === true && selectedPath === path) setSelectedPath('')
-            loadList()
+            // 接口已回整张名单，直接用它：不再二次拉取，也就没有「loading → 重挂 → 滚动归零」那一下抖动
+            if (Array.isArray(data.projects)) {
+              setListState((prev) => (prev.kind === 'ready'
+                ? { kind: 'ready', projects: data.projects, effectivePath: prev.effectivePath }
+                : { kind: 'ready', projects: data.projects, effectivePath: '' }))
+            } else {
+              loadList()
+            }
             if (showSettings) loadGlobal()
           })
           .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
@@ -5888,7 +5905,7 @@ window.__ModuleLoader__.load({
                           ],
                         }),
                         jsx('input', {
-                          className: 'cgs_search',
+                          className: 'cgs_visSearch',
                           type: 'search',
                           value: visQuery,
                           placeholder: t('summary.search'),

@@ -449,7 +449,7 @@ const FEATURE_SPEC = {
     { group: 'model', re: /(^|\/)[A-Z][A-Za-z0-9]*(Vo|VO|Dto|DTO|DO|PO|BO|Pojo)\.java$/ },
     { group: 'business', re: /(^|\/)[A-Z][A-Za-z0-9]*(Service|ServiceImpl|Manager|Biz)\.java$/ },
     { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store|Entity)\.java$/ },
-    { group: 'task', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
+    { group: 'task', sub: 'timer', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
     // 第三段：**分层目录**（角色）
     { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
     { group: 'storage', re: /(^|\/)(dao|mapper|repository|entity|entities|domain)\//i },
@@ -460,8 +460,28 @@ const FEATURE_SPEC = {
      * 889 个文件住在 service/ 下，卡片上的「数据存储」87% 其实是业务代码。
      */
     { group: 'model', re: /(^|\/)(vo|dto|model|models|po|bo|object|record|enums?)\//i },
+    /*
+     * 配置类是**弱后缀**，只能排在分层目录之后。一份真实 Java 工程（3809 个索引文件）
+     * 里 `*Config` 有 16 个其实是业务模型（`model/TrainPlanExamConfig`、
+     * `object/AutoTaskConfig`）——放进角色段会把它们从「数据模型」抢进配置。
+     * 排在 model/ 之后：模型仍是模型；`service/config/*`（旧规则被 service/ 抢成业务）
+     * 与 `consumer/ConsumerConfig`（截图里混进「后台任务」的那个）归配置。
+     */
+    { group: 'config', re: /(^|\/)[A-Z][A-Za-z0-9]*(Config|Configuration|Properties)\.java$/ },
     { group: 'business', re: /(^|\/)(service|services|biz|impl|manager|logic)\//i },
-    { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers|consumer|consumers|producer|producers|mq|queue)\//i },
+    /*
+     * 「后台任务」一个桶里其实混着三种东西：定时作业（时间驱动）、MQ 消费（事件驱动）、
+     * MQ 发送（常在请求线程里被业务同步调用）。合在一起时卡片只有一句「后台任务」，
+     * 用户看不出「有哪些定时作业」和「消费 / 发送哪些消息」——真机截图里 14 个文件
+     * （consumer / timer / producer / task）全挤在一页，用户当场问「消费算后台任务吗」。
+     * 拆成 mq / timer 两个子功能：分组键与图标不动，只多一层下钻。
+     *
+     * **`listener/` 不收**：真实工程里 `common/<模块>/listener/` 全是 Flowable 流程事件监听
+     * （`FlowFinishedListener` 之类），不是 MQ 消费者——按目录收进来等于把流程引擎的
+     * 监听器全标成「MQ 消息」（一份真实工程实测 23 个）。MQ 监听器照旧按 consumer/ 目录认。
+     */
+    { group: 'task', sub: 'mq', re: /(^|\/)(consumer|consumers|producer|producers|mq|queue)\//i },
+    { group: 'task', sub: 'timer', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers)\//i },
     // 横切件（拦截器 / 过滤器 / 切面 / 处理器）：按 Spring 的分层归中间件
     { group: 'middleware', re: /(^|\/)(interceptor|interceptors|filter|filters|aspect|aop|handler|handlers|processor|processors)\//i },
     { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants|helper|helpers)\//i },

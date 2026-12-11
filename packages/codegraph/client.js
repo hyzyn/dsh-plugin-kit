@@ -472,7 +472,7 @@ window.__ModuleLoader__.load({
         { group: 'model', re: /(^|\/)[A-Z][A-Za-z0-9]*(Vo|VO|Dto|DTO|DO|PO|BO|Pojo)\.java$/ },
         { group: 'business', re: /(^|\/)[A-Z][A-Za-z0-9]*(Service|ServiceImpl|Manager|Biz)\.java$/ },
         { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store|Entity)\.java$/ },
-        { group: 'task', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
+        { group: 'task', sub: 'timer', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
         // 第三段：**分层目录**（角色）
         { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
         { group: 'storage', re: /(^|\/)(dao|mapper|repository|entity|entities|domain)\//i },
@@ -483,8 +483,28 @@ window.__ModuleLoader__.load({
          * 889 个文件住在 service/ 下，卡片上的「数据存储」87% 其实是业务代码。
          */
         { group: 'model', re: /(^|\/)(vo|dto|model|models|po|bo|object|record|enums?)\//i },
+        /*
+         * 配置类是**弱后缀**，只能排在分层目录之后。一份真实 Java 工程（3809 个索引文件）
+         * 里 `*Config` 有 16 个其实是业务模型（`model/TrainPlanExamConfig`、
+         * `object/AutoTaskConfig`）——放进角色段会把它们从「数据模型」抢进配置。
+         * 排在 model/ 之后：模型仍是模型；`service/config/*`（旧规则被 service/ 抢成业务）
+         * 与 `consumer/ConsumerConfig`（截图里混进「后台任务」的那个）归配置。
+         */
+        { group: 'config', re: /(^|\/)[A-Z][A-Za-z0-9]*(Config|Configuration|Properties)\.java$/ },
         { group: 'business', re: /(^|\/)(service|services|biz|impl|manager|logic)\//i },
-        { group: 'task', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers|consumer|consumers|producer|producers|mq|queue)\//i },
+        /*
+         * 「后台任务」一个桶里其实混着三种东西：定时作业（时间驱动）、MQ 消费（事件驱动）、
+         * MQ 发送（常在请求线程里被业务同步调用）。合在一起时卡片只有一句「后台任务」，
+         * 用户看不出「有哪些定时作业」和「消费 / 发送哪些消息」——真机截图里 14 个文件
+         * （consumer / timer / producer / task）全挤在一页，用户当场问「消费算后台任务吗」。
+         * 拆成 mq / timer 两个子功能：分组键与图标不动，只多一层下钻。
+         *
+         * **`listener/` 不收**：真实工程里 `common/<模块>/listener/` 全是 Flowable 流程事件监听
+         * （`FlowFinishedListener` 之类），不是 MQ 消费者——按目录收进来等于把流程引擎的
+         * 监听器全标成「MQ 消息」（一份真实工程实测 23 个）。MQ 监听器照旧按 consumer/ 目录认。
+         */
+        { group: 'task', sub: 'mq', re: /(^|\/)(consumer|consumers|producer|producers|mq|queue)\//i },
+        { group: 'task', sub: 'timer', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers)\//i },
         // 横切件（拦截器 / 过滤器 / 切面 / 处理器）：按 Spring 的分层归中间件
         { group: 'middleware', re: /(^|\/)(interceptor|interceptors|filter|filters|aspect|aop|handler|handlers|processor|processors)\//i },
         { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants|helper|helpers)\//i },
@@ -996,6 +1016,8 @@ window.__ModuleLoader__.load({
       'summary.sub.deviceComm': '设备通讯',
       'summary.sub.serverComm': '服务器通讯',
       'summary.sub.mqttComm': 'MQTT 接入',
+      'summary.sub.mq': 'MQ 消息',
+      'summary.sub.timer': '定时任务',
       // —— 构成页 ——
       'summary.composition.kinds': '符号类型',
       'summary.composition.hot': '定义最多的文件',
@@ -1434,6 +1456,8 @@ window.__ModuleLoader__.load({
       'summary.sub.deviceComm': 'Device comms',
       'summary.sub.serverComm': 'Server comms',
       'summary.sub.mqttComm': 'MQTT intake',
+      'summary.sub.mq': 'MQ messages',
+      'summary.sub.timer': 'Scheduled jobs',
       // —— Composition tab ——
       'summary.composition.kinds': 'Symbol kinds',
       'summary.composition.hot': 'Files with the most definitions',
@@ -1822,7 +1846,11 @@ window.__ModuleLoader__.load({
       // 展开的可见性面板：**浮层**（绝对定位，盖在搜索框与名单上），展开/收起都不改布局。
       // 高层级表面按官方 elevation 规范写：border:0 + elevation-panel（中性描边不许与投影配对，
       // 判据是 client-lint 检查八）。
-      '.cgs_visPanel{position:absolute;top:calc(100% + 6px);right:0;left:0;z-index:30;display:flex;flex-direction:column;gap:2px;max-height:320px;overflow:hidden;padding:6px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:0;border-radius:var(--dsw-radius-md);box-shadow:var(--dsw-elevation-panel)}',
+      '.cgs_visPanel{position:absolute;top:calc(100% + 6px);right:0;left:0;z-index:30;display:flex;flex-direction:column;gap:6px;max-height:340px;overflow:hidden;padding:8px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:0;border-radius:var(--dsw-radius-md);box-shadow:var(--dsw-elevation-panel)}',
+      // 面板内搜索按宿主 md 输入档（36px / 14px 字），不再借左栏的 30px 小搜索框——
+      // 用户实测指出「怎么这么小」。底色比面板浅一层，看得出是个能输入的框。
+      '.cgs_visSearch{flex:none;width:100%;height:36px;box-sizing:border-box;padding:0 12px;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);outline:0;font-family:inherit}',
+      '.cgs_visSearch:focus{border-color:var(--dsw-alias-state-business-primary)}',
       // 搜索框固定在面板顶部，只有列表滚动：50 个项目时滚起来还能改关键词
       '.cgs_visList{display:flex;flex-direction:column;gap:2px;min-height:0;overflow-y:auto}',
       '.cgs_visEmpty{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);padding:6px 2px}',
@@ -6091,7 +6119,9 @@ window.__ModuleLoader__.load({
       }, [])
 
       const loadList = React.useCallback(() => {
-        setListState({ kind: 'loading' })
+        // 刷新时别先卸成 loading：可见性面板挂在 ready 上，卸掉重挂滚动位置就归零了
+        // （勾选完「抖动滚回顶部」实测）。已有数据就留着原样，只补第一次加载的 loading。
+        setListState((prev) => (prev.kind === 'ready' ? prev : { kind: 'loading' }))
         api('/api/dsh-codegraph/summary/list')
           .then((data) => setListState({
             kind: 'ready',
@@ -6185,9 +6215,16 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ path, hidden }),
         })
-          .then(() => {
+          .then((data) => {
             if (hidden === true && selectedPath === path) setSelectedPath('')
-            loadList()
+            // 接口已回整张名单，直接用它：不再二次拉取，也就没有「loading → 重挂 → 滚动归零」那一下抖动
+            if (Array.isArray(data.projects)) {
+              setListState((prev) => (prev.kind === 'ready'
+                ? { kind: 'ready', projects: data.projects, effectivePath: prev.effectivePath }
+                : { kind: 'ready', projects: data.projects, effectivePath: '' }))
+            } else {
+              loadList()
+            }
             if (showSettings) loadGlobal()
           })
           .catch((error) => setMessage({ ok: false, text: t('summary.saveFailed', { error: summaryErrorText(error) }) }))
@@ -6506,7 +6543,7 @@ window.__ModuleLoader__.load({
                           ],
                         }),
                         jsx('input', {
-                          className: 'cgs_search',
+                          className: 'cgs_visSearch',
                           type: 'search',
                           value: visQuery,
                           placeholder: t('summary.search'),

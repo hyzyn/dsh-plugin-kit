@@ -134,6 +134,23 @@
 
 **落点**：`client-src/pure.js`（`moduleKindEvidence` / `FEATURE_SPEC.server` / `FEATURE_SPEC.web` / `sideKindOf` / `buildFunctionTree`）、`client-src/index.js`（`moduleHintText`、卡片 `title`、i18n 四键、`web` 图标）、`test/client-pure.test.ts`、README 中英两份。
 
+### 后台任务拆子功能：MQ 消息 / 定时任务 ✅
+
+**问题**：`FEATURE_SPEC.server` 把 `consumer / producer / mq / queue / timer / task` 全塞进 `task` 一个组，只靠目录命中、没有子功能。真机截图上「全部模块 → 服务端 → 后台任务」14 个文件挤一页，consumer 4 / timer 7 / producer 2 / task 1 混在一起，用户当场问「MQ 消费代码被识别为后台任务是否合理」。归类的三个问题：①定时（时间驱动）、MQ 消费（事件驱动）、MQ 发送（常在请求线程里被业务同步调用）是三种角色；②`producer/sender` 说成「后台任务」最勉强；③目录驱动把 `consumer/ConsumerConfig.java` 这种配置类也吸进任务桶。
+
+**做法**：分组键与图标不动，在 `task` 下加**两个子功能**——`sub: 'mq'`（`consumer|consumers|producer|producers|mq|queue`）与 `sub: 'timer'`（`task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers`，类名兜底 `*Job|*Task|*Scheduler` 同属 timer）。卡片提示行变成「MQ 消息 8 · 定时任务 12」，点进去才是文件清单。另补一条配置判据 `*Config|*Configuration|*Properties → config`，但**排在 `model/` 之后、`business/` 之前**——见下面的真机回修。
+
+**真机回修（两处都被真实数据当场打进）**：
+
+1. **`listener/` 不能收进 mq**。第一版把 `listener|listeners` 也当成消息侧，在一份真实 Java 工程上次性把 `common/<模块>/listener/` 的 **23 个 Flowable 流程事件监听器**（`FlowFinishedListener` / `FlowTaskRejectBackListener` …）从「公共与配置」挪进「MQ 消息」——那不是 MQ。删掉该词，MQ 监听器照旧靠 `consumer/` 目录认。
+2. **`*Config` 是弱后缀，不能进类名角色段**。第一版把配置规则放在角色段，同一份索引里 **16 个业务模型**（`service/model/TrainPlanExamConfig`、`common/flow/object/AutoTaskConfig` 等，全是 `@TableName` 实体/业务对象）被从「数据模型」抢进配置。改成排在 `model/object` 目录规则之后：模型仍是模型，`service/config/*`（旧规则被 `service/` 抢成业务）与 `consumer/ConsumerConfig` 归配置。
+
+**门槛（一份真实 Java 工程，3809 个索引文件 / 3266 个业务文件）**：只有 4 个组变化——business 593→588、config 212→220、task 18→17、other 41→39；**model 组一个不动**（16 个 `*Config` 仍在模型里）。「后台任务」21→20，拆成 mq 8（application 7 + application-consumer 1）与 timer 12（application 10 + common 2）。
+
+**用例（新增 2 条）**：`client-pure.test.ts`——「后台任务分 MQ 消息与定时任务两个子功能」（消费/发送/队列 vs timer/task/schedule，分组键仍是 `task`，`listener/` 明确不被当成 mq）、「*Config / *Properties 排在分层目录之后」（`consumer/ConsumerConfig` 归配置，`model/`、`object/`、`cache/` 下的 `*Config` 反向用例，`*ConfigService` 仍归业务）。
+
+**落点**：`client-src/pure.js`（`FEATURE_SPEC.server` 的 task 两条子功能规则与配置规则）、`client-src/index.js`（`summary.sub.mq` / `summary.sub.timer` 中英四键）、`test/client-pure.test.ts`。
+
 ### 项目列表并入宿主工作区 ✅
 
 **问题**：左栏候选只能**被动**登记（默认项目 / 活动会话 / 生效路径 / 查过状态的 cwd）。而宿主侧栏的「工作区」里躺着用户**已经加过**的目录——同一个目录要在两个地方各加一次（先加工作区，再到 codegraph 选目录），用户原话「又要加工作区，又要加 codegraph 目录，多麻烦」。中间试过两版手动入口（粘贴路径、面板内目录浏览），都被否掉：浏览主机目录本身就是多余的。

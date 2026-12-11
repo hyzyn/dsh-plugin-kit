@@ -866,6 +866,42 @@ describe('功能树：服务端功能域归属', () => {
     expect(groupOf('a/sms/SmsSender.java')).toBe('comm')
   })
 
+  /*
+   * 「后台任务」曾经是个大杂烩：consumer / producer / timer / task 四种目录同一个桶。
+   * 真机上 14 个文件挤一页、用户直接问「MQ 消费算后台任务吗」。这里钉两件事：
+   * ①消息与定时分成两个子功能（分组键仍是 task，卡片多一层下钻）；
+   * ②`*Config` 按角色归配置，不被 task 目录吸进去。
+   */
+  it('后台任务分「MQ 消息」与「定时任务」两个子功能', () => {
+    const ruleOf = (path: string) => featureRuleOf('server', path)
+    // 消息侧：消费 / 发送 / 队列目录
+    expect(ruleOf('a/consumer/OrderConsumer.java')).toMatchObject({ group: 'task', sub: 'mq' })
+    expect(ruleOf('a/producer/ScoreMessageSender.java')).toMatchObject({ group: 'task', sub: 'mq' })
+    expect(ruleOf('app/src/main/java/com/x/mq/MqProducer.java')).toMatchObject({ group: 'task', sub: 'mq' })
+    // listener/ 不收：真实工程里那是流程引擎的事件监听器，不是 MQ（一份真实工程 23 个）
+    expect(ruleOf('common/flow/src/main/java/com/x/listener/FlowFinishedListener.java')?.group).not.toBe('task')
+    // 定时侧：timer / task / schedule 目录，以及类名兜底
+    expect(ruleOf('a/timer/ScoreReleaseTimer.java')).toMatchObject({ group: 'task', sub: 'timer' })
+    expect(ruleOf('a/task/ScheduleTask.java')).toMatchObject({ group: 'task', sub: 'timer' })
+    expect(ruleOf('a/scheduler/JobRunner.java')).toMatchObject({ group: 'task', sub: 'timer' })
+    expect(ruleOf('app/src/main/java/com/x/SyncJob.java')).toMatchObject({ group: 'task', sub: 'timer' })
+    // 分组键没变：卡片名还是「后台任务」
+    expect(groupOf('a/consumer/OrderConsumer.java')).toBe('task')
+    expect(groupOf('a/timer/ScoreReleaseTimer.java')).toBe('task')
+  })
+
+  it('*Config / *Properties 排在分层目录之后：配置归配置，业务模型仍归模型', () => {
+    expect(groupOf('app/src/main/java/com/x/consumer/ConsumerConfig.java')).toBe('config')
+    expect(groupOf('app/src/main/java/com/x/outbound/MoanOpenApiProperties.java')).toBe('config')
+    expect(groupOf('app/src/main/java/com/x/service/config/ApplicationConfig.java')).toBe('config')
+    // 真实回归（某 Java 工程 16 个）：model/ 与 object/ 下的 *Config 是业务模型，不能被配置规则抢走
+    expect(groupOf('app/src/main/java/com/x/service/model/TrainPlanExamConfig.java')).toBe('model')
+    expect(groupOf('common/flow/src/main/java/com/x/object/AutoTaskConfig.java')).toBe('model')
+    // 缓存目录仍归存储；*ConfigService 是业务逻辑
+    expect(groupOf('common/redis/src/main/java/com/x/cache/CacheConfig.java')).toBe('storage')
+    expect(groupOf('app/src/main/java/com/x/config/OrderConfigService.java')).toBe('business')
+  })
+
   it('入口类住在 service/ 下也还是入口（被业务规则抢走就少一个）', () => {
     expect(groupOf('app/src/main/java/com/x/service/DemoApplication.java')).toBe('entry')
   })
