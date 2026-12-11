@@ -283,6 +283,7 @@ window.__ModuleLoader__.load({
       'summary.visibilityToggle': '已显示 {shown} / 共 {total}，点击选择要显示的项目',
       'summary.visibilityPanelHint': '取消勾选即隐藏',
       'summary.showAll': '全部显示',
+      'summary.visibilityEmpty': '没有匹配的项目',
       'summary.tabOverview': '概览',
       'summary.tabStructure': '结构',
       'summary.tabFeatures': '功能',
@@ -720,6 +721,7 @@ window.__ModuleLoader__.load({
       'summary.visibilityToggle': 'Showing {shown} of {total}; click to choose',
       'summary.visibilityPanelHint': 'Uncheck to hide',
       'summary.showAll': 'Show all',
+      'summary.visibilityEmpty': 'No matching projects',
       'summary.tabOverview': 'Overview',
       'summary.tabStructure': 'Structure',
       'summary.tabFeatures': 'Features',
@@ -1202,7 +1204,10 @@ window.__ModuleLoader__.load({
       // 展开的可见性面板：**浮层**（绝对定位，盖在搜索框与名单上），展开/收起都不改布局。
       // 高层级表面按官方 elevation 规范写：border:0 + elevation-panel（中性描边不许与投影配对，
       // 判据是 client-lint 检查八）。
-      '.cgs_visPanel{position:absolute;top:calc(100% + 6px);right:0;left:0;z-index:30;display:flex;flex-direction:column;gap:2px;max-height:320px;overflow-y:auto;padding:6px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:0;border-radius:var(--dsw-radius-md);box-shadow:var(--dsw-elevation-panel)}',
+      '.cgs_visPanel{position:absolute;top:calc(100% + 6px);right:0;left:0;z-index:30;display:flex;flex-direction:column;gap:2px;max-height:320px;overflow:hidden;padding:6px;box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:0;border-radius:var(--dsw-radius-md);box-shadow:var(--dsw-elevation-panel)}',
+      // 搜索框固定在面板顶部，只有列表滚动：50 个项目时滚起来还能改关键词
+      '.cgs_visList{display:flex;flex-direction:column;gap:2px;min-height:0;overflow-y:auto}',
+      '.cgs_visEmpty{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);padding:6px 2px}',
       '.cgs_visRow{display:flex;align-items:flex-start;gap:8px;padding:5px 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;min-width:0}',
       '.cgs_visRow:hover{background:var(--dsw-alias-interactive-bg-hover)}',
       '.cgs_visText{display:flex;flex-direction:column;gap:1px;min-width:0}',
@@ -5394,6 +5399,8 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('')
       // 标题右侧「显示/全部」面板是否展开（浮层，不参与布局）。
       const [showVisibility, setShowVisibility] = React.useState(false)
+      // 可见性面板里的搜索词：50 个项目逐个勾太费眼，按名字/路径过一遍再勾。
+      const [visQuery, setVisQuery] = React.useState('')
       const visibilityChipRef = React.useRef(null)
       const visibilityPanelRef = React.useRef(null)
       // 点面板外面就收起（作用域判定写在同一处理器里——client-lint 检查三的口径）。
@@ -5789,6 +5796,12 @@ window.__ModuleLoader__.load({
         : projects.filter((entry) => String(entry.name ?? '').toLowerCase().includes(keyword)
           || String(entry.path ?? '').toLowerCase().includes(keyword))
       ).filter((entry) => entry.hidden !== true)
+      // 可见性面板的过滤：与左栏搜索同一口径（名字或路径包含），空串就全量。
+      const visKeyword = visQuery.trim().toLowerCase()
+      const visMatches = visKeyword === ''
+        ? projects
+        : projects.filter((entry) => String(entry.name ?? '').toLowerCase().includes(visKeyword)
+          || String(entry.path ?? '').toLowerCase().includes(visKeyword))
       const selected = projects.find((entry) => entry.path === selectedPath)
       /*
        * 选中的项目要不要「初始化」：判据与卡片、与维护页是**同一个**——
@@ -5828,7 +5841,10 @@ window.__ModuleLoader__.load({
                             shown: fmtNum(visible.length),
                             total: fmtNum(projects.length),
                           }),
-                          onClick: () => setShowVisibility((value) => !value),
+                          onClick: () => {
+                            setShowVisibility((value) => !value)
+                            setVisQuery('')
+                          },
                           children: [
                             jsx('span', { children: fmtNum(visible.length) + '/' + fmtNum(projects.length) }),
                             jsx('span', {
@@ -5871,8 +5887,21 @@ window.__ModuleLoader__.load({
                               : null,
                           ],
                         }),
-                        projects.map((entry) => {
-                          const path = String(entry.path ?? '')
+                        jsx('input', {
+                          className: 'cgs_search',
+                          type: 'search',
+                          value: visQuery,
+                          placeholder: t('summary.search'),
+                          'aria-label': t('summary.search'),
+                          autoFocus: true,
+                          onChange: (event) => setVisQuery(event.target.value),
+                        }),
+                        jsx('div', {
+                          className: 'cgs_visList',
+                          children: visMatches.length === 0
+                            ? jsx('div', { className: 'cgs_visEmpty', children: t('summary.visibilityEmpty') })
+                            : visMatches.map((entry) => {
+                              const path = String(entry.path ?? '')
                           const shown = entry.hidden !== true
                           return jsxs('label', {
                             className: 'cgs_visRow',
@@ -5892,7 +5921,8 @@ window.__ModuleLoader__.load({
                                 ],
                               }),
                             ],
-                          }, path)
+                              }, path)
+                            }),
                         }),
                       ],
                     })
