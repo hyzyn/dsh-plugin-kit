@@ -278,8 +278,10 @@ window.__ModuleLoader__.load({
       backup: /(^|\/)(\.?backup)[-_0-9a-z.]*\//i,
       ide: /(^|\/)(\.idea|\.vscode|\.git|\.gradle|\.settings|\.cache|\.next|\.nuxt|\.tmp)\//i,
       // `dist` 要带后缀一起认：Web 工程常见 `dist-dm` / `dist-test`（实测 150 个产物
-      // 文件因此混进业务代码，把一个 480 文件的工程说成 630）；`.umi` 是框架生成的临时目录。
-      thirdParty: /(^|\/)(node_modules|miniprogram_npm|bower_components|jspm_packages|vendor|third[_-]?party|Drivers|FreeRTOS|\.pnpm|\.umi|dist([-_.][^/]+)?|build|out)\//,
+      // 文件因此混进业务代码，把一个 480 文件的工程说成 630）；`.umi` 是框架生成的临时目录，
+      // `.umi-production` 与 `pack.<env>` 是同类构建产物（实测一份 umi 工程光 pack.* 就有
+      // 374 个文件、`.umi-production` 44 个，全被当业务代码）；`docs-dist` 是文档站构建输出。
+      thirdParty: /(^|\/)(node_modules|miniprogram_npm|bower_components|jspm_packages|vendor|third[_-]?party|Drivers|FreeRTOS|\.pnpm|\.umi([-_.][^/]+)?|pack\.[A-Za-z0-9_-]+|[a-z0-9_-]*[-_]dist([-_.][^/]+)?|dist([-_.][^/]+)?|build|out)\//,
       // 顶层的临时/分析/产物目录：`_box_analysis`、`_s1test`、`asar-out`…
       // 只认**顶层**（`^`）：`packages/_internal/` 里可能是真业务，不能一刀切。
       scratch: /^(?:_[^/]+|asar-out|out|obj|target|release|coverage)\//i,
@@ -303,6 +305,11 @@ window.__ModuleLoader__.load({
       if (SIDE_RE.backup.test(value)) return 'backup'
       if (SIDE_RE.ide.test(value)) return 'config'
       if (SIDE_RE.thirdParty.test(value)) return 'thirdParty'
+      // 压缩/打包产物（*.min.js、*.bundle.js）与 pdf.js 发行目录（pdfjs/）是第三方库原样落地：
+      // 不管放在 public/ 还是 resources/static/，都不算项目功能代码——实测 pdfjs 的
+      // viewer.js 能在功能组文件列表里排第一（定义数最高），用户一眼就看出识别错了
+      if (/\.(min|bundle)\.(js|css)$/i.test(value)) return 'thirdParty'
+      if (/(^|\/)pdfjs\//.test(value)) return 'thirdParty'
       if (SIDE_RE.scratch.test(value)) return 'scratch'
       if (SIDE_RE.hiddenDir.test(value)) return 'scratch'
       // 工具链配置（eslint / vite / tsconfig…）是工程脚手架，不是功能代码
@@ -310,6 +317,10 @@ window.__ModuleLoader__.load({
       if (SIDE_RE.scripts.test(value)) return 'scripts'
       if (SIDE_RE.tests.test(value)) return 'tests'
       if (SIDE_RE.docs.test(value)) return 'docs'
+      // 服务端工程打包进 resources/static 的静态页与前端库（RuoYi 式 ajax/libs）不是功能代码；
+      // resources/script(s) 下的 .js 是嵌进后端的计算脚本，同样折叠
+      if (/(^|\/)resources\/static\//.test(value)) return 'assets'
+      if (/(^|\/)resources\/scripts?\//.test(value)) return 'scripts'
       if (SIDE_RE.assets.test(value)) return 'assets'
       if (SIDE_RE.config.test(value)) return 'config'
       return undefined
@@ -330,6 +341,19 @@ window.__ModuleLoader__.load({
     // 结果是「小程序」模块找不到了。
 
     /**
+     * 「源码布局目录」：与上面的容器目录同形，但语义不同——`src/`、`lib/`、
+     * `components/` 是**某个模块内部**的源码摆放，不是装模块的容器；`packages/`、
+     * `apps/`、`modules/`、`services/` 才是真容器，它的下一级就是模块边界。
+     *
+     * 这个区分只用在 `buildFunctionTree` 的并回判定上（见 `absorbableInto`）：
+     * 容器下钻切出来的子模块若自己没有任何判定证据，且祖先已被证据判定为某种模块，
+     * 布局目录下的子模块并回祖先，真容器下的不并。
+     */
+    const SOURCE_LAYOUT_DIRS = new Set([
+      'src', 'source', 'lib', 'libs', 'components', 'includes', 'internal', 'pkg', 'cmd',
+    ])
+
+    /**
      * 模块类型 + **判定依据**：类型决定图标与默认显示名（文案在 i18n 的
      * `summary.module.<kind>`），依据用来在卡片上解释「为什么判成服务端」。
      *
@@ -339,22 +363,42 @@ window.__ModuleLoader__.load({
      *
      * `evidence` 是**技术词**（命中的那个文件名/目录名），不是句子：措辞归 i18n
      * （`summary.module.evidence`），纯函数里出现自然语言就再也翻译不走了。
+     *
+     * 每个证据同时带**锚点**（`moduleAnchorOf`）：标记文件坐落在模块根的第几档，
+     * 锚点就回退到哪一级——`src/App.*` 的锚点是 `src` 的父目录而不是 `src` 本身。
+     * 锚点不进模块对象，只用来在 `buildFunctionTree` 里把容器下钻切碎的子模块并回去。
      */
-    function moduleKindEvidence(paths) {
-      const has = (re) => paths.some((p) => re.test(p))
+    function evidenceOf(paths) {
+      const hit = (re) => paths.find((p) => re.test(p))
+      const dirOf = (p) => {
+        const i = p.lastIndexOf('/')
+        return i < 0 ? '' : p.slice(0, i)
+      }
+      // 证据文件相对模块根的档数是写死的（src/App.* 在第 2 档），锚点就是把
+      // 这几档（目录名 + 文件名）剥掉之后剩下的前缀。
+      const dropLast = (p, n) => p.split('/').slice(0, -n).join('/')
+      // 目录型标记（miniprogram_npm/、Core/、migrations/）的锚点是该段之前的部分；
+      // 文件可以嵌在标记目录任意深处，所以按段找位置，不数档数。
+      const beforeSegment = (p, names) => {
+        const parts = p.split('/')
+        const idx = parts.findIndex((s) => names.includes(s))
+        return idx < 0 ? undefined : parts.slice(0, idx).join('/')
+      }
       /*
        * 小程序只认 **WeChat 专有标记**。旧规则「app.js + pages/」太松：Web 工程里
        * `src/utils/app.js` + `src/pages/` 到处都是——实测把一个 React 中台
        * 判成了小程序。带 app.js 的项目要同时有 wxml / app.wxss / project.config.json
        * 才算，否则往下走 Web 判定。
        */
-      if (has(/(^|\/)app\.json$/i)) return { kind: 'miniapp', evidence: 'app.json' }
-      if (has(/(^|\/)miniprogram_npm\//)) return { kind: 'miniapp', evidence: 'miniprogram_npm/' }
+      let m = hit(/(^|\/)app\.json$/i)
+      if (m) return { kind: 'miniapp', evidence: 'app.json', anchor: dirOf(m) }
+      m = hit(/(^|\/)miniprogram_npm\//)
+      if (m) return { kind: 'miniapp', evidence: 'miniprogram_npm/', anchor: beforeSegment(m, ['miniprogram_npm']) }
       if (
-        has(/(^|\/)app\.js$/) && has(/(^|\/)pages\//)
-        && (has(/\.wxml$/) || has(/(^|\/)app\.wxss$/) || has(/(^|\/)project\.config\.json$/))
+        hit(/(^|\/)app\.js$/) && hit(/(^|\/)pages\//)
+        && (hit(/\.wxml$/) || hit(/(^|\/)app\.wxss$/) || hit(/(^|\/)project\.config\.json$/))
       ) {
-        return { kind: 'miniapp', evidence: 'app.js + pages/ + wxml' }
+        return { kind: 'miniapp', evidence: 'app.js + pages/ + wxml', anchor: dirOf(hit(/(^|\/)app\.js$/)) }
       }
       /*
        * Web 前端。**只能用索引里真能看到的标记**：`package.json` / `index.html`
@@ -363,40 +407,77 @@ window.__ModuleLoader__.load({
        * umi / Ant Design Pro 既没有 index.html 也没有 src/App.*，靠
        * `config/config.ts` 与 `src/pages/` 同时存在才认得出（实测 React 中台的形状）。
        */
-      if (has(/(^|\/)(vite|vue|next|nuxt|svelte|astro)\.config\.[a-z]+$/i)) {
-        return { kind: 'web', evidence: '*.config.*' }
+      m = hit(/(^|\/)(vite|vue|next|nuxt|svelte|astro)\.config\.[a-z]+$/i)
+      if (m) return { kind: 'web', evidence: '*.config.*', anchor: dirOf(m) }
+      m = hit(/(^|\/)\.umirc\.(ts|js)$/)
+      if (m) return { kind: 'web', evidence: '.umirc', anchor: dirOf(m) }
+      if (hit(/(^|\/)config\/config\.[a-z]+$/) && hit(/(^|\/)src\/pages\//)) {
+        return { kind: 'web', evidence: 'config/config.* + src/pages/', anchor: dropLast(hit(/(^|\/)config\/config\.[a-z]+$/), 2) }
       }
-      if (has(/(^|\/)\.umirc\.(ts|js)$/)) return { kind: 'web', evidence: '.umirc' }
-      if (has(/(^|\/)config\/config\.[a-z]+$/) && has(/(^|\/)src\/pages\//)) {
-        return { kind: 'web', evidence: 'config/config.* + src/pages/' }
+      m = hit(/(^|\/)src\/App\.(vue|jsx|tsx|svelte)$/)
+      if (m) return { kind: 'web', evidence: 'src/App.*', anchor: dropLast(m, 2) }
+      m = hit(/(^|\/)pom\.xml$/)
+      if (m) return { kind: 'server', evidence: 'pom.xml', anchor: dirOf(m) }
+      m = hit(/(^|\/)build\.gradle(\.kts)?$/)
+      if (m) return { kind: 'server', evidence: 'build.gradle', anchor: dirOf(m) }
+      m = hit(/(^|\/)src\/main\/java\//)
+      if (m) {
+        const parts = m.split('/')
+        let idx = -1
+        for (let i = 0; i + 2 < parts.length; i += 1) {
+          if (parts[i] === 'src' && parts[i + 1] === 'main' && parts[i + 2] === 'java') { idx = i; break }
+        }
+        return { kind: 'server', evidence: 'src/main/java/', anchor: idx < 0 ? undefined : parts.slice(0, idx).join('/') }
       }
-      if (has(/(^|\/)src\/App\.(vue|jsx|tsx|svelte)$/)) return { kind: 'web', evidence: 'src/App.*' }
-      if (has(/(^|\/)pom\.xml$/)) return { kind: 'server', evidence: 'pom.xml' }
-      if (has(/(^|\/)build\.gradle(\.kts)?$/)) return { kind: 'server', evidence: 'build.gradle' }
-      if (has(/(^|\/)src\/main\/java\//)) return { kind: 'server', evidence: 'src/main/java/' }
       // 固件：单看 CMakeLists.txt 不够——眼疗仪是 Keil/MDK 工程，没有 CMakeLists.txt，
       // 但 `APP/` + `Drivers/`（ST HAL）+ `FreeRTOS/` + `Core/` 的组合只会是嵌入式固件。
-      if (has(/(^|\/)(Core|APP|Middleware)\//) && has(/(^|\/)(Drivers|FreeRTOS|Board|Libraries|CMSIS)\//)) {
-        return { kind: 'firmware', evidence: 'Core/ + Drivers/' }
+      const coreHit = hit(/(^|\/)(Core|APP|Middleware)\//)
+      if (coreHit && hit(/(^|\/)(Drivers|FreeRTOS|Board|Libraries|CMSIS)\//)) {
+        return { kind: 'firmware', evidence: 'Core/ + Drivers/', anchor: beforeSegment(coreHit, ['Core', 'APP', 'Middleware']) }
       }
-      if (has(/(^|\/)(stm32|gd32|nrf5?|cmsis)[^/]*\.(h|c)$/i)) {
-        return { kind: 'firmware', evidence: 'stm32/gd32/nrf*.c' }
-      }
+      m = hit(/(^|\/)(stm32|gd32|nrf5?|cmsis)[^/]*\.(h|c)$/i)
+      if (m) return { kind: 'firmware', evidence: 'stm32/gd32/nrf*.c', anchor: dirOf(m) }
       // 一堆 .c/.h 且没有 C++ 特征：多半是嵌入式固件（demo 里 `src/firmware/` 就是这种，
       // 没有 Drivers/FreeRTOS 可供识别——厂商库被折叠后看不见，只能看代码构成）。
       const cFiles = paths.filter((p) => /\.(c|h|s)$/i.test(p)).length
       const cppFiles = paths.filter((p) => /\.(cpp|cc|cxx|hpp)$/i.test(p)).length
       if (cFiles >= 3 && cppFiles === 0 && cFiles / Math.max(1, paths.length) > 0.6) {
-        return { kind: 'firmware', evidence: '.c/.h > 60%' }
+        // 比例型证据没有定位到哪一级：锚点留空，由调用方按候选根自身处理
+        return { kind: 'firmware', evidence: '.c/.h > 60%', anchor: undefined }
       }
-      if (has(/\.(pro|pri|ui|qrc)$/i) || has(/(^|\/)mainwindow\.(cpp|h)$/i)) {
-        return { kind: 'desktop', evidence: '.pro/.ui/mainwindow' }
+      m = hit(/\.(pro|pri|ui|qrc)$/i) || hit(/(^|\/)mainwindow\.(cpp|h)$/i)
+      if (m) return { kind: 'desktop', evidence: '.pro/.ui/mainwindow', anchor: dirOf(m) }
+      m = hit(/\.sql$/i)
+      if (m) return { kind: 'database', evidence: '.sql/migrations', anchor: dirOf(m) }
+      m = hit(/(^|\/)migrations?\//i)
+      if (m) return { kind: 'database', evidence: '.sql/migrations', anchor: beforeSegment(m, ['migrations', 'migration']) }
+      // 组件库的构建工具链（father / dumi 都是 umi 生态的库构建器）：这类工程没有
+      // vite.config 也没有 src/App.*，就用工具配置文件认（实测一份 React 组件库全仓无标记）
+      m = hit(/(^|\/)\.(fatherrc|dumirc)\.[a-z]+$/)
+      if (m) {
+        const base = m.split('/').pop().replace(/\.[a-z]+$/, '')
+        return { kind: 'library', evidence: base, anchor: dirOf(m) }
       }
-      if (has(/\.sql$/i) || has(/(^|\/)migrations?\//i)) {
-        return { kind: 'database', evidence: '.sql/migrations' }
-      }
-      if (has(/(^|\/)package\.json$/)) return { kind: 'library', evidence: 'package.json' }
-      return { kind: 'other', evidence: '' }
+      m = hit(/(^|\/)package\.json$/)
+      if (m) return { kind: 'library', evidence: 'package.json', anchor: dirOf(m) }
+      return { kind: 'other', evidence: '', anchor: undefined }
+    }
+
+    function moduleKindEvidence(paths) {
+      const { kind, evidence } = evidenceOf(paths)
+      return { kind, evidence }
+    }
+
+    /**
+     * 判定证据所在的目录。标记文件在模块根的第几档，锚点就回退到哪一级：
+     * `proj/src/App.tsx` 的锚点是 `proj`（不是 `proj/src`）、`mod/src/main/java/`
+     * 的锚点是 `mod`、项目根的 `vite.config.ts` 的锚点是 ''（空串是合法根）。
+     *
+     * 返回 undefined 的两种：根本认不出（other），以及证据是比例型的（固件
+     * `.c/.h > 60%`——没有哪一个文件能指认模块从哪一级开始）。
+     */
+    function moduleAnchorOf(paths) {
+      return evidenceOf(paths).anchor
     }
 
     /** 只要类型时用这个（与 `moduleKindEvidence` 同一判据，避免两处规则各写一遍）。 */
@@ -414,29 +495,37 @@ window.__ModuleLoader__.load({
     const FEATURE_SPEC = {
       web: [
         // 入口只认 src 根下的 main/index/app：pages/index.tsx 是页面，不是入口
-        { group: 'entry', re: /(^|\/)src\/(main|index|app)\.(js|jsx|ts|tsx|vue)$|(^|\/)main\.(js|jsx|ts|tsx)$/i },
+        { group: 'entry', re: /(^|\/)src\/(main|index|app)\.(js|jsx|ts|tsx|vue)$|(^|\/)main\.(js|jsx|ts|tsx)$|(^|\/)entrys?\//i },
         { group: 'ui', re: /(^|\/)(pages|views|components|containers|layouts|widgets)\//i },
         /*
          * 前端**没有「对外接口」**：`services/` 是调后端的入口，不是暴露给别人。
          * 服务端语义照搬过来会在卡片上出现「对外接口」——实测被用户直接指出来。
          * 所以 web 用自己的三个组：接口调用 / 数据模型 / 路由。
+         * `http/` 目录同理：axios 封装常住在那里，也是调后端的一层。
          */
-        { group: 'request', re: /(^|\/)(services?|apis?|requests?|interceptors?)\//i },
+        { group: 'request', re: /(^|\/)(services?|apis?|requests?|interceptors?|http)\//i },
+        // 单文件分层（小工程的 src/api.js）：目录规则认不出文件名的那一层，单列一条
+        { group: 'request', re: /(^|\/)src\/(apis?|services?)\.[a-z]+$/i },
         // `models/`（Redux / dva 的 state）是数据模型，不是「数据存储」
         { group: 'model', re: /(^|\/)(models?|stores?|redux|reducers?|state)\//i },
+        { group: 'model', re: /(^|\/)src\/(stores?|models?)\.[a-z]+$/i },
         // 路由是前端自己的一层，塞进「中间件与协议」等于没名字
         { group: 'route', re: /(^|\/)(routers?|routes|guards?)\//i },
+        { group: 'route', re: /(^|\/)src\/(routers?|routes)\.[a-z]+$/i },
         /*
          * 前端**没有「后台任务」**：浏览器里跑的不是定时任务/批处理（那是服务端的语义）。
          * `service-worker.js` 是 PWA 运行时，`public/` 的静态资源也不是业务代码——
          * 把它算成「后台任务」实测被用户指出。这里统一归「公共与配置」。
          */
         { group: 'config', re: /(^|\/)(service-worker|sw)\.[a-z]+$/i },
+        { group: 'config', re: /(^|\/)(service-?workers?|serviceWork)\//i },
         { group: 'config', re: /(^|\/)(mocks?)\//i },
         { group: 'config', re: /(^|\/)[^/]*\.d\.ts$/i },
         { group: 'comm', re: /(^|\/)(socket|sockets|websocket|ws|mqtt)\//i },
         { group: 'business', re: /(^|\/)(modules?|features?|domain)\//i },
-        { group: 'config', re: /(^|\/)(utils?|helpers?|config|configs|constants?|locales?|i18n|typings?|assets?)\//i },
+        // common/ 是前端的杂物间：hooks、字典、打印等都在里面，归公共层（其中的 http/
+        // 已在上面归接口调用）；lang/ 是多语言字典，types/ 里全是共享类型，public/ 是静态运行时文件。
+        { group: 'config', re: /(^|\/)(utils?|helpers?|hooks?|composables?|common|config|configs|constants?|locales?|lang|langs|i18n|typings?|types?|assets?|public)\//i },
         { group: 'config', re: /(^|\/)global\.(less|css|scss|tsx?|js)$/i },
       ],
       miniapp: [
@@ -469,20 +558,23 @@ window.__ModuleLoader__.load({
          *
          * 第二段：**类名角色**（扁平包结构也认；强到能压过目录）。
          */
-        { group: 'model', re: /(^|\/)[A-Z][A-Za-z0-9]*(Vo|VO|Dto|DTO|DO|PO|BO|Pojo)\.java$/ },
+        // Param/Response/Request/Return/Result 同样是 DTO 的尾巴（生成客户端与手写接口类共用）
+        { group: 'model', re: /(^|\/)[A-Z][A-Za-z0-9]*(Vo|VO|Dto|DTO|DO|PO|BO|Pojo|Param|Response|Request|Return|Result)\.java$/ },
         { group: 'business', re: /(^|\/)[A-Z][A-Za-z0-9]*(Service|ServiceImpl|Manager|Biz)\.java$/ },
         { group: 'storage', re: /(^|\/)[A-Z][A-Za-z0-9]*(Dao|Mapper|Repository|Store|Entity)\.java$/ },
         { group: 'task', sub: 'timer', re: /(^|\/)[A-Z][A-Za-z0-9]*(Job|Task|Scheduler)\.java$/ },
+        // Mq 前缀类名不管住在哪个目录（stream/ 等）都是消息侧
+        { group: 'task', sub: 'mq', re: /(^|\/)Mq[A-Z][A-Za-z0-9]*\.java$/ },
         // 第三段：**分层目录**（角色）
         { group: 'api', re: /(^|\/)(controller|controllers|starter|rest|web)\//i },
-        { group: 'storage', re: /(^|\/)(dao|mapper|repository|entity|entities|domain)\//i },
+        { group: 'storage', re: /(^|\/)(dao|mapper|repository|entity|entities|domain|persistence)\//i },
         { group: 'storage', re: /(^|\/)(cache|caches|redis)\//i },
         /*
          * 数据模型必须排在 business 前面：`service/vo/` 是模型，不是业务逻辑。
          * `service/` 曾经和 dao/mapper 一起算「数据存储」——实测一份 Java 索引里有
          * 889 个文件住在 service/ 下，卡片上的「数据存储」87% 其实是业务代码。
          */
-        { group: 'model', re: /(^|\/)(vo|dto|model|models|po|bo|object|record|enums?)\//i },
+        { group: 'model', re: /(^|\/)(vo|dto|model|models|po|bo|object|record|enums?|excel)\//i },
         /*
          * 配置类是**弱后缀**，只能排在分层目录之后。一份真实 Java 工程（3809 个索引文件）
          * 里 `*Config` 有 16 个其实是业务模型（`model/TrainPlanExamConfig`、
@@ -490,8 +582,13 @@ window.__ModuleLoader__.load({
          * 排在 model/ 之后：模型仍是模型；`service/config/*`（旧规则被 service/ 抢成业务）
          * 与 `consumer/ConsumerConfig`（截图里混进「后台任务」的那个）归配置。
          */
-        { group: 'config', re: /(^|\/)[A-Z][A-Za-z0-9]*(Config|Configuration|Properties)\.java$/ },
-        { group: 'business', re: /(^|\/)(service|services|biz|impl|manager|logic)\//i },
+        { group: 'config', re: /(^|\/)[A-Z][A-Za-z0-9]*(Config|Configuration|Properties|Constants?)\.java$/ },
+        // package-info.java 是空文件（只有包注解），归公共层而不是跟着所在目录跑
+        { group: 'config', re: /(^|\/)package-info\.java$/ },
+        // listener/ 是事件处理入口（业务侧消费自己发的事件），归业务逻辑不归 MQ——流程监听器同理；
+        // assembler/ 是 DDD 应用层的组装器。application/ 目录名不收：它也常当顶级模块名
+        // （application/ems/…），收了会把整个模块的 common/config 文件吸进业务逻辑（电池实测）
+        { group: 'business', re: /(^|\/)(service|services|biz|impl|manager|logic|listener|listeners|assemblers?)\//i },
         /*
          * 「后台任务」一个桶里其实混着三种东西：定时作业（时间驱动）、MQ 消费（事件驱动）、
          * MQ 发送（常在请求线程里被业务同步调用）。合在一起时卡片只有一句「后台任务」，
@@ -505,19 +602,28 @@ window.__ModuleLoader__.load({
          */
         { group: 'task', sub: 'mq', re: /(^|\/)(consumer|consumers|producer|producers|mq|queue)\//i },
         { group: 'task', sub: 'timer', re: /(^|\/)(task|tasks|job|jobs|monitor|schedule|scheduler|timer|timers)\//i },
-        // 横切件（拦截器 / 过滤器 / 切面 / 处理器）：按 Spring 的分层归中间件
-        { group: 'middleware', re: /(^|\/)(interceptor|interceptors|filter|filters|aspect|aop|handler|handlers|processor|processors)\//i },
-        { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants|helper|helpers)\//i },
+        // 横切件（拦截器 / 过滤器 / 切面 / 处理器）：按 Spring 的分层归中间件；
+        // 类名以 Aspect/Interceptor/Filter 结尾的同样是横切件，不依赖目录名。
+        // 目录规则带守卫：子包已经是 utils/constants 等公共层时按分层归配置，
+        // 不被上层包名（如 security/）吸进中间件——security/utils 下的工具类、
+        // security/constants 下的枚举常量不是横切件（用户当场抓到）
+        { group: 'middleware', re: /(^|\/)[A-Z][A-Za-z0-9]*(Aspect|Interceptor|Filter)\.java$/ },
+        { group: 'middleware', re: /(^|\/)(interceptor|interceptors|filter|filters|aspect|aop|handler|handlers|processor|processors|validator|validators|security|annotation|annotations|serializer|serializers|converter|converters)\/(?!.*\b(?:utils?|constants?|common|config|helpers?|exceptions?)\/)/i },
+        // exception/（异常类）、properties/（配置属性对象）、support/（支撑类）、
+        // runner/（启动运行器）、generator/（编号生成器）是各工程的公共层杂物间
+        { group: 'config', re: /(^|\/)(common|utils|util|config|configs|constant|constants|helper|helpers|exception|exceptions|properties|support|runner|runners|generators?)\//i },
         /*
          * 第四段：**接口 / 通道**（对外的东西，弱于分层）。
          * 走到这里说明路径里既没有角色类名、也没有分层目录，剩下的才是「这是哪条通道」；
          * 通知渠道（短信 / 邮件 / 推送）属于这一层，不能压在上面的分类依据之上。
          */
-        { group: 'api', re: /(^|\/)(client|clients|feign|remote|rpc|sdk)\//i },
+        { group: 'api', re: /(^|\/)(client|clients|feign|remote|rpc|sdk|facade|outbound|proxy|webservice|webservices)\//i },
         { group: 'comm', sub: 'mqttComm', re: /(^|\/)(mqtt|ingest|interfaces|net|socket)\//i },
         { group: 'comm', re: /(^|\/)(sms|email|mail|push|notice|notify|wechat)\//i },
         { group: 'comm', re: /(^|\/)[A-Z][A-Za-z0-9]*(Decoder|Encoder|Codec|Protocol)\.java$/ },
         { group: 'ota', re: /(^|\/)ota\//i },
+        // 生成的客户端桩（Axis/JAX-WS 的 *Stub / *PortType / *ServiceLocator）是对下游系统的调用面
+        { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*(Stub|PortType|ServiceLocator)\.java$/ },
         // `handler/` 目录已归中间件；只有不在该目录下的 `*Handler` 才兜到接口
         { group: 'api', re: /(^|\/)[A-Z][A-Za-z0-9]*Handler\.java$/ },
       ],
@@ -539,7 +645,12 @@ window.__ModuleLoader__.load({
       database: [
         { group: 'schema', re: /(^|\/)(migrations?|schema|tables?)\//i },
       ],
-      library: [],
+      library: [
+        { group: 'entry', re: /(^|\/)src\/(index|main)\.(ts|tsx|js|jsx)$|^index\.(ts|tsx|js|jsx)$/i },
+        { group: 'ui', re: /(^|\/)(components?|widgets?)\//i },
+        { group: 'config', re: /(^|\/)(lib|utils?|helpers?|common|config|constants?)\//i },
+        { group: 'config', re: /(^|\/)[^/]*\.d\.ts$/i },
+      ],
       other: [],
     }
 
@@ -565,6 +676,25 @@ window.__ModuleLoader__.load({
         return parts.slice(0, 2).join('/')
       }
       return first
+    }
+
+    /**
+     * 无证据的子模块能不能并回祖先模块（buildFunctionTree 第二趟用）。
+     *
+     * 祖先已被证据判定、且子模块走的是源码布局目录时才并：单 app 工程的
+     * 「src/views」是页面层不是模块，并回祖先；多包工程的「packages/foo」
+     * 自己没被索引到标记时仍是独立模块——它是真边界，并进根模块清单就塌了。
+     * 「pages/」「app/」「public/」是框架强制的根目录，只在祖先已判定为
+     * Web 前端时才并（Next 的 app router 就是这种形状）；「config/」是应用级配置目录，
+     * 祖先已判定类型时直接并回（umi 老工程的 config/config.*.js 就住在这种目录里）。
+     */
+    function absorbableInto(root, ancestor, ancestorKind) {
+      const below = ancestor === '' ? root : root.slice(ancestor.length + 1)
+      const seg = below.split('/')[0].toLowerCase()
+      if (SOURCE_LAYOUT_DIRS.has(seg)) return true
+      if (ancestor !== '' && ancestor.split('/').every((s) => SOURCE_LAYOUT_DIRS.has(s.toLowerCase()))) return true
+      if (seg === 'config') return true
+      return ancestorKind === 'web' && (seg === 'pages' || seg === 'app' || seg === 'public')
     }
 
     /**
@@ -604,18 +734,97 @@ window.__ModuleLoader__.load({
       }
 
       const roots = [...groups.keys()]
-      const modules = []
-      for (const [root, items] of groups) {
-        /*
-         * 模块类型要拿**全部**路径判（含第三方）：固件正是靠 Drivers/FreeRTOS 认出来的。
-         *
-         * 但要**排除更深模块的路径**：容器目录会让浅模块与深模块并存（`src/index.js`
-         * 归 `src`，`src/api/a.js` 归 `src/api`），不排除的话 `src` 的类型判定会被
-         * `src/api/` 里的 pom.xml / Drivers 污染，一个文件的小模块会显示成「服务端」。
-         */
+      /*
+       * 第一趟：每个候选模块按旧口径判类型 + 锚点（作用域排除更深候选，与从前一致）。
+       * 模块类型要拿**全部**路径判（含第三方）：固件正是靠 Drivers/FreeRTOS 认出来的。
+       * 但要**排除更深模块的路径**：容器目录会让浅模块与深模块并存（`src/index.js`
+       * 归 `src`，`src/api/a.js` 归 `src/api`），不排除的话 `src` 的类型判定会被
+       * `src/api/` 里的 pom.xml / Drivers 污染，一个文件的小模块会显示成「服务端」。
+       * 锚点给出「证据眼里的模块起点」：候选 `src` 的证据是 src/App.*，锚点在其上一级。
+       */
+      const infos = new Map()
+      for (const root of roots) {
         const deeper = roots.filter((other) => other !== root && root !== '' && other.startsWith(root + '/'))
         const scope = root === ''
           ? allPaths.filter((p) => !p.includes('/'))
+          : allPaths.filter((p) => p.startsWith(root + '/') && !deeper.some((d) => p.startsWith(d + '/')))
+        const { kind, evidence, anchor } = evidenceOf(scope)
+        // 锚点必须站在候选根这一支上（祖先或自身）：证据文件在候选内部更深处时
+        // 锚点会落到候选之下（如 sql/sub/x.sql 的锚点是 sql/sub），那不是模块起点。
+        const anchorOk = anchor !== undefined && (anchor === '' || root === anchor || root.startsWith(anchor + '/'))
+        infos.set(root, {
+          kind,
+          evidence,
+          implied: kind === 'other' ? undefined : anchorOk ? anchor : root,
+        })
+      }
+
+      /*
+       * 第二趟：把候选根换成有效根。
+       * - 有证据的候选以锚点为准（`src` → 项目根、`demo/src/main` → `demo`）；
+       * - 没证据的候选并回最近的有证据祖先（条件见 `absorbableInto`）：`src/views`
+       *   这类源码层自己没有任何标记，留在原地只会得到一屏「其他」模块、且全员未归类；
+       * - 两者都不沾的保持原样（多包工程的无标记子包、纯下钻的散目录）。
+       */
+      /*
+       * 虚拟祖先（不是候选根的路径前缀）：老 umi 工程没有项目根文件、
+       * 「src」下面也没有直属文件，候选只剩 src/pages、config 这类细条，
+       * 任何单个候选的作用域都凑不齐 config/config.* + src/pages 的证据对，
+       * 但项目根前缀的全局作用域可以。所以无证据候选除了找候选祖先，
+       * 还要按路径前缀往上找（从近到远），前缀的证据拿全部子树算。
+       * 锚点必须站在前缀这一支上：证据若只来自更深的兄弟模块（锚点在其下），
+       * 前缀本身不算被判定——那份证据不许把祖先冒充成已判定模块。
+       */
+      const virtualCache = new Map()
+      const virtualInfo = (prefix) => {
+        if (virtualCache.has(prefix)) return virtualCache.get(prefix)
+        const scope = prefix === '' ? allPaths : allPaths.filter((p) => p.startsWith(prefix + '/'))
+        const { kind, anchor } = evidenceOf(scope)
+        const anchorOk = anchor !== undefined && (anchor === '' || prefix === anchor || prefix.startsWith(anchor + '/'))
+        const result = kind === 'other' || !anchorOk ? undefined : { kind, implied: anchor }
+        virtualCache.set(prefix, result)
+        return result
+      }
+
+      const effectiveRootOf = (root) => {
+        const info = infos.get(root)
+        if (info.implied !== undefined) return info.implied
+        const parts = root.split('/')
+        const prefixes = []
+        for (let i = parts.length - 1; i >= 1; i -= 1) prefixes.push(parts.slice(0, i).join('/'))
+        prefixes.push('')
+        for (const prefix of prefixes) {
+          const cand = infos.get(prefix)
+          if (cand !== undefined && cand.implied !== undefined && absorbableInto(root, prefix, cand.kind)) return cand.implied
+          // 候选存在但没证据（或证据不许并）时再看虚拟祖先：候选的作用域比子树窄，
+          // 老 umi 工程的证据对正是被候选作用域拆开的（config 候选与 src/pages 候选各缺一半）
+          const virt = virtualInfo(prefix)
+          if (virt === undefined) continue
+          if (!absorbableInto(root, prefix, virt.kind)) continue
+          return virt.implied
+        }
+        return root
+      }
+
+      const effGroups = new Map()
+      for (const item of business) {
+        const root = effectiveRootOf(moduleRootOf(item.path))
+        const arr = effGroups.get(root) ?? []
+        arr.push(item)
+        effGroups.set(root, arr)
+      }
+
+      const effRoots = [...effGroups.keys()]
+      const modules = []
+      for (const [root, items] of effGroups) {
+        /*
+         * 合并后的模块按有效根重新判一次类型。根模块的作用域随之放宽：被并进来的
+         * `src/` 不再是深根，`src/App.*` 与根上的构建配置落在同一份作用域里；
+         * 仍要排除其它有效根（多包工程里兄弟包的标记不许污染根模块）。
+         */
+        const deeper = effRoots.filter((other) => other !== root && root !== '' && other.startsWith(root + '/'))
+        const scope = root === ''
+          ? allPaths.filter((p) => !effRoots.some((d) => d !== '' && p.startsWith(d + '/')))
           : allPaths.filter((p) => p.startsWith(root + '/') && !deeper.some((d) => p.startsWith(d + '/')))
         const { kind, evidence } = moduleKindEvidence(scope)
         modules.push({

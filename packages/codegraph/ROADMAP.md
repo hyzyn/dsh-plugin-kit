@@ -161,6 +161,30 @@
 
 **落点**：`src/index.ts`（`syncWorkspaces` 闭包 + 两处路由调用 + `makeRoutes` 新依赖）、`test/cli-route.test.ts`、README 中英两份。
 
+### 功能树：单 app 前端工程不再被切成一屏「其他」模块 ✅
+
+**问题**：工程根本身就是单个前端应用时，容器下钻把 `src/views`、`src/api`、`src/types`… 各切成一个模块，而它们的作用域里没有任何判定标记，于是整屏卡片都是「其他」且文件全落进「未归类」——某份真实工程 15 个模块、425/432 个业务文件未归类，另一个同形态工程 1501/1504 个文件全员未归类，用户截图直接指出这批前端目录没有被正常识别。
+
+**做法**：模块切分改两趟。第一趟仍按容器下钻出候选并逐个判类型，但证据同时带**锚点**：标记文件坐落在模块根的第几档，模块起点就回退到哪一级（`src/App.*` 的锚点是 `src` 的父目录、`src/main/java/` 的锚点是其父目录、根上的构建配置锚点是项目根）。第二趟：有证据的候选以锚点为有效根；没证据的候选只有在「走的是源码布局目录（`src`/`lib`/`components`…）且祖先已被判定」时才并回祖先——`packages/`/`apps/` 等真容器下的子包不并，普通顶级散目录也不并。顺带补 web 分组：`http/` 目录与 `common/http` 的请求封装归「接口调用」，`common/`、`hooks/`、`composables/`、`lang/`、`types/`、`public/` 归「公共与配置」。
+
+**门槛（本机 21 份真实索引新旧对比）**：零回归；同形态的两个前端工程未归类 425→1 与 1501→4，模块数 15→1 与 13→2；其余 Java 后端与多模块工程逐项不变。
+
+**用例（新增 6 条）**：`moduleAnchorOf` 各档位与无锚点出口（认不出 / 比例型固件）；单 app 前端夹具整树合并且每组文件数钉死；`packages/` 真容器子包不并、有标记子包独立；普通顶级目录不因根上有 pom 被并走；框架根目录 `pages/`、`components/` 并回根；根上单模块 Java 工程锚点回项目根。web 分组另补 7 条断言（http/common/hooks/lang/types/public）。
+
+**落点**：`client-src/pure.js`（`evidenceOf` / `moduleAnchorOf` / `absorbableInto` / `buildFunctionTree` 两趟 / `FEATURE_SPEC.web`）、`test/client-pure.test.ts`、README 中英两份。
+
+### 功能树全量审计兜底：老 umi 前端、构建产物、服务端长尾目录 ✅
+
+**问题**：单 app 前端修好后把本机 21 份索引全量扫了一遍，剩下的异常分三类：①老 umi 工程全员「其他」——证据对（config/config.*.js + src/pages）被容器下钻拆到两个候选里，任何单个候选都凑不齐；②构建产物没折叠——pack.<env>、.umi-production、docs-dist 与后端 resources/static 混进来三四百个文件；③服务端长尾未归类——exception/support/properties/persistence/excel/facade/security/validator/listener 等目录和 Param/Response/Stub/Mq 前缀等类名没有规则，个别模块大面积落空（生成客户端桩模块 100/122、某服务端模块的静态资源 270/316 未归类）。
+
+**做法**：并回逻辑加「虚拟祖先」：候选无证据时按路径前缀往上找，前缀的证据拿全子树算（锚点必须站在前缀这一支上，防止深层子包标记冒充祖先已判定）。折叠规则补 pack.*（含大写环境名）、.umi-production、docs-dist 与 resources/static、resources/script，另补原样落地的第三方库：*.min.js/*.bundle.js 压缩产物与 pdfjs/ 发行目录（曾把 pdfjs 的 viewer.js 顶到功能组文件列表第一位，用户当场指出 public/ 识别错了）。服务端规则按「角色 > 分层目录 > 通道」扩表：DTO 后缀加 Param/Response/Request/Return/Result，Mq 前缀类名归 MQ 子功能，persistence 归存储、excel 归数据模型、listener/assembler 归业务逻辑、validator/security/annotation/serializer 与 Aspect/Interceptor/Filter 后缀归中间件（security/ 只认非分层子包，后续出现 utils/constants 子包时按分层归配置——用户抓到 security/utils 工具类与 security/constants 常量被吸进中间件后加守卫：中间件目录规则带负向预查，后续路径再出现 utils/constants/common/config 等分层段时不命中）、exception/properties/support/runner/generator 与 *Constant/package-info 归公共与配置、facade/outbound/proxy/webservice 与 *Stub/*PortType 归接口。father/dumi 工具链工程判为 library 并给 library 基础分组。application/ 目录名**不收**——电池实测它与顶级模块名相撞，会把整个模块吸进业务逻辑（cdc 系四个工程各被吸走两百多个文件后回滚）。
+
+**门槛（21 份真实索引新旧对比）**：未归类零回归；三个老 umi 工程从全员「其他」变为单个网页前端模块（未归类 1033→2、925→6、663→6）；两个生成桩密集工程的未归类 210→16、115→43；cdc 系工程未归类清零或降到个位数。残留长尾（扁平包结构、starter 的 openapi 包、context/ 目录）保持诚实未归类，不硬塞。
+
+**用例（新增 8 条 + web 断言 5 条）**：老 umi 形状与虚拟项目根并回、father/dumi→library、深层标记不冒充祖先（P1 守卫虚拟版）、构建产物与 resources/static 折叠、服务端四个目录/后缀扩表组。
+
+**落点**：`client-src/pure.js`（SIDE_RE.thirdParty、sideKindOf、evidenceOf 的 father 分支、FEATURE_SPEC.web/server/library、absorbableInto 的 config 段、effectiveRootOf 的虚拟前缀）、`test/client-pure.test.ts`、README 中英两份。
+
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 
 **问题**：PS1 落地「项目汇总」之后，**同一组能力有了两个入口**：设置卡片里有「索引维护」（Sync / 重建 / 清理锁 / 撤销索引）和「搜索与查询 + 结果区」（搜索 / 探索 / 上下文 / 文件 / 影响面），汇总页的维护页与查询页又各来一套。这与 [docs/conventions.md](../../docs/conventions.md) § 客户端设置面「内联优先」批评过的「同一份表单两个入口会让人以为有两套设置」是同一类病，只是从「表单」换成了「操作」。反过来也不能直接砍掉卡片：汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`），老宿主上它根本不存在。

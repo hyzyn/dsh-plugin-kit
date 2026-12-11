@@ -12,6 +12,7 @@ import {
   fmtBytes,
   fmtNum,
   fmtTime,
+  moduleAnchorOf,
   moduleKindEvidence,
   moduleKindOf,
   nextRetryDelayMs,
@@ -839,6 +840,21 @@ describe('功能树：服务端功能域归属', () => {
     expect(featureRuleOf('web', 'ui/src/main.tsx')?.group).toBe('entry')
     // pages/index.tsx 是页面，不是入口
     expect(featureRuleOf('web', 'ui/src/pages/index.tsx')?.group).toBe('ui')
+    // http/ 封装与 common/http 都是调后端的入口 → 接口调用；common 的其余部分是公共层
+    expect(featureRuleOf('web', 'ui/src/http/axios.ts')?.group).toBe('request')
+    expect(featureRuleOf('web', 'ui/src/common/http/request.ts')?.group).toBe('request')
+    expect(featureRuleOf('web', 'ui/src/common/hooks/useDate.ts')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/src/hooks/useUser.ts')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/src/lang/en.ts')?.group).toBe('config')
+    // types/ 里几乎全是 .d.ts；非声明文件也归公共层，不落「其他」
+    expect(featureRuleOf('web', 'ui/src/types/user.ts')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/public/config.js')?.group).toBe('config')
+    // 单文件分层（src/api.js 这种小工程形状）与 serviceWork 目录、entrys 入口目录
+    expect(featureRuleOf('web', 'ui/src/api.js')?.group).toBe('request')
+    expect(featureRuleOf('web', 'ui/src/router.js')?.group).toBe('route')
+    expect(featureRuleOf('web', 'ui/src/store.js')?.group).toBe('model')
+    expect(featureRuleOf('web', 'ui/src/serviceWork/sw.js')?.group).toBe('config')
+    expect(featureRuleOf('web', 'ui/src/entrys/bootstrap.js')?.group).toBe('entry')
   })
 
   it('service/ 是业务逻辑，dao/mapper/repository 才是数据存储', () => {
@@ -942,6 +958,55 @@ describe('功能树：服务端功能域归属', () => {
     // 文件名里的 "Service" 不能当成角色词——这正是「只认强后缀」的由来
     expect(groupOf('a/ServiceException.java')).toBeUndefined()
   })
+
+  it('公共层杂物间目录归配置：exception/properties/support/runner/generator；persistence 归存储', () => {
+    expect(groupOf('a/exception/BizException.java')).toBe('config')
+    expect(groupOf('a/properties/PayMerchant.java')).toBe('config')
+    expect(groupOf('a/support/OrderBuilder.java')).toBe('config')
+    expect(groupOf('a/runner/CacheWarmUpRunner.java')).toBe('config')
+    expect(groupOf('a/generator/NoGenerator.java')).toBe('config')
+    // persistence/ 是存储层（DDD 基础设施），压过 generator 的配置归属
+    expect(groupOf('a/infrastructure/persistence/SnowflakeIdGenerator.java')).toBe('storage')
+    // *Constant 与 package-info.java 同样是公共层（弱后缀段，不抢目录规则）
+    expect(groupOf('a/constans/CacheConstant.java')).toBe('config')
+    expect(groupOf('a/service/package-info.java')).toBe('config')
+  })
+
+  it('excel 归数据模型；facade/outbound/proxy/webservice 与生成桩归接口', () => {
+    expect(groupOf('a/excel/UserExportRow.java')).toBe('model')
+    expect(groupOf('a/facade/UserFeignImpl.java')).toBe('api')
+    expect(groupOf('a/outbound/OpenApiClient.java')).toBe('api')
+    expect(groupOf('a/proxy/SignPDF.java')).toBe('api')
+    expect(groupOf('a/webservice/ReportMngStub.java')).toBe('api')
+    // 没有目录时靠类名：*Stub/*PortType 是生成客户端的尾巴
+    expect(groupOf('a/gen/ReportServiceStub.java')).toBe('api')
+    expect(groupOf('a/gen/ReportServicePortType.java')).toBe('api')
+    // DTO 尾巴扩表：Param/Response/Request/Return/Result 与 Vo/Dto 同组
+    expect(groupOf('a/report/CalcParam.java')).toBe('model')
+    expect(groupOf('a/report/CalcResponse.java')).toBe('model')
+    expect(groupOf('a/report/CalcRequest.java')).toBe('model')
+    expect(groupOf('a/report/CalcResult.java')).toBe('model')
+  })
+
+  it('横切件扩表：validator/security/annotation/serializer 目录与 Aspect/Interceptor/Filter 后缀', () => {
+    expect(groupOf('a/validator/CardNoValidator.java')).toBe('middleware')
+    expect(groupOf('a/security/TokenProvider.java')).toBe('middleware')
+    // 子包已经是 utils/constants 等公共层时按分层归配置，不被上层 security 包名吸进中间件
+    expect(groupOf('a/security/utils/TokenUtils.java')).toBe('config')
+    expect(groupOf('a/security/constants/AppStatus.java')).toBe('config')
+    expect(groupOf('a/annotation/OpLog.java')).toBe('middleware')
+    expect(groupOf('a/serializer/MoneySerializer.java')).toBe('middleware')
+    expect(groupOf('a/auth/OpenApiPermissionInterceptor.java')).toBe('middleware')
+    expect(groupOf('a/auth/LoginFilter.java')).toBe('middleware')
+    expect(groupOf('a/audit/AuditAspect.java')).toBe('middleware')
+  })
+
+  it('listener/ 与 assembler/ 归业务逻辑；Mq 前缀类名归 MQ 子功能', () => {
+    expect(groupOf('a/listener/OrderPlacedListener.java')).toBe('business')
+    expect(groupOf('a/assembler/OrderAssembler.java')).toBe('business')
+    expect(featureRuleOf('server', 'a/stream/MqMessageSender.java')).toMatchObject({ group: 'task', sub: 'mq' })
+    expect(featureRuleOf('server', 'a/stream/MqMessageListener.java')).toMatchObject({ group: 'task', sub: 'mq' })
+  })
 })
 
 describe('功能树：分树与下钻', () => {
@@ -1017,6 +1082,182 @@ describe('功能树：分树与下钻', () => {
     expect(buildFunctionTree([]).modules).toEqual([])
     expect(buildFunctionTree([{ path: '' }]).total).toBe(0)
     expect(buildFunctionTree(undefined as unknown as []).total).toBe(0)
+  })
+})
+
+/*
+ * 前端单 app 工程的碎片化回归（2026-12-11）：工程根是单个前端应用时，容器下钻把
+ * src/views、src/api、src/types…… 各切成一个模块，各自的作用域里又没有任何判定
+ * 标记，于是卡片上是一屏「其他」模块、且全部文件落进「未归类」（一份真实工程
+ * 15 个模块、425/432 个文件未归类）。修法是按证据锚点定模块起点 +
+ * 无证据的源码布局子目录并回已判定祖先。这几条钉每个出口：锚点各档位、
+ * 并回、真容器不并、普通顶级目录不并、框架根目录并回、Java 根单模块。
+ */
+describe('功能树：证据锚点与子模块并回（前端 src 碎片化回归）', () => {
+  it('moduleAnchorOf：标记坐落在第几档，锚点回退几级', () => {
+    expect(moduleAnchorOf(['vite.config.ts'])).toBe('')
+    expect(moduleAnchorOf(['proj/src/App.tsx'])).toBe('proj')
+    expect(moduleAnchorOf(['src/App.vue'])).toBe('')
+    expect(moduleAnchorOf(['mod/src/main/java/com/x/A.java'])).toBe('mod')
+    expect(moduleAnchorOf(['mod/pom.xml'])).toBe('mod')
+    expect(moduleAnchorOf(['proj/config/config.ts', 'proj/src/pages/Home.tsx'])).toBe('proj')
+    expect(moduleAnchorOf(['miniapp/miniprogram_npm/x.js'])).toBe('miniapp')
+    // 认不出与比例型证据都没有锚点（空串才是根目录锚点，不要混）
+    expect(moduleAnchorOf(['misc/whatever.js'])).toBeUndefined()
+    expect(moduleAnchorOf(['a/x.c', 'a/y.c', 'a/z.h'])).toBeUndefined()
+  })
+
+  it('单 app 前端工程：src 下的各层并回项目根，成为一份「网页前端」', () => {
+    const tree = buildFunctionTree([
+      { path: 'vite.config.ts', nodeCount: 0 },
+      { path: 'env.d.ts', nodeCount: 2 },
+      { path: 'src/App.vue', nodeCount: 10 },
+      { path: 'src/main.ts', nodeCount: 5 },
+      { path: 'src/views/Home.vue', nodeCount: 20 },
+      { path: 'src/api/user.ts', nodeCount: 8 },
+      { path: 'src/common/http/request.ts', nodeCount: 6 },
+      { path: 'src/types/user.d.ts', nodeCount: 3 },
+      { path: 'src/types/api.ts', nodeCount: 3 },
+      { path: 'src/components/Button.vue', nodeCount: 7 },
+      { path: 'src/utils/format.ts', nodeCount: 4 },
+      { path: 'src/store/user.ts', nodeCount: 9 },
+      { path: 'src/router/index.ts', nodeCount: 2 },
+      { path: 'src/hooks/useUser.ts', nodeCount: 4 },
+      { path: 'src/lang/en.ts', nodeCount: 1 },
+      { path: 'public/config.js', nodeCount: 2 },
+    ])
+    expect(tree.modules).toHaveLength(1)
+    const mod = tree.modules[0]
+    expect(mod?.root).toBe('')
+    expect(mod?.kind).toBe('web')
+    expect(mod?.evidence).toBe('*.config.*')
+    const groupFiles = (key: string) => mod?.groups.find((g) => g.key === key)?.files
+    expect(groupFiles('entry')).toBe(2)
+    expect(groupFiles('ui')).toBe(2)
+    expect(groupFiles('request')).toBe(2)
+    expect(groupFiles('model')).toBe(1)
+    expect(groupFiles('route')).toBe(1)
+    expect(groupFiles('config')).toBe(7)
+    expect(groupFiles('other')).toBeUndefined()
+  })
+
+  it('真容器（packages/）下没证据的子包不并回根，有自己标记的子包保持独立', () => {
+    const tree = buildFunctionTree([
+      { path: 'main.js', nodeCount: 5 },
+      { path: 'vite.config.ts', nodeCount: 0 },
+      { path: 'packages/foo/vite.config.ts', nodeCount: 0 },
+      { path: 'packages/foo/src/App.tsx', nodeCount: 9 },
+      { path: 'packages/foo/src/views/Home.tsx', nodeCount: 4 },
+      { path: 'packages/bar/lib.ts', nodeCount: 3 },
+    ])
+    expect(tree.modules.map((m) => m.root).sort()).toEqual(['', 'packages/bar', 'packages/foo'])
+    expect(tree.modules.find((m) => m.root === 'packages/foo')?.kind).toBe('web')
+    expect(tree.modules.find((m) => m.root === 'packages/bar')?.kind).toBe('other')
+  })
+
+  it('普通顶级目录不因根模块有 pom 就被并回去（多模块工程的散目录保持独立）', () => {
+    const tree = buildFunctionTree([
+      { path: 'pom.xml', nodeCount: 0 },
+      { path: 'Main.java', nodeCount: 5 },
+      { path: 'misc/Whatever.java', nodeCount: 2 },
+    ])
+    expect(tree.modules.map((m) => m.root).sort()).toEqual(['', 'misc'])
+    expect(tree.modules.find((m) => m.root === '')?.kind).toBe('server')
+  })
+
+  it('框架根目录 pages/、components/ 并回根模块（祖先已判定为 Web 时）', () => {
+    const tree = buildFunctionTree([
+      { path: 'next.config.js', nodeCount: 0 },
+      { path: 'main.js', nodeCount: 3 },
+      { path: 'pages/index.tsx', nodeCount: 6 },
+      { path: 'pages/about.tsx', nodeCount: 4 },
+      { path: 'components/Button.tsx', nodeCount: 5 },
+    ])
+    expect(tree.modules).toHaveLength(1)
+    expect(tree.modules[0]?.root).toBe('')
+    expect(tree.modules[0]?.kind).toBe('web')
+  })
+
+  it('根上单模块 Java 工程：src/main 不再是独立模块，锚点回到项目根', () => {
+    const tree = buildFunctionTree([
+      { path: 'pom.xml', nodeCount: 0 },
+      { path: 'src/main/java/com/x/DemoApplication.java', nodeCount: 10 },
+      { path: 'src/main/java/com/x/service/UserService.java', nodeCount: 8 },
+    ])
+    expect(tree.modules).toHaveLength(1)
+    expect(tree.modules[0]?.root).toBe('')
+    expect(tree.modules[0]?.kind).toBe('server')
+  })
+
+  it('老 umi 工程：证据对被候选拆开时按虚拟项目根并回（config/config.*.js + src/pages）', () => {
+    const tree = buildFunctionTree([
+      { path: 'config/config.js', nodeCount: 3 },
+      { path: 'config/config.shopDev.js', nodeCount: 2 },
+      { path: 'src/pages/Home.js', nodeCount: 20 },
+      { path: 'src/modules/Report/List.js', nodeCount: 9 },
+      { path: 'src/services/user.js', nodeCount: 8 },
+      { path: 'src/components/Btn.js', nodeCount: 5 },
+      { path: 'src/models/user.js', nodeCount: 4 },
+      { path: 'src/layouts/Basic.js', nodeCount: 3 },
+      { path: 'src/locales/en.js', nodeCount: 1 },
+      { path: 'public/config.js', nodeCount: 1 },
+    ])
+    expect(tree.modules).toHaveLength(1)
+    const mod = tree.modules[0]
+    expect(mod?.root).toBe('')
+    expect(mod?.kind).toBe('web')
+    const groupFiles = (key: string) => mod?.groups.find((g) => g.key === key)?.files
+    expect(groupFiles('ui')).toBe(3)
+    expect(groupFiles('business')).toBe(1)
+    expect(groupFiles('request')).toBe(1)
+    expect(groupFiles('model')).toBe(1)
+    expect(groupFiles('config')).toBe(4)
+    expect(groupFiles('other')).toBeUndefined()
+  })
+
+  it('根目录没有业务文件时 public/ 也能经虚拟项目根并回', () => {
+    const tree = buildFunctionTree([
+      { path: 'vite.config.ts', nodeCount: 0 },
+      { path: 'src/App.vue', nodeCount: 10 },
+      { path: 'src/main.ts', nodeCount: 5 },
+      { path: 'public/config.js', nodeCount: 2 },
+      { path: 'public/lib/pdf.js', nodeCount: 3 },
+    ])
+    expect(tree.modules).toHaveLength(1)
+    expect(tree.modules[0]?.root).toBe('')
+    expect(tree.modules[0]?.kind).toBe('web')
+    expect(tree.modules[0]?.files).toBe(4)
+  })
+
+  it('father/dumi 工具链的库工程判为 library；深层标记不冒充祖先已判定', () => {
+    expect(moduleKindOf(['pkg/.fatherrc.ts', 'pkg/src/components/Btn.tsx'])).toBe('library')
+    expect(moduleAnchorOf(['pkg/.dumirc.ts'])).toBe('pkg')
+    expect(featureRuleOf('library', 'pkg/src/components/Btn.tsx')?.group).toBe('ui')
+    expect(featureRuleOf('library', 'pkg/src/lib/util.ts')?.group).toBe('config')
+    expect(featureRuleOf('library', 'pkg/src/index.ts')?.group).toBe('entry')
+    // 深层子包的 pom 只够判定子包自身，不许把项目根/src 冒充成已判定模块（P1 守卫的虚拟版）
+    const tree = buildFunctionTree([
+      { path: 'src/main.c', nodeCount: 3 },
+      { path: 'src/api/handler.js', nodeCount: 5 },
+      { path: 'src/api/pom.xml', nodeCount: 0 },
+    ])
+    expect(tree.modules.map((m) => m.root).sort()).toEqual(['src', 'src/api'])
+  })
+
+  it('构建产物与静态资源折叠：.umi-production / pack.* / docs-dist / resources/static', () => {
+    expect(sideKindOf('src/.umi-production/core/a.js')).toBe('thirdParty')
+    expect(sideKindOf('pack.shopProd/rt/a.js')).toBe('thirdParty')
+    expect(sideKindOf('docs-dist/umi.123.js')).toBe('thirdParty')
+    expect(sideKindOf('app/src/main/resources/static/js/index.js')).toBe('assets')
+    expect(sideKindOf('app/src/main/resources/script/calc.js')).toBe('scripts')
+  })
+
+  it('第三方库原样落地不算功能文件：*.min.js 与 pdfjs/；public 下项目自己的文件照常归类', () => {
+    expect(sideKindOf('app/public/js/echarts.min.js')).toBe('thirdParty')
+    expect(sideKindOf('app/public/pdfjs/web/viewer.js')).toBe('thirdParty')
+    expect(sideKindOf('app/public/lib/pdfjs/build/pdf.js')).toBe('thirdParty')
+    // public/ 下项目自己的运行时配置不跟着折叠（仍是业务文件，走功能分组）
+    expect(sideKindOf('app/public/config.js')).toBeUndefined()
   })
 })
 
