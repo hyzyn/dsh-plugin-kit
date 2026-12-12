@@ -113,7 +113,7 @@ describe('卡片预览渲染器：三种模式都要能跑出产物', () => {
     // 「文件」页签被点亮（点了「文件」就应切到它）
     expect(html).toMatch(/cg_tab cg_tabOn"[^>]*>文件</)
     // 夹具里的文件列表真的渲染出来了（空态说明链路没走通）
-    expect(html).toContain('src/index.ts')
+    expect(html, '文件结果没渲染出来').toContain('src/firmware/uart/usart.c')
     // 关键位置断言：结果区必须在「Agent 集成」**之前**（原先在它之后 = 最底部）
     expect(html.indexOf('class="cg_tabs"')).toBeLessThan(html.indexOf('Agent 集成'))
   })
@@ -305,11 +305,13 @@ describe('卡片的两种宿主形态（汇总页在 / 不在）', () => {
 })
 
 describe('汇总页：从卡片搬过来的两档查询 + 初始化索引', () => {
-  it('--tab query：四档都在（上下文 / 影响面 已从卡片搬来）', () => {
+  it('--tab query：三档都在（搜索符号 / 自然语言探索 / 上下文）', () => {
     const html = render(['--summary', '--tab', 'query'], 'codegraph-summary-query.html')
     expect(html, '缺少符号搜索档').toContain('搜索符号')
+    expect(html, '缺少自然语言探索档').toContain('自然语言探索')
     expect(html, '缺少上下文档').toContain('上下文')
-    expect(html, '缺少影响面档').toContain('影响面')
+    // 「影响面」整块已下架（口径错配：affected 只列测试），不许再从任何入口冒出来
+    expect(html, '影响面入口应已下架').not.toContain('影响面')
   })
 
   it('--tab maintenance：已索引时不出现「初始化索引」', () => {

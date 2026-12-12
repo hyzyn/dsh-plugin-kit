@@ -5,7 +5,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  affectedArgs,
   apply,
   contextArgs,
   exploreArgs,
@@ -14,11 +13,10 @@ import {
 } from '../src/index.js'
 
 /*
- * P2「CLI 面补全」：files / affected / explore / context / uninit + 查询参数旋钮。
+ * P2「CLI 面补全」：files / explore / context / uninit + 查询参数旋钮。
  *
  * 这一层的每一条 argv 契约都是**真机读 help 得到**的（不是猜的），所以用例直接钉 argv：
  *   - `files --json --path <cwd> [--filter …] [--pattern …] [--max-depth N]`
- *   - `affected --json --path <cwd> -- <files…>`（位置参数必须落在 `--` 之后）
  *   - `explore --path <cwd> [--max-files N] -- <query>`
  *   - `context --path <cwd> [--max-nodes N] -- <task>`
  *   - `uninit -f -- <cwd>`（**必须带 -f**，见 uninitArgs 注释）
@@ -120,12 +118,6 @@ describe('P2 argv 契约（纯函数）', () => {
     expect(filesArgs('/p', { filter: '', pattern: '' })).toEqual(['files', '--json', '--path', '/p'])
   })
 
-  it('affected：位置参数落在 `--` 之后（文件名以 - 开头也安全）', () => {
-    expect(affectedArgs('/p')).toEqual(['affected', '--json', '--path', '/p', '--'])
-    expect(affectedArgs('/p', ['a.ts', 'b/c.ts']))
-      .toEqual(['affected', '--json', '--path', '/p', '--', 'a.ts', 'b/c.ts'])
-  })
-
   it('explore / context：位置参数在 -- 之后，旋钮在之前', () => {
     expect(exploreArgs('/p', 'locateIndex')).toEqual(['explore', '--path', '/p', '--', 'locateIndex'])
     expect(exploreArgs('/p', 'q', { maxFiles: 3 })).toEqual(['explore', '--path', '/p', '--max-files', '3', '--', 'q'])
@@ -139,7 +131,7 @@ describe('P2 argv 契约（纯函数）', () => {
   })
 })
 
-describe('P2 路由：files / affected / explore / context', () => {
+describe('P2 路由：files / explore / context', () => {
   it('files：透传 filter/pattern/maxDepth', async () => {
     const cli = stubCli('files-cli')
     const { call } = mount(cli, '/p')
@@ -154,29 +146,6 @@ describe('P2 路由：files / affected / explore / context', () => {
     const { call } = mount(stubCli('files-bad'), '/p')
     const out = await call('/api/dsh-codegraph/files', { url: `/api/dsh-codegraph/files?path=${encodeURIComponent(sandbox)}&maxDepth=0` })
     expect(out.status).toBe(400)
-  })
-
-  it('affected：可重复传 files；空列表也能跑（CLI 回 No files provided 且 exit 0）', async () => {
-    const cli = stubCli('affected-cli')
-    const { call } = mount(cli, '/p')
-    const many = await call('/api/dsh-codegraph/affected', {
-      url: `/api/dsh-codegraph/affected?path=${encodeURIComponent(sandbox)}&files=a.ts&files=b/c.ts`,
-    })
-    expect(many.status).toBe(200)
-    expect(argvOf(many.body)).toEqual(['affected', '--json', '--path', sandbox, '--', 'a.ts', 'b/c.ts'])
-
-    const empty = await call('/api/dsh-codegraph/affected', { url: `/api/dsh-codegraph/affected?path=${encodeURIComponent(sandbox)}` })
-    expect(empty.status).toBe(200)
-    expect(argvOf(empty.body)).toEqual(['affected', '--json', '--path', sandbox, '--'])
-  })
-
-  it('affected：文件路径以 - 开头 → 400（值本身会被 commander 吃掉，位置参数挡不住）', async () => {
-    const { call } = mount(stubCli('affected-bad'), '/p')
-    const out = await call('/api/dsh-codegraph/affected', {
-      url: `/api/dsh-codegraph/affected?path=${encodeURIComponent(sandbox)}&files=-weird.ts`,
-    })
-    expect(out.status).toBe(400)
-    expect(String(out.body?.error)).toContain('不能以 - 开头')
   })
 
   it('explore / context：缺 q → 400；正常时回 markdown 文本（output 字段）', async () => {
@@ -198,6 +167,27 @@ describe('P2 路由：files / affected / explore / context', () => {
     const { call } = mount(stubCli('explore-bad'), '/p')
     const out = await call('/api/dsh-codegraph/explore', { url: `/api/dsh-codegraph/explore?path=${encodeURIComponent(sandbox)}&q=x&maxFiles=-1` })
     expect(out.status).toBe(400)
+  })
+
+  it('context：maxNodes 非法 → 400', async () => {
+    // 与 explore 的 maxFiles 同一条门禁（positiveIntParam）：CLI 对 0 / 负数回 exit 0 + 空结果，
+    // 所以必须在进 CLI 之前挡下——否则用户看到的是「没命中」，不是「参数错了」。
+    const { call } = mount(stubCli('context-bad'), '/p')
+    const out = await call('/api/dsh-codegraph/context', { url: `/api/dsh-codegraph/context?path=${encodeURIComponent(sandbox)}&q=x&maxNodes=0` })
+    expect(out.status).toBe(400)
+  })
+
+  it('explore / context：maxFiles / maxNodes 真的进了 argv（不是收下就丢）', async () => {
+    // stub 回显 argv，所以这条钉的是「卡片填的数字 → CLI 参数」这一段闭环：
+    // 路由收了参数却忘了传给 exploreArgs/contextArgs 的话，界面上会「填了没反应」。
+    const { call } = mount(stubCli('knob-args'), '/p')
+    const explore = await call('/api/dsh-codegraph/explore', { url: `/api/dsh-codegraph/explore?path=${encodeURIComponent(sandbox)}&q=frame&maxFiles=2` })
+    expect(explore.status).toBe(200)
+    expect(String(explore.body?.output)).toContain('"--max-files","2"')
+
+    const context = await call('/api/dsh-codegraph/context', { url: `/api/dsh-codegraph/context?path=${encodeURIComponent(sandbox)}&q=frame&maxNodes=7` })
+    expect(context.status).toBe(200)
+    expect(String(context.body?.output)).toContain('"--max-nodes","7"')
   })
 })
 
@@ -359,7 +349,6 @@ describe('P3 门禁矩阵：POST 路由的 body 与回环覆盖（CG32–CG34 �
     expect((await callRemote('/api/dsh-codegraph/metrics')).status).toBe(403)
     expect((await callRemote('/api/dsh-codegraph/diagnose')).status).toBe(403)
     expect((await callRemote('/api/dsh-codegraph/files')).status).toBe(403)
-    expect((await callRemote('/api/dsh-codegraph/affected')).status).toBe(403)
     expect((await callRemote('/api/dsh-codegraph/explore')).status).toBe(403)
     expect((await callRemote('/api/dsh-codegraph/context')).status).toBe(403)
     expect((await callRemote('/api/dsh-codegraph/telemetry')).status).toBe(403)

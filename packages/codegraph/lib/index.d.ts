@@ -358,13 +358,17 @@ export declare function filesArgs(cwd: string, options?: {
     maxDepth?: number;
 }): string[];
 /**
- * `codegraph affected` 参数（P2）：由改动文件反查受影响的测试。
+ * 这条索引边是不是「按名字猜」的（弱边）。
  *
- * 位置参数用 `--` 终止（CG09 的同款理由：文件名以 `-` 开头会被 commander 当选项）。
- * 实测：不给任何文件时 CLI 回 `No files provided. Use file arguments or --stdin.` 且
- * exit 0——所以「空列表」不能当成错误，卡片要原样显示这句话。
+ * 用途：需要区分「精确解析出来的依赖」与「索引兜底猜出来的同名绑定」时用（例如
+ * 反向依赖/影响面的可信度标注）。判据只读 `edges.metadata` 里的 `confidence` /
+ * `resolvedBy`，随索引版本走、不需要维护方法名表——实测按名字表判两头都不准：
+ * 漏掉 `selectOne`，又误伤 0.9 精确解析的同名调用。
+ *
+ * 解析不出来（老索引没这字段、JSON 坏了）一律当**强边**：宁可漏标，也不能把真依赖
+ * 说成猜的——那会让用户白白去核对一次。
  */
-export declare function affectedArgs(cwd: string, files?: string[]): string[];
+export declare function isWeakEdge(metadata: string | null | undefined): boolean;
 /**
  * `codegraph context` 参数（P2）：为一个任务话题组装上下文（相关符号 + 关系 + 代码块）。
  * 与 `explore` 的区别是它面向「一个任务」而不是「一个区域」。

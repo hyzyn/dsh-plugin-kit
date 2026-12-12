@@ -1623,15 +1623,55 @@ export function filesArgs(cwd, options = {}) {
     return args;
 }
 /**
- * `codegraph affected` 参数（P2）：由改动文件反查受影响的测试。
+ * 弱边阈值：`instance-method` / `exact-match` 的置信度 ≤0.7 表示这条边是索引**按名字猜**出来的。
  *
- * 位置参数用 `--` 终止（CG09 的同款理由：文件名以 `-` 开头会被 commander 当选项）。
- * 实测：不给任何文件时 CLI 回 `No files provided. Use file arguments or --stdin.` 且
- * exit 0——所以「空列表」不能当成错误，卡片要原样显示这句话。
+ * 判据来自 codegraph 1.6.0 的 `resolution/name-matcher.js`（`matchMethodCall` 的降级阶梯），
+ * 以及本机 60k 节点索引上的实际分布：
+ *
+ * | resolvedBy / confidence | 来历 | 弱边 |
+ * | --- | --- | --- |
+ * | `instance-method` 0.9、`qualified-name` 0.85/0.95、`import` 0.9/0.95、`exact-match` 0.9 | 按接收者类型/导入精确解析，方法真的在仓库里 | 否 |
+ * | `instance-method` 0.8 | 接收者首字母大写当类名 | 否（保守放行） |
+ * | `instance-method` 0.65 | 全仓同名方法打分，接收者与类名词重叠 ≥2 分就绑 | **是** |
+ * | `instance-method` 0.7 | 全仓只有这一个同名方法，直接绑、不验证 | **是** |
+ * | `exact-match` 0.7 / 0.4 | 接收者被抽取端丢掉，只剩裸名满仓匹配 | **是** |
+ * | `fuzzy` 0.5 | 模糊匹配 | **是** |
+ * | 无 `confidence` | 结构边：接口→实现、`implements`、`imports`、合成边 | 否（砍掉它图当场就断） |
+ * | `framework` 0.7 | 按框架约定推导，误报形态与按名打分不同 | 否（收紧它属于另一件事） |
  */
-export function affectedArgs(cwd, files = []) {
-    const args = ['affected', '--json', '--path', cwd, '--'];
-    return [...args, ...files];
+const WEAK_CONFIDENCE_MAX = 0.7;
+/**
+ * 这条索引边是不是「按名字猜」的（弱边）。
+ *
+ * 用途：需要区分「精确解析出来的依赖」与「索引兜底猜出来的同名绑定」时用（例如
+ * 反向依赖/影响面的可信度标注）。判据只读 `edges.metadata` 里的 `confidence` /
+ * `resolvedBy`，随索引版本走、不需要维护方法名表——实测按名字表判两头都不准：
+ * 漏掉 `selectOne`，又误伤 0.9 精确解析的同名调用。
+ *
+ * 解析不出来（老索引没这字段、JSON 坏了）一律当**强边**：宁可漏标，也不能把真依赖
+ * 说成猜的——那会让用户白白去核对一次。
+ */
+export function isWeakEdge(metadata) {
+    if (typeof metadata !== 'string' || metadata === '')
+        return false;
+    let parsed;
+    try {
+        parsed = JSON.parse(metadata);
+    }
+    catch {
+        return false;
+    }
+    if (parsed === null || typeof parsed !== 'object')
+        return false;
+    const record = parsed;
+    const confidence = typeof record.confidence === 'number' ? record.confidence : undefined;
+    // 没有 confidence 的是结构边（接口→实现等）：它们是图能连起来的前提，不是猜测
+    if (confidence === undefined)
+        return false;
+    const resolvedBy = typeof record.resolvedBy === 'string' ? record.resolvedBy : '';
+    if (resolvedBy === 'fuzzy')
+        return true;
+    return (resolvedBy === 'instance-method' || resolvedBy === 'exact-match') && confidence <= WEAK_CONFIDENCE_MAX;
 }
 /**
  * `codegraph context` 参数（P2）：为一个任务话题组装上下文（相关符号 + 关系 + 代码块）。
@@ -3042,39 +3082,6 @@ generateSummary) {
                     });
                     const { output, data } = await runJson(args, cwd);
                     writeJson(res, 200, { ok: true, path: cwd, files: data, raw: output });
-                }
-                catch (error) {
-                    failCli(res, cwd, error);
-                }
-            },
-        },
-        {
-            kind: 'exact',
-            path: '/api/dsh-codegraph/affected',
-            handler: async (req, res) => {
-                // 由改动文件反查受影响的测试（P2）。实测：空文件列表时 CLI 回
-                // `No files provided. Use file arguments or --stdin.` 且 **exit 0**——
-                // 所以这里不能把它当错误，原样 200 + 文本带回去，由卡片显示。
-                if (!guard(req, res, 'GET'))
-                    return;
-                const params = queryString(req.url);
-                const cwd = resolvePath(params);
-                const invalid = directoryError(cwd);
-                if (invalid !== undefined) {
-                    writeJson(res, 400, { error: invalid });
-                    return;
-                }
-                // `files` 可重复传（?files=a&files=b）；含 `-` 开头的值会被 commander 吃掉，
-                // 位置参数前的 `--` 挡不住「值本身」这种形状，所以在这里先拒。
-                const files = params.getAll('files').map((f) => f.trim()).filter((f) => f !== '');
-                const bad = files.find((f) => f.startsWith('-'));
-                if (bad !== undefined) {
-                    writeJson(res, 400, { error: '文件路径不能以 - 开头: ' + bad });
-                    return;
-                }
-                try {
-                    const { output, data } = await runJson(affectedArgs(cwd, files), cwd);
-                    writeJson(res, 200, { ok: true, path: cwd, affected: data, raw: output });
                 }
                 catch (error) {
                     failCli(res, cwd, error);

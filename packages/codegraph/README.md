@@ -17,7 +17,7 @@
 - **一键初始化**：未初始化的目录有三个入口，都是两步确认——设置卡片、**「项目汇总」页头**（选中项目后**任何页签**都看得见，选完点两下即可）、汇总的「维护」页。跑的都是 `codegraph init`；`index` / `sync` 都要求项目先 init 过。
 - **systemPrompt 分两段，门禁刻意不对等**：`plugin:dsh-codegraph`（order 150，≤70 字符：只说「本机有这个插件、提到就引导用户去开卡片」）与 `plugin:dsh-codegraph:usage`（order 151，≤600 字符：何时用 / 两个入口 / 失败怎么办）。公告段**只看** `announceToAgent` 开关——它讲的是卡片，而卡片路由无条件注册，所以 CLI 探测没落地或失败时它照常注入；usage 段要 `CLI 探测可用 && usageGuidance && 生效路径已索引` 三道全过。两个开关写 settings 命名空间后即时增删 section。
 
-- **「项目汇总」面板（左栏入口）**：左侧栏「新会话」下方与「上下文洞察」「记忆系统」并列，把已索引的项目汇成一页可读摘要。右栏六个页签：概览（文件/定义/关系 + 「这个项目在做什么」+ 进程情况）、结构（目录聚合：树 / 热力）、**功能（可下钻的功能树：模块 → 功能域 → 子功能 → 文件）**（左栏候选 = 宿主侧栏的**工作区** + 有会话的目录 + 默认项目，打开时现并、不需要再手动加一次）、构成（符号类型色带）、查询（符号搜索 / 自然语言探索 / 上下文 / 影响面）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；重建与同步可取消）。
+- **「项目汇总」面板（左栏入口）**：左侧栏「新会话」下方与「上下文洞察」「记忆系统」并列，把已索引的项目汇成一页可读摘要。右栏六个页签：概览（文件/定义/关系 + 「这个项目在做什么」+ 进程情况）、结构（目录聚合：树 / 热力）、**功能（可下钻的功能树：模块 → 功能域 → 子功能 → 文件）**（左栏候选 = 宿主侧栏的**工作区** + 有会话的目录 + 默认项目，打开时现并、不需要再手动加一次）、构成（符号类型色带）、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；重建与同步可取消）。
   功能归类**全部是写死的规则**（特征文件 + 目录 + 文件名，见 `client-src/pure.js` 的 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型。第三方库、测试、一次性脚本、备份与临时目录默认折叠且不计入功能统计——实测 1726 个文件的项目里有 1382 个是 `miniprogram_npm` / 厂商 `Drivers` / `FreeRTOS`，不折叠的话「通讯」会被厂商库塞满。模块类型看**特征文件**而不是目录名（`app.json` / `pom.xml` / `APP/`+`Drivers/` / `mainwindow.cpp`），Keil 工程没有 `CMakeLists.txt` 也认得出固件。网页前端单独一类：构建配置（`vite.config.*` / `next.config.*` / `.umirc.ts`）或 umi 的 `config/config.ts` + `src/pages/` / `src/App.*`——注意判据只用**代码索引里看得到的文件**，`package.json`、`index.html` 这类不进索引，不能当依据。归类漏掉的文件不会被藏起来：模块卡片上直接写「未归类 N」，悬停卡片还能看到类型判定依据（命中的那个特征文件，见 `moduleKindEvidence`）。模块切分按**证据锚点**定起点（`src/App.*` 的模块是项目根而不是 `src`），容器下钻切出却没有任何证据的源码层子目录（典型是单个前端应用的 `src/views`、`src/api`）会并回已被判定类型的祖先模块；`packages/` 这类真容器下的子包不并。构建产物目录（`pack.*`、`.umi-production`、`docs-dist`）与服务端工程打包的 `resources/static` 静态资源同样折叠，不计入功能统计。
   「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开），24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖；关掉它其余页签照常可用。
 
@@ -39,8 +39,7 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 
 卡片覆盖 `status` / `query` / `callers` / `callees` / `impact` / `node` / `sync` / `index` / `init`，并补齐：
 
-- **`explore`**（与 MCP 的 `codegraph_explore` 同输出）、**`context`**（为一个**任务**组装上下文，与 explore 面向「区域」相对）、**`files`**（索引里的文件结构：语言 / 符号数 / 大小）。
-- **`affected`**：由改动文件反向查出**受影响的测试**；**刻意不替你猜改动列表**（不读 `git status`、不猜编辑器状态）。
+- **`explore`**（与 MCP 的 `codegraph_explore` 同输出）、**`context`**（为一个**任务**组装上下文，与 explore 面向「区域」相对）、**`files`**（索引里的文件结构：语言 / 符号数 / 大小）。explore / context 的上限旋钮（`--max-files` / `--max-nodes`）在卡片与汇总面板上都能直接调，留空 = 用 CLI 默认。
 - **`uninit`**：删除 `.codegraph/`（与 `init` 反向，本卡片第二个破坏性动作，两步确认）。**必须带 `-f`**：不带时 CLI 问 `Continue? (y/N)`，而运行器没有 TTY、读到 EOF 就中止且不删除。
 - **`telemetry`**：只读转达上游匿名用量统计状态；**刻意不给开关**（那是用户的全局偏好，由 CLI 自己的 `telemetry on|off` 管）。
 - **查询参数面板**：`query -k/--kind`（类型过滤）、`callers|callees -l/--limit`（CLI 默认 20，会截断大符号）。
@@ -71,7 +70,6 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 | `/api/dsh-codegraph/default-path` | POST | 设为默认项目 `{ path }`（需 `.codegraph/` 里有索引库），同步热切换 MCP |
 | `/api/dsh-codegraph/reprobe` | POST | 重跑一次 `<command> --version` 探测，回 `{ cliAvailable, cliProbeError, cliProbeAt }` 并同步 systemPrompt 门禁 |
 | `/api/dsh-codegraph/files` | GET | 文件结构 `{ path, files, raw }`（`codegraph files --json`）；旋钮 `filter` / `pattern` / `maxDepth` |
-| `/api/dsh-codegraph/affected` | GET | 受影响测试 `{ path, affected, raw }`（`codegraph affected --json -- <files…>`）；`files` 可重复传 |
 | `/api/dsh-codegraph/explore` | GET | 探索 `{ path, query, output }`（`codegraph explore`，与 MCP 的 `codegraph_explore` 同输出，markdown）；旋钮 `maxFiles` |
 | `/api/dsh-codegraph/context` | GET | 任务上下文 `{ path, task, output }`（`codegraph context`，markdown）；旋钮 `maxNodes` |
 | `/api/dsh-codegraph/uninit` | POST | **删除 `.codegraph/`** `{ path }`（`codegraph uninit -f`）；未索引目录回 409；撤销的是索引所在的**根** |

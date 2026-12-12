@@ -249,7 +249,6 @@ try {
     ['/api/dsh-codegraph/node', 'GET', `/api/dsh-codegraph/node?name=locateIndex&path=${encodeURIComponent(projectDir)}`],
     // P2 新增的 CLI 面
     ['/api/dsh-codegraph/files', 'GET', `/api/dsh-codegraph/files?path=${encodeURIComponent(projectDir)}`],
-    ['/api/dsh-codegraph/affected', 'GET', `/api/dsh-codegraph/affected?path=${encodeURIComponent(projectDir)}`],
     ['/api/dsh-codegraph/explore', 'GET', `/api/dsh-codegraph/explore?q=locateIndex&path=${encodeURIComponent(projectDir)}`],
     ['/api/dsh-codegraph/context', 'GET', `/api/dsh-codegraph/context?q=locateIndex&path=${encodeURIComponent(projectDir)}`],
     ['/api/dsh-codegraph/telemetry', 'GET', '/api/dsh-codegraph/telemetry'],

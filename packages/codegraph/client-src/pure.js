@@ -142,10 +142,9 @@ export function shortPath(path) {
  * 查询串拼装（带前导 `?`，没有参数时返回 ''）。
  *
  * CG51：**数组要逐个 append**。以前统一走 `set(key, String(value))`，于是
- * `{ files: ['a.ts', 'b.ts'] }` 被折成 `files=a.ts%2Cb.ts` 一个值——而宿主侧的
- * `/affected` 是按**重复参数**收的（`getAll('files')`），CLI 于是收到一个名叫
- * `a.ts,b.ts` 的、不存在的文件，多文件「影响面」静默返回空结果（单文件才碰巧对）。
- * 抽到这里是因为它在 factory 闭包里测不到（见本文件头注释的取舍）。
+ * `{ files: ['a.ts', 'b.ts'] }` 被折成 `files=a.ts%2Cb.ts` 一个值——而按重复参数
+ * 收的地方（`getAll`）只会看到一个名叫 `a.ts,b.ts` 的东西，多值查询静默返回空
+ * （单值才碰巧对）。抽到这里是因为它在 factory 闭包里测不到（见本文件头注释的取舍）。
  */
 export function buildQuery(params) {
   const search = new URLSearchParams()
@@ -162,6 +161,42 @@ export function buildQuery(params) {
   }
   const text = search.toString()
   return text ? '?' + text : ''
+}
+
+/**
+ * 数字框 → 正整数（空 / 小数 / 负数 → undefined，交给 CLI 用默认值）。
+ *
+ * 为什么不在客户端就报错：卡片上的 `limit` 一直是「非法就回默认」，用户改到一半的
+ * 中间态（空串）不该立刻弹红字；而**真的传了**非正整数给宿主会拿到 400——宿主侧
+ * `positiveIntParam` 会挡（CLI 对 `-1` 回 exit 0 + 空结果，静默失败，必须挡在进
+ * CLI 之前）。所以「非法就传 undefined」和「非法的数字传下去」是两件事，前者是 UX。
+ */
+export function positiveIntText(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return undefined
+  const value = Number(text)
+  return Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+/**
+ * explore / context 的输出是不是「没命中」。
+ *
+ * 为什么要判：两者都把 CLI 的 markdown 原样塞进 `<pre>`，没命中时
+ *   - context 只回 `## Code Context` + `**Query:** …` 两行；
+ *   - explore 回一行 `No relevant code found for "…"`。
+ * 用户看到的是个空框，与「面板坏了」无法区分。判据取 CLI 输出的**结构标记**
+ * （context 的 `### Entry Points` / `### Related Symbols`、explore 的整行提示），
+ * 而不是猜「内容够不够长」——空/非空各有一份**真机抓下来的原样输出**做 fixture
+ * （见 test/client-pure.test.ts），所以输出格式一变这里会红，而不是静默失效。
+ */
+export function queryOutputEmpty(route, output) {
+  if (typeof output !== 'string') return true
+  if (output.trim() === '') return true
+  if (route === 'context') return !/^### (Entry Points|Related Symbols)$/m.test(output)
+  // explore 的「没命中」整行就是**输出本身**（前面没有别的标题），所以锚在整串开头：
+  // 加 m 旗号会让正文中间出现的同一句也算空（探到的源码里就可能有这句）。
+  if (route === 'explore') return /^No relevant code found\b/.test(output.trim())
+  return false
 }
 
 /** P2 项目列表：「多久之前见过」的人话（秒 / 分 / 小时 / 天）。 */

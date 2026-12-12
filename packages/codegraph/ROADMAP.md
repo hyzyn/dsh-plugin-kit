@@ -185,6 +185,24 @@
 
 **落点**：`client-src/pure.js`（SIDE_RE.thirdParty、sideKindOf、evidenceOf 的 father 分支、FEATURE_SPEC.web/server/library、absorbableInto 的 config 段、effectiveRootOf 的虚拟前缀）、`test/client-pure.test.ts`、README 中英两份。
 
+### 影响面（`affected`）下架：口径错配，留着比砍掉贵 ❌ 已移除
+
+**问题**：`codegraph affected` 的定义是「由改动文件反查**受影响的测试**」（按路径正则筛 `*.spec.*` / `*/test/*` 一类），不是「谁依赖我」。实测在 hcckc-backend 上：`StudentExamService`（两个模块的接口）有 **15 个直接引用者、55 个强边可达文件**，但全仓只有 2 个测试文件，页签给出的唯一一条是登录测试——靠两跳按名字猜出来的边（`updateById` 0.65 / `getById` 0.70）从另一个业务模块跨过来的假阳性。结论：这个页签答的问题与日常「改这个接口要动谁」不是同一个；而「该跑哪些测试」是 CI 的活，不该由人在面板上点。之前两轮修的都是它的判据与文案（同名方法名表 → 边置信度 → 可信/猜测分组），成本真实、收益趋零。
+
+**做法**：整块下架——宿主路由 `/api/dsh-codegraph/affected`、卡片「改动文件 + 影响面」查询入口与结果页签、汇总页「影响面」子页签、`affectedArgs` 与依赖链推导（`computeAffectedChains` / `AffectedChainHop` / `AffectedChainResult` / `edgeConfidence`）、纯函数 `resolveChangedFiles` / `groupAffectedByTrust` 全部删除；README 中英两处描述与 `scripts/verify-codegraph-host-contract.mjs` 的路由契约同步。
+
+**保留** `isWeakEdge`：它只读 `edges.metadata` 的 `confidence` / `resolvedBy` 判断「这条边是不是按名字猜的」，与具体功能解耦，后续接 `impact`（按符号查依赖、带深度旋钮）时还要用它区分可信跳与猜测跳。
+
+**验证**：路由 404、卡片与汇总页入口消失（真机刷新页签数与按钮）、全仓闸门绿；`isWeakEdge` 的判定矩阵用例保留。
+
+### 查询页的三处可用性补丁：中文示例、空结果、上限旋钮 ✅
+
+**问题**（真机逐条量的，不是推测）：① 探索的 placeholder 写的是「一句话，例如『串口帧解析的入口在哪』」，而 codegraph 只按符号名/路径做**词法**匹配——在 hcckc-backend（2165 个文件）上纯中文句子 `考生提交考试答案` / `考试` 一律返回 `No relevant code found`，`context` 则只回两行标题；等于把**必然失败**的示范印在引导位上。② 没命中时两者都把 CLI 的 markdown 原样塞进 `<pre>`，用户看到一块空白，与「面板坏了」分不清。③ `--max-files` / `--max-nodes` 宿主早就收（`positiveIntParam` 挡非正整数），客户端**从不传**，于是永远吃 CLI 默认（实测同一句查询默认到 117 符号 / 7 文件，塞进 260px 高的 `<pre>` 里滚不动）。
+
+**做法**：① placeholder 与两句说明改成英文标识符示例（中英），`client-pure.test.ts` 加守卫——这两处必须含 ASCII 单词、旧中文示例不许回来；② 纯函数 `queryOutputEmpty(route, output)` 判「没命中」（context 认 `### Entry Points` / `### Related Symbols`、explore 认整串开头的 `No relevant code found`，不做子串匹配），汇总页与卡片的 `renderOutputBody` 都换成「没有命中 + 换成英文类名/方法名」的空态，fixture 用真机抓下来的原样输出（空/非空各两条）；③ 纯函数 `positiveIntText` 把数字框归一成「正整数或 undefined」，explore 带 `maxFiles`、context 带 `maxNodes`，留空即不传；卡片与汇总页各加一个数字框。顺手修掉 README 中英两份里「查询页含影响面」的过期描述与 `runQuery` 上方「改动文件」的残留注释。
+
+**验证**：真机（3082）——placeholder 与说明已是英文示例；`考生提交考试答案` → 「没有命中」而不是空框；`文件上限 = 2` 时同一句 `StudentExamServiceImpl submitExam` 从「117 符号 / 7 文件」降到 **63 符号 / 2 文件**（页面里数到 2 个文件段）。用例侧：`queryOutputEmpty` 正反 + 锚点不被中间句误判、`positiveIntText` 的非法集合、路由 `maxNodes=0 → 400`、以及「stub 回显 argv 里真的出现 `--max-files 2` / `--max-nodes 7`」。全仓 4493 用例绿。
+
 ### 卡片与项目汇总的分工：索引维护 / 符号查询搬家 ✅
 
 **问题**：PS1 落地「项目汇总」之后，**同一组能力有了两个入口**：设置卡片里有「索引维护」（Sync / 重建 / 清理锁 / 撤销索引）和「搜索与查询 + 结果区」（搜索 / 探索 / 上下文 / 文件 / 影响面），汇总页的维护页与查询页又各来一套。这与 [docs/conventions.md](../../docs/conventions.md) § 客户端设置面「内联优先」批评过的「同一份表单两个入口会让人以为有两套设置」是同一类病，只是从「表单」换成了「操作」。反过来也不能直接砍掉卡片：汇总页挂的是两个**可选**槽位（`sidebar.panellist` + keyed `main`），老宿主上它根本不存在。

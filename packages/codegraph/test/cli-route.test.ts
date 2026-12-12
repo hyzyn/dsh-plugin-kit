@@ -17,6 +17,7 @@
  * 而 Windows 恰好是这条链路唯一出过 ENOENT 的平台。
  */
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -24,7 +25,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 // 只取 rmStubDir：本文件**自己**有 writeStubCli（带按名缓存与 writeStubCliAt），
 // 从 helper 再导一个同名函数会把它覆盖掉（实测：52 条用例全红）。
 import { rmStubDir } from './stub-cli.js'
-import { apply, describeMcpToolState, staleReasonsFromStatus } from '../src/index.js'
+import { apply, describeMcpToolState, isWeakEdge, staleReasonsFromStatus } from '../src/index.js'
 import type { McpSyncStatus, ProbeTuning } from '../src/index.js'
 
 const POSIX = process.platform !== 'win32'
@@ -1603,5 +1604,35 @@ describe('P1 索引生命周期：staleReasonsFromStatus（自动重建的判定
     expect(staleReasonsFromStatus({ version: '1.6.0', index: { builtWithVersion: '1.6.0' } })).toEqual([])
     // 提取器版本相等也不算
     expect(staleReasonsFromStatus({ index: { builtWithExtractionVersion: 25, currentExtractionVersion: 25 } })).toEqual([])
+  })
+})
+
+/** 边的 metadata 形态（取自真实索引：解析器把置信度与解析策略写进 edges.metadata） */
+const EDGE_STRONG = '{"confidence":0.9,"resolvedBy":"import"}'
+const EDGE_WEAK_UPDATE = '{"confidence":0.65,"resolvedBy":"instance-method"}'
+const EDGE_WEAK_GET = '{"confidence":0.7,"resolvedBy":"exact-match"}'
+
+describe('弱边判定（isWeakEdge）：看边的解析置信度，不看方法名', () => {
+  it('instance-method / exact-match ≤0.7 与 fuzzy 算猜测；结构边、精确解析、framework 放行', () => {
+    // 没有 confidence 的是结构边（接口→实现、implements、合成边）——图能连起来靠它，不是猜测
+    expect(isWeakEdge(null)).toBe(false)
+    expect(isWeakEdge('')).toBe(false)
+    expect(isWeakEdge('{"synthesizedBy":"jsx-render","via":"X"}')).toBe(false)
+    // 精确解析：按接收者类型/导入解析，方法真的在仓库里
+    expect(isWeakEdge('{"confidence":0.9,"resolvedBy":"instance-method"}')).toBe(false)
+    expect(isWeakEdge('{"confidence":0.85,"resolvedBy":"qualified-name"}')).toBe(false)
+    expect(isWeakEdge('{"confidence":0.8,"resolvedBy":"instance-method"}')).toBe(false)
+    // 按名字猜：全仓同名打分 0.65 / 唯一同名直接绑 0.7 / 裸名满仓匹配 0.7、0.4 / 模糊 0.5
+    expect(isWeakEdge(EDGE_WEAK_UPDATE)).toBe(true)
+    expect(isWeakEdge('{"confidence":0.7,"resolvedBy":"instance-method"}')).toBe(true)
+    expect(isWeakEdge(EDGE_WEAK_GET)).toBe(true)
+    expect(isWeakEdge('{"confidence":0.4,"resolvedBy":"exact-match"}')).toBe(true)
+    expect(isWeakEdge('{"confidence":0.5,"resolvedBy":"fuzzy"}')).toBe(true)
+    // framework 是框架约定推导（误报形态与按名打分不同）：刻意放行，收紧它属于另一件事
+    expect(isWeakEdge('{"confidence":0.7,"resolvedBy":"framework"}')).toBe(false)
+    // 脏数据不炸、也不误伤：解析不出来一律当强边（宁可漏标，不把真依赖说成猜的）
+    expect(isWeakEdge('not json')).toBe(false)
+    expect(isWeakEdge('null')).toBe(false)
+    expect(isWeakEdge('{"confidence":"0.4"}')).toBe(false)
   })
 })

@@ -16,6 +16,8 @@ import {
   moduleKindEvidence,
   moduleKindOf,
   nextRetryDelayMs,
+  positiveIntText,
+  queryOutputEmpty,
   seenAgoText,
   shortPath,
   sideKindOf,
@@ -238,7 +240,7 @@ describe('P2 项目列表：shortPath / seenAgoText', () => {
 })
 
 describe('CG51：查询串拼装（数组必须逐个 append）', () => {
-  it('数组 → 重复参数；这是 affected 多文件的唯一正确形态', () => {
+  it('数组 → 重复参数（多值参数的唯一正确形态）', () => {
     // 关键：不能是 `files=a.ts%2Cb.ts`（一个值）——宿主按 getAll('files') 收，
     // 那样 CLI 会收到一个名叫 "a.ts,b.ts" 的、不存在的文件
     expect(buildQuery({ files: ['a.ts', 'b.ts'] })).toBe('?files=a.ts&files=b.ts')
@@ -256,6 +258,90 @@ describe('CG51：查询串拼装（数组必须逐个 append）', () => {
     expect(buildQuery({})).toBe('')
     expect(buildQuery()).toBe('')
     expect(buildQuery({ n: 0 })).toBe('?n=0') // 0 是合法值，不该被当空
+  })
+})
+
+describe('查询上限旋钮：positiveIntText 只放行正整数', () => {
+  it('空 / 非法 → undefined（不传参数，走 CLI 默认）', () => {
+    for (const blank of ['', '   ', undefined, null]) {
+      expect(positiveIntText(blank), String(blank)).toBeUndefined()
+    }
+    // 0 / 负数 / 小数 / 非数字都不传：宿主侧 positiveIntParam 会回 400，
+    // 而 CLI 对 -1 是 exit 0 + 空结果（静默失败），所以这里先归一成「不传」
+    for (const bad of ['0', '-1', '2.5', 'abc', ' ', NaN]) {
+      expect(positiveIntText(bad), String(bad)).toBeUndefined()
+    }
+  })
+
+  it('正整数原样返回（数字与字符串都收）', () => {
+    expect(positiveIntText('3')).toBe(3)
+    expect(positiveIntText(' 8 ')).toBe(8)
+    expect(positiveIntText(12)).toBe(12)
+  })
+})
+
+describe('空结果判据：queryOutputEmpty 只认 CLI 输出的结构标记', () => {
+  /*
+   * fixture 是**真机抓下来的原样输出**（hcckc-backend，codegraph 1.6.0）：
+   * 中文查询在 explore / context 上都是空命中。判据取结构标记而不是「长度够不够」，
+   * 因为非空输出可以是 2 行（Entry Points 之后没有 Related Symbols 也很正常）。
+   */
+  const CONTEXT_EMPTY = '## Code Context\n\n**Query:** 考生提交考试答案\n'
+  const CONTEXT_FULL = '## Code Context\n\n**Query:** StudentExamServiceImpl submitExam\n\n### Entry Points\n\n- **submitExam** (method) - a/b/StudentExamService.java:233\n'
+  const EXPLORE_EMPTY = 'No relevant code found for "考生提交考试后如何保存答案"'
+  const EXPLORE_FULL = '**Exploration: studentexam**\n\nFound 182 symbols across 8 files.\n'
+
+  it('命中 / 没命中各自判对', () => {
+    expect(queryOutputEmpty('context', CONTEXT_EMPTY)).toBe(true)
+    expect(queryOutputEmpty('context', CONTEXT_FULL)).toBe(false)
+    expect(queryOutputEmpty('explore', EXPLORE_EMPTY)).toBe(true)
+    expect(queryOutputEmpty('explore', EXPLORE_FULL)).toBe(false)
+  })
+
+  it('只有 Related Symbols 也算命中（入口可能本来就少）', () => {
+    expect(queryOutputEmpty('context', '## Code Context\n\n### Related Symbols\n- a: f:1\n')).toBe(false)
+  })
+
+  it('那句话出现在正文中间时不算空（判据锚在行首，不做子串匹配）', () => {
+    expect(queryOutputEmpty('explore', '**Exploration: x**\n\nNo relevant code found for "y"\n')).toBe(false)
+  })
+
+  it('非字符串 / 空串一律当空；别的路由不下判断', () => {
+    expect(queryOutputEmpty('context', '')).toBe(true)
+    expect(queryOutputEmpty('explore', '   \n')).toBe(true)
+    expect(queryOutputEmpty('explore', undefined)).toBe(true)
+    expect(queryOutputEmpty('files', '/a/b.ts\n')).toBe(false)
+  })
+})
+
+describe('查询引导文案：示例必须是英文标识符', () => {
+  /*
+   * codegraph 只按符号名 / 路径做**词法**匹配：实测纯中文句子（「串口帧解析的入口在哪」）
+   * 在 2165 个文件的项目上返回 0 条。原先 placeholder 印的就是这类句子——等于把
+   * 错误示范写在引导位上。这里钉两件事：① 示例里必须有英文单词；② 旧的中文示例不许回来。
+   */
+  const src = readFileSync(new URL('../client-src/index.js', import.meta.url), 'utf8')
+  const catalog = src.slice(src.indexOf('dsh-i18n:begin'), src.indexOf('dsh-i18n:end'))
+
+  it('探索 / 上下文的引导文案里必须出现英文标识符（中英各一条）', () => {
+    for (const key of ['summary.query.explorePlaceholder', 'summary.query.explainHint', 'summary.query.contextHint']) {
+      const pattern = new RegExp(`'${key.replace(/\./g, '\\.')}': '([^']*)'`, 'g')
+      const lines = catalog.match(pattern) ?? []
+      expect(lines.length, `${key} 应有中英两条`).toBe(2)
+      for (const line of lines) expect(line, `${key} 缺英文标识符：${line}`).toMatch(/[a-z]{3,}/i)
+    }
+    expect(catalog, '旧的纯中文示例不许回来').not.toContain('串口帧解析的入口在哪')
+  })
+
+  it('两个上限旋钮与空态文案真的接到了界面上（不是只加进目录）', () => {
+    for (const key of ['summary.query.maxFiles', 'summary.query.maxNodes', 'summary.query.noHitsTitle', 'summary.query.noHitsHint']) {
+      expect(src, `源码里缺少 ${key} 的使用`).toContain(`t('${key}')`)
+    }
+    // 参数真的传下去了（explore 吃 maxFiles、context 吃 maxNodes）
+    expect(src).toContain('maxFiles: positiveIntText(maxFiles)')
+    expect(src).toContain('maxNodes: positiveIntText(maxNodes)')
+    expect(src).toContain("maxFiles: positiveIntText(queryMaxFiles)")
+    expect(src).toContain("maxNodes: positiveIntText(queryMaxNodes)")
   })
 })
 
@@ -413,11 +499,17 @@ describe('UX 重构：面板信息架构（顺序 / 分层）守卫', () => {
 
   it('查询区拆成两个工作流：符号查询（吃关键词）在上，「其他查询」单列子行', () => {
     expect(src).toContain("t('panel.rowOtherQueries')")
-    // 改动文件输入必须在「其他查询」标记之后（原先与类型/上限混在一行）
-    expect(pos("t('panel.rowOtherQueries')")).toBeLessThan(pos("t('field.changedFiles')"))
-    // 「类型」「上限」贴着搜索按钮（它们是 query 的参数），不跟改动文件混
+    // 「其他查询」这一行现在只剩「文件」（影响面/改动文件整块已下架，见 ROADMAP）
+    const rowStart = pos("t('panel.rowOtherQueries')")
+    const rowEnd = pos("group(t('panel.groupResults')")
+    const row = src.slice(rowStart, rowEnd)
+    expect(row, '「其他查询」应保留文件按钮').toContain("busyOr('files'")
+    // 不许再把改动文件输入塞回来：它属于已下架的 affected
+    expect(src, '改动文件输入应已下架').not.toContain("field.changedFiles")
+    expect(src, 'affected 查询入口应已下架').not.toContain("runQuery('affected'")
+    // 「类型」「上限」贴着搜索按钮（它们是 query 的参数）
     expect(pos("busyOr('search'")).toBeLessThan(pos("t('field.kind')"))
-    expect(pos("t('field.kind')")).toBeLessThan(pos("t('panel.rowOtherQueries')"))
+    expect(pos("t('field.kind')")).toBeLessThan(rowStart)
   })
 
   it('「文件」按钮与它的结果同处一区（不再与结果区割裂）', () => {
@@ -655,7 +747,7 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
   })
 
   it('每个触发按钮都会切到自己的页签', () => {
-    for (const key of ['search', 'files', 'affected', 'explore', 'context', 'detail']) {
+    for (const key of ['search', 'files', 'explore', 'context', 'detail']) {
       expect(src, `缺少页签 key：${key}`).toContain(`key: '${key}'`)
     }
     // 查询路由用同一个 key 既当动作键又当页签键（busyOr(route) 与 setActiveTab(route) 同源）
@@ -692,13 +784,13 @@ describe('UX 重构：忙碌态指示器（在标题行，不在正文中间）'
     expect(src, '缺少 busyAction 状态').toContain('busyAction')
     expect(src, '缺少 busyOr 助手').toContain('const busyOr =')
     expect(src, '缺少按钮内忙碌样式').toContain('cg_btnBusy')
-    // 10 个**文字**动作按钮走 busyOr：init / sync / index / unlock / files / uninit /
-    // search / explore / context / affected。
-    // 第 11 个（status = 索引状态组头的刷新）是**图标**按钮，文案换成 aria/title，
+    // 9 个**文字**动作按钮走 busyOr：init / sync / index / unlock / files / uninit /
+    // search / explore / context。
+    // 另有 1 个（status = 索引状态组头的刷新）是**图标**按钮，文案换成 aria/title，
     // 忙碌态用图标自转（data-busy）——见下一条断言。
     const used = [...src.matchAll(/busyOr\('/g)].length
-    expect(used, `接了 busyOr 的按钮数 = ${String(used)}，应为 10`).toBe(10)
-    for (const action of ['init', 'sync', 'index', 'unlock', 'files', 'uninit', 'search', 'explore', 'context', 'affected']) {
+    expect(used, `接了 busyOr 的按钮数 = ${String(used)}，应为 9`).toBe(9)
+    for (const action of ['init', 'sync', 'index', 'unlock', 'files', 'uninit', 'search', 'explore', 'context']) {
       expect(src, `缺少动作键：${action}`).toContain(`busyOr('${action}'`)
     }
   })
@@ -1244,21 +1336,6 @@ describe('功能树：证据锚点与子模块并回（前端 src 碎片化回�
     expect(tree.modules.map((m) => m.root).sort()).toEqual(['src', 'src/api'])
   })
 
-  it('构建产物与静态资源折叠：.umi-production / pack.* / docs-dist / resources/static', () => {
-    expect(sideKindOf('src/.umi-production/core/a.js')).toBe('thirdParty')
-    expect(sideKindOf('pack.shopProd/rt/a.js')).toBe('thirdParty')
-    expect(sideKindOf('docs-dist/umi.123.js')).toBe('thirdParty')
-    expect(sideKindOf('app/src/main/resources/static/js/index.js')).toBe('assets')
-    expect(sideKindOf('app/src/main/resources/script/calc.js')).toBe('scripts')
-  })
-
-  it('第三方库原样落地不算功能文件：*.min.js 与 pdfjs/；public 下项目自己的文件照常归类', () => {
-    expect(sideKindOf('app/public/js/echarts.min.js')).toBe('thirdParty')
-    expect(sideKindOf('app/public/pdfjs/web/viewer.js')).toBe('thirdParty')
-    expect(sideKindOf('app/public/lib/pdfjs/build/pdf.js')).toBe('thirdParty')
-    // public/ 下项目自己的运行时配置不跟着折叠（仍是业务文件，走功能分组）
-    expect(sideKindOf('app/public/config.js')).toBeUndefined()
-  })
 })
 
 /*

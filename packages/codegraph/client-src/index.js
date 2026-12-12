@@ -24,6 +24,8 @@ import {
   fmtNum,
   fmtTime,
   nextRetryDelayMs,
+  positiveIntText,
+  queryOutputEmpty,
   seenAgoText,
   shortPath,
   staleReasons,
@@ -62,7 +64,7 @@ window.__ModuleLoader__.load({
     const I18N_NS = 'codegraph'
     const I18N_ZH = {
       'card.desc': '代码图谱：索引状态、符号搜索、callers/callees/impact、一键 sync/index。',
-      'card.summary': '代码图谱：索引状态、符号搜索、探索/上下文、影响面分析、一键 sync/index。',
+      'card.summary': '代码图谱：索引状态、符号搜索、探索/上下文、一键 sync/index。',
       'panel.title': 'Codegraph 控制台',
       'panel.tabSearch': '搜索结果',
       'panel.tabDetail': '符号详情',
@@ -107,8 +109,6 @@ window.__ModuleLoader__.load({
       'panel.kindTitle': 'codegraph query -k/--kind：按节点类型过滤（function / class / method / interface / type_alias / constant / variable / property / file / import）',
       'panel.limitTitle': 'codegraph query -l/--limit：返回条数上限（默认 20）。callers/callees 也吃这个值',
       'panel.filesTitle': 'codegraph files --json：列出索引里的文件结构（语言 / 符号数 / 大小）。不吃搜索框的关键词',
-      'panel.affectedTitle': 'codegraph affected <files…>：由改动文件反查受影响的测试。一行一个，也可用逗号分隔；留空则 CLI 回「No files provided」',
-      'panel.affectedButtonTitle': 'codegraph affected <files>：由改动文件反查受影响的测试。用左侧「改动文件」里的列表',
       'panel.symbolDetail': '符号详情：{name}',
       'panel.callers': '调用者 (callers)',
       'panel.callees': '被调用 (callees)',
@@ -142,14 +142,11 @@ window.__ModuleLoader__.load({
       'btn.explore': '探索',
       'btn.context': '上下文',
       'btn.files': '文件',
-      'btn.affected': '影响面',
       'field.kind': '类型',
       'field.limit': '上限',
-      'field.changedFiles': '改动文件',
       'placeholder.projectPath': '项目路径（留空使用默认）',
       'placeholder.searchSymbol': '搜索符号，例如 definePlugin',
       'placeholder.kindAny': '任意（function…）',
-      'placeholder.changedFiles': '如 packages/codegraph/src/index.ts（点「影响面」查询）',
       'check.followSession': '跟随当前项目',
       'check.announce': '向 agent 公告能力',
       'check.guidance': '注入使用指引',
@@ -238,8 +235,6 @@ window.__ModuleLoader__.load({
       'msg.assembling': '组装中…',
       'msg.readingFiles': '读取文件结构…',
       'msg.reading': '读取中…',
-      'msg.analyzingImpact': '分析影响面…',
-      'msg.analyzing': '分析中…',
       'msg.querying': '查询中…',
       'msg.reprobing': '重新探测 CLI…',
       'msg.collectingDiagnostics': '收集诊断信息…',
@@ -391,25 +386,27 @@ window.__ModuleLoader__.load({
       'summary.query.byName': '搜索符号',
       'summary.query.byText': '自然语言探索',
       'summary.query.placeholder': '符号名，例如 parseFrame',
-      'summary.query.explorePlaceholder': '一句话，例如「串口帧解析的入口在哪」',
+      // 示例必须写成**英文标识符**：codegraph 只按符号名/路径做词法匹配，中文句子实测
+      // 一条都命中不了（placeholder 里放中文示例 = 教用户做一件必然失败的事）。
+      'summary.query.explorePlaceholder': '英文关键词或一句话，例如 where is the frame parser',
       'summary.query.searching': '搜索中…',
       'summary.query.empty': '没有匹配结果',
       'summary.query.hint': '搜到结果后点一行可以看它被谁调用。',
       'summary.query.exploreFailed': '探索失败：{error}',
+      'summary.query.noHitsTitle': '没有命中',
+      'summary.query.noHitsHint': '换代码里真实出现的英文类名或方法名试试，例如 StudentExamServiceImpl submitExam。',
       'summary.query.callers': '被谁调用',
       'summary.query.callersLoading': '正在查调用方…',
       'summary.query.noCallers': '没有调用方记录',
       'summary.query.context': '上下文',
-      'summary.query.affected': '影响面',
-      'summary.query.contextHint': '用一句话描述要找的代码，返回它周围的上下文（原文 + 关系）。',
-      'summary.query.affectedHint': '填改动过的文件，列出会被影响到的符号。',
-      'summary.query.affectedPlaceholder': '改动文件，逗号或换行分隔，例如 src/a.ts',
-      'summary.query.affectedEmpty': '这些改动没有影响到已索引的测试',
-      'summary.query.affectedMeta': '{tests} 个受影响测试 · 遍历 {deps} 个依赖',
-      'summary.query.affectedChanged': '改动文件：{files}',
+      'summary.query.contextHint': '用英文标识符描述这块代码：返回入口符号 + 一跳关系 + 代码块。',
       'summary.query.mode': '查询方式',
       'summary.query.idleTitle': '输入关键词开始查询',
-      'summary.query.explainHint': '用一句话描述你要找的东西，交给 codegraph 探索。',
+      'summary.query.explainHint': 'codegraph 只认代码里的英文标识符（类名 / 方法名 / 字段名），中文描述不会命中。',
+      'summary.query.maxFiles': '文件上限',
+      'summary.query.maxFilesTitle': 'explore 最多取几个文件的源码（空 = CLI 默认）',
+      'summary.query.maxNodes': '符号上限',
+      'summary.query.maxNodesTitle': 'context 最多包含几个符号（空 = CLI 默认）',
       // —— 维护页 ——
       'summary.maintenance.loading': '正在读取索引状态…',
       'summary.maintenance.failed': '读取失败：{error}',
@@ -547,8 +544,6 @@ window.__ModuleLoader__.load({
       'panel.kindTitle': 'codegraph query -k/--kind: filter by node kind (function / class / method / interface / type_alias / constant / variable / property / file / import)',
       'panel.limitTitle': 'codegraph query -l/--limit: maximum number of results (default 20). callers/callees use it too',
       'panel.filesTitle': 'codegraph files --json: list the file structure in the index (language / symbol count / size). Does not use the search box keyword',
-      'panel.affectedTitle': 'codegraph affected <files…>: find the tests affected by the changed files. One per line or comma-separated; leaving it empty makes the CLI answer “No files provided”',
-      'panel.affectedButtonTitle': 'codegraph affected <files>: find the tests affected by the changed files. Uses the list in “Changed files” on the left',
       'panel.symbolDetail': 'Symbol detail: {name}',
       'panel.callers': 'Callers',
       'panel.callees': 'Callees',
@@ -582,14 +577,11 @@ window.__ModuleLoader__.load({
       'btn.explore': 'Explore',
       'btn.context': 'Context',
       'btn.files': 'Files',
-      'btn.affected': 'Impact',
       'field.kind': 'Kind',
       'field.limit': 'Limit',
-      'field.changedFiles': 'Changed files',
       'placeholder.projectPath': 'Project path (leave empty to use the default)',
       'placeholder.searchSymbol': 'Search symbols, e.g. definePlugin',
       'placeholder.kindAny': 'Any (function…)',
-      'placeholder.changedFiles': 'e.g. packages/codegraph/src/index.ts (then click “Impact”)',
       'check.followSession': 'Follow the current project',
       'check.announce': 'Announce capabilities to the agent',
       'check.guidance': 'Inject usage guidance',
@@ -678,8 +670,6 @@ window.__ModuleLoader__.load({
       'msg.assembling': 'Assembling…',
       'msg.readingFiles': 'Reading file structure…',
       'msg.reading': 'Reading…',
-      'msg.analyzingImpact': 'Analyzing impact…',
-      'msg.analyzing': 'Analyzing…',
       'msg.querying': 'Querying…',
       'msg.reprobing': 'Reprobing the CLI…',
       'msg.collectingDiagnostics': 'Collecting diagnostics…',
@@ -831,25 +821,25 @@ window.__ModuleLoader__.load({
       'summary.query.byName': 'Search symbols',
       'summary.query.byText': 'Natural-language explore',
       'summary.query.placeholder': 'Symbol name, e.g. parseFrame',
-      'summary.query.explorePlaceholder': 'One sentence, e.g. “where does the serial frame parser start”',
+      'summary.query.explorePlaceholder': 'English keywords or a sentence, e.g. where is the frame parser',
       'summary.query.searching': 'Searching…',
       'summary.query.empty': 'No matches',
       'summary.query.hint': 'Click a row to see who calls it.',
       'summary.query.exploreFailed': 'Explore failed: {error}',
+      'summary.query.noHitsTitle': 'Nothing matched',
+      'summary.query.noHitsHint': 'Try an English class or method name that actually appears in the code, e.g. StudentExamServiceImpl submitExam.',
       'summary.query.callers': 'Called by',
       'summary.query.callersLoading': 'Looking up callers…',
       'summary.query.noCallers': 'No caller records',
       'summary.query.context': 'Context',
-      'summary.query.affected': 'Impact',
-      'summary.query.contextHint': 'Describe the code in one sentence; returns its surrounding context (source + relations).',
-      'summary.query.affectedHint': 'List the changed files to see which symbols are affected.',
-      'summary.query.affectedPlaceholder': 'Changed files, comma or newline separated, e.g. src/a.ts',
-      'summary.query.affectedEmpty': 'These changes affect no indexed tests',
-      'summary.query.affectedMeta': '{tests} affected tests · {deps} dependents traversed',
-      'summary.query.affectedChanged': 'Changed files: {files}',
+      'summary.query.contextHint': 'Describe the code with English identifiers: entry symbols + one-hop relations + code blocks.',
       'summary.query.mode': 'Query mode',
       'summary.query.idleTitle': 'Type a keyword to start',
-      'summary.query.explainHint': 'Describe what you are looking for in one sentence; codegraph will explore it.',
+      'summary.query.explainHint': 'codegraph only lexically matches English identifiers (class / method / field names); a Chinese description finds nothing.',
+      'summary.query.maxFiles': 'Max files',
+      'summary.query.maxFilesTitle': 'How many files of source explore may include (empty = CLI default)',
+      'summary.query.maxNodes': 'Max symbols',
+      'summary.query.maxNodesTitle': 'How many symbols context may include (empty = CLI default)',
       // —— Maintenance tab ——
       'summary.maintenance.loading': 'Reading index status…',
       'summary.maintenance.failed': 'Could not read: {error}',
@@ -1290,6 +1280,7 @@ window.__ModuleLoader__.load({
       '.cgs_sectionBody{display:flex;flex-direction:column;gap:10px;padding:12px 14px;min-width:0}',
       '.cgs_text{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}',
       '.cgs_muted{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.cgs_chain{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}',
       // 语言构成：等宽字体让 javascript / typescript 这类名字对齐，读起来像数据不像正文。
       '.cgs_chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
       '.cgs_chip{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;corner-shape:round;font-size:11px;line-height:16px;font-weight:500;font-family:var(--ds-font-family-code);color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1)}',
@@ -1442,6 +1433,8 @@ window.__ModuleLoader__.load({
       // 数字输入走宿主输入档：显式 height + token 圆角。
       '.cgs_numInput{flex:none;width:76px;height:30px;box-sizing:border-box;padding:0 8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit}',
       '.cgs_numInput:focus{border-color:var(--dsw-alias-state-business-primary)}',
+      // 查询输入行里的上限旋钮：一行小字 + 数字框，不抢主输入框的宽度（flex 里不收 flex）。
+      '.cgs_knob{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;cursor:pointer}',
       '.cgs_textarea{width:100%;box-sizing:border-box;padding:8px 10px;min-height:60px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-sm);outline:0;font-family:inherit;resize:vertical}',
       '.cgs_rowTop{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}',
       // 「原始 JSON」的抽屉头：**整行可点**，右侧一个会转的箭头。此前是一枚描边小按钮
@@ -1532,7 +1525,7 @@ window.__ModuleLoader__.load({
     }
 
     // CG51：查询串拼装已抽到 client-src/pure.js 的 buildQuery（数组逐个 append，
-    // 否则 affected 的多文件会被折成 "a.ts,b.ts" 一个值），构建时内联进本 factory。
+    // 否则数组会被折成 "a,b" 一个值），构建时内联进本 factory。
     const qs = (params) => buildQuery(params)
 
     /* ======================== 运行时会话引用 ======================== */
@@ -1668,7 +1661,7 @@ window.__ModuleLoader__.load({
     // CG11 的 staleReasons 已抽到 client-src/pure.js（可直接进 vitest），构建时内联进本
     // factory；此处只留调用点（面板警告行）。
 
-    /** 关系列表（callers / callees / affected 共用）；超过 REL_LIMIT 条给出截断计数（CG17）。 */
+    /** 关系列表（callers / callees 共用）；超过 REL_LIMIT 条给出截断计数（CG17）。 */
     const relList = (title, items, emptyText) => {
       const truncated = truncationNote(items.length, REL_LIMIT, t)
       return jsxs('div', {
@@ -1707,19 +1700,18 @@ window.__ModuleLoader__.load({
      * 所以新增一种查询时只需在这里加一行、在按钮上接一次 busyOr/setActiveTab。
      *
      * label 写成 **getter**：这是模块级常量，直接 `t(...)` 会在模块加载时求值、把语言冻住
-     * （mcp 的 STATUS_TEXT 踩过这个坑）。`文件` / `影响面` / `探索` / `上下文` 四个页签与
+     * （mcp 的 STATUS_TEXT 踩过这个坑）。`文件` / `探索` / `上下文` 三个页签与
      * 同名按钮用的是同一批键——两处文案本来就是同一个词，共用一个键免得两边译文漂开。
      */
     const RESULT_TABS = [
       { key: 'search', get label() { return t('panel.tabSearch') } },
       { key: 'files', get label() { return t('btn.files') } },
-      { key: 'affected', get label() { return t('btn.affected') } },
       { key: 'explore', get label() { return t('btn.explore') } },
       { key: 'context', get label() { return t('btn.context') } },
       { key: 'detail', get label() { return t('panel.tabDetail') } },
     ]
     /** 会被「索引变化」弄陈旧的那几个页签（重建 / 撤销后要清掉）。 */
-    const INDEX_RESULT_TABS = ['files', 'affected', 'explore', 'context']
+    const INDEX_RESULT_TABS = ['files', 'explore', 'context']
 
     /**
      * explore / context / files 这类输出的渲染上限（字符）。
@@ -1731,9 +1723,20 @@ window.__ModuleLoader__.load({
      */
     const OUTPUT_LIMIT = 4000
 
-    /** 单个查询结果（files / affected / explore / context）的正文。 */
+    /** 单个查询结果（files / explore / context）的正文。 */
     const renderOutputBody = (output) => {
       if (output.text !== '') {
+        // 没命中不当成正文渲染：explore 只回一行 `No relevant code found …`、context 只回
+        // 两行标题，原样塞进 <pre> 就是「一块空白」，与「卡片坏了」分不清。判据在 pure.js
+        // （正反都有真机抓下来的原样输出做 fixture）。
+        if (queryOutputEmpty(output.route, output.text)) {
+          return jsxs('div', {
+            children: [
+              jsx('p', { className: 'cg_mcpMeta', children: t('summary.query.noHitsTitle') }),
+              jsx('p', { className: 'cg_mcpMeta', children: t('summary.query.noHitsHint') }),
+            ],
+          })
+        }
         // explore / context 的 markdown：原样按等宽显示（卡片不做 markdown 渲染，
         // 免得引一套 renderer；内容本身就是给模型读的源码 + 关系）
         // 截断计数自己拼而不是复用 truncationNote：那个函数的量词是「条」（给关系列表用），
@@ -1851,11 +1854,11 @@ window.__ModuleLoader__.load({
       // kind 刻意用**自由文本**而不是下拉枚举：上游加新 kind 时插件不必跟着改，
       // 填错 CLI 自己会回空结果（与卡片上其它旋钮的取向一致）。
       const [queryKind, setQueryKind] = React.useState('')
-      // P2「影响面」：affected 需要一份**改动文件**列表。刻意不让插件去猜（不读 git status、
-      // 不猜编辑器状态）——待测文件从哪来是用户/上游流程的事，插件只负责把给定的列表
-      // 交给 CLI。多行或逗号分隔都收。
-      const [changedFiles, setChangedFiles] = React.useState('')
       const [queryLimit, setQueryLimit] = React.useState('20')
+      // explore 的 --max-files / context 的 --max-nodes：宿主两个都收，卡片此前从不传
+      // （于是永远吃 CLI 默认）。空串 = 不传，非法值由 positiveIntText 归一成 undefined。
+      const [queryMaxFiles, setQueryMaxFiles] = React.useState('')
+      const [queryMaxNodes, setQueryMaxNodes] = React.useState('')
       const [results, setResults] = React.useState([])
       const [selected, setSelected] = React.useState(null)
       const [detail, setDetail] = React.useState(null)
@@ -1874,7 +1877,7 @@ window.__ModuleLoader__.load({
        * 正在跑的是**哪个动作**（`''` = 没有）。用于让被点的那个按钮自己显示忙碌态。
        *
        * 为什么不能只靠标题行的全局指示器（用户截图实证）：卡片很长，滚到下半部分
-       * （搜索与查询 / Agent 集成）时标题行已经移出视野——在那里点「搜索」「影响面」
+       * （搜索与查询 / Agent 集成）时标题行已经移出视野——在那里点「搜索」「探索」
        * 完全没有反馈。按钮就在手指底下，是唯一「无论滚到哪都看得见」的位置。
        */
       const [busyAction, setBusyAction] = React.useState('')
@@ -1897,9 +1900,9 @@ window.__ModuleLoader__.load({
       const [adoption, setAdoption] = React.useState(null)
       // P2 项目列表：一键切换的候选（宿主侧登记表，只含工作过的目录）。
       const [projects, setProjects] = React.useState([])
-      // P2 CLI 面：explore / context 的文本输出（markdown），files / affected 的结构化结果。
+      // P2 CLI 面：explore / context 的文本输出（markdown），files 的结构化结果。
       /**
-       * 查询结果按**路由分槽**保存（`files` / `affected` / `explore` / `context` 各一格）。
+       * 查询结果按**路由分槽**保存（`files` / `explore` / `context` 各一格）。
        *
        * 为什么不再用单槽：结果区改成页签后，切回上一个页签必须还能看到那次的结果——
        * 单槽会让「点文件 → 点探索 → 切回文件」变成空白。
@@ -2141,7 +2144,7 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * 索引被重建 / 撤销后，之前查的「文件 / 影响面 / 探索 / 上下文」结果就是陈旧的了
+       * 索引被重建 / 撤销后，之前查的「文件 / 探索 / 上下文」结果就是陈旧的了
        * （它们描述的是旧索引），清掉并把页签退出去——留着会让用户照着旧文件列表做判断。
        * 搜索结果与符号详情不清：那是符号级查询，用户多半还要对照着看。
        */
@@ -2213,34 +2216,32 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** 把「改动文件」输入解析成数组（逗号 / 换行 / 空格分隔都收，去重去空）。 */
-      const manualFiles = () => {
-        const seen = new Set()
-        for (const piece of changedFiles.split(/[\n,]/)) {
-          const value = piece.trim()
-          if (value !== '') seen.add(value)
-        }
-        return [...seen]
-      }
-
       /**
-       * 跑一个只读文本/结构化命令（P2）：files / affected / explore / context。
+       * 跑一个只读文本/结构化命令（P2）：files / explore / context。
        * 与 runAction 分开是因为它们**不改状态**，只需展示输出，不该触发 loadStatus。
+       *
+       * 上限旋钮在这里按路由合并（而不是让每个调用点自己拼）：explore 吃 `maxFiles`、
+       * context 吃 `maxNodes`，两条路由的参数名不同，放一起容易各拼各的拼错。
        */
       const runQuery = async (route, params = {}) => {
-        beginBusy({ files: t('msg.readingFiles'), affected: t('msg.analyzingImpact'), explore: t('msg.exploring'), context: t('msg.buildingContext') }[route] || t('msg.querying'), route)
+        beginBusy({ files: t('msg.readingFiles'), explore: t('msg.exploring'), context: t('msg.buildingContext') }[route] || t('msg.querying'), route)
         setError('')
         setOk('')
+        const knobs = route === 'explore'
+          ? { maxFiles: positiveIntText(queryMaxFiles) }
+          : route === 'context'
+            ? { maxNodes: positiveIntText(queryMaxNodes) }
+            : {}
         try {
-          const data = await api('/api/dsh-codegraph/' + route + qs({ path: effectivePath, ...params }))
-          // explore / context 回 markdown 文本；files / affected 回结构化数组。
+          const data = await api('/api/dsh-codegraph/' + route + qs({ path: effectivePath, ...knobs, ...params }))
+          // explore / context 回 markdown 文本；files 回结构化数组。
           // 按路由分槽保存，切页签回来还在（见 outputs 的注释）。
           setOutputs((previous) => ({
             ...previous,
             [route]: {
               route,
               text: typeof data.output === 'string' ? data.output : '',
-              json: data.files ?? data.affected ?? null,
+              json: data.files ?? null,
               raw: typeof data.raw === 'string' ? data.raw : '',
             },
           }))
@@ -2602,7 +2603,7 @@ window.__ModuleLoader__.load({
                 //
                 // 分工（两级反馈都要有）：
                 //   - **按钮自己**（busyOr）负责「点哪看得见哪」——卡片很长，滚到下半部分
-                //     时标题行已移出视野，那时点「搜索 / 影响面」只有按钮上的反馈看得见；
+                //     时标题行已移出视野，那时点「搜索 / 探索」只有按钮上的反馈看得见；
                 //   - **这里**负责「滚到顶时一眼看到在忙什么」，以及承载「取消」。
                 //
                 // 这里也替代了原先正文中间那句**居中大块**的「加载中…」（padding:24px 12px）：
@@ -2958,10 +2959,10 @@ window.__ModuleLoader__.load({
                   })
                   : null,
                 // ── 搜索与查询（UX 重构：拆两个工作流）──
-                // 「搜索 / 探索 / 上下文」是符号查询（吃同一个关键词），「改动文件 + 影响面」
-                // 是「改动 → 受影响测试」的另一个工作流——原先两者混在一行参数里，
-                // 看起来像一回事。现在符号查询在上、「改动影响」单列一行小标题。
-                // 新宿主上整组让给「项目汇总 › 查询」（搜索 / 探索 / 上下文 / 影响面 都在那边）；
+                // ── 搜索与查询 ──
+                // 「搜索 / 探索 / 上下文」是符号查询（吃同一个关键词），「文件」是单独一个
+                // 工作流（看索引里的文件结构），所以在下面单列一行小标题。原「改动文件 + 影响面」
+                // 那块已整块下架（口径错配，见 ROADMAP）。
                 // 老宿主没有汇总页，这里必须保持原样，否则符号查询彻底没入口。
                 !summaryLive && group(t('panel.groupSearch'), [
                   jsx('div', {
@@ -3026,6 +3027,38 @@ window.__ModuleLoader__.load({
                           }),
                         ],
                       }),
+                      // explore / context 的上限（--max-files / --max-nodes）：宿主早就收，
+                      // 卡片此前从不传。空 = 不传（CLI 默认），与上面 kind / limit 同一栏。
+                      jsx('label', {
+                        className: 'cg_opt',
+                        title: t('summary.query.maxFilesTitle'),
+                        children: [
+                          t('summary.query.maxFiles'),
+                          jsx('input', {
+                            className: 'cg_input cg_inputXs',
+                            type: 'number',
+                            min: 1,
+                            value: queryMaxFiles,
+                            onChange: (event) => setQueryMaxFiles(event.target.value),
+                            onKeyDown: (event) => { if (event.key === 'Enter') runQuery('explore', { q: query.trim() }) },
+                          }),
+                        ],
+                      }),
+                      jsx('label', {
+                        className: 'cg_opt',
+                        title: t('summary.query.maxNodesTitle'),
+                        children: [
+                          t('summary.query.maxNodes'),
+                          jsx('input', {
+                            className: 'cg_input cg_inputXs',
+                            type: 'number',
+                            min: 1,
+                            value: queryMaxNodes,
+                            onChange: (event) => setQueryMaxNodes(event.target.value),
+                            onKeyDown: (event) => { if (event.key === 'Enter') runQuery('context', { q: query.trim() }) },
+                          }),
+                        ],
+                      }),
                     ],
                   }),
                   // 三个查询按钮的说明行。
@@ -3044,9 +3077,9 @@ window.__ModuleLoader__.load({
                   // 「上面的文件和下面的搜索是一个东西吗，现在太割裂了」。按钮和它产生的
                   // 结果必须挨着：结果区（页签）就在本组下方，所以它属于这一组。
                   //
-                  // 「改动文件 / 影响面」：插件刻意不自己去猜改动列表（不读 git status、
-                  // 不猜编辑器状态），所以需要用户手填；「影响面」吃左边这份列表，
-                  // 依赖关系贴着输入框一眼可见。窄栏下自动折行。
+                  // 这一行现在只剩「文件」：原「改动文件 + 影响面」已整块下架
+                  // （它的口径是「受影响的测试」，与卡片用途不匹配，见 ROADMAP）。
+
                   jsx('div', { className: 'cg_rowLabel', children: t('panel.rowOtherQueries') }),
                   jsxs('div', {
                     className: 'cg_queryOpts',
@@ -3058,28 +3091,6 @@ window.__ModuleLoader__.load({
                         title: t('panel.filesTitle'),
                         onClick: () => runQuery('files'),
                         children: busyOr('files', t('btn.files'), t('msg.reading')),
-                      }),
-                      jsx('label', {
-                        className: 'cg_opt cg_optWide',
-                        title: t('panel.affectedTitle'),
-                        children: [
-                          t('field.changedFiles'),
-                          jsx('input', {
-                            className: 'cg_input cg_inputSm',
-                            placeholder: t('placeholder.changedFiles'),
-                            value: changedFiles,
-                            onChange: (event) => setChangedFiles(event.target.value),
-                            onKeyDown: (event) => { if (event.key === 'Enter') runQuery('affected', { files: manualFiles() }) },
-                          }),
-                        ],
-                      }),
-                      jsx('button', {
-                        type: 'button',
-                        className: 'cg_btnGhost',
-                        disabled: loading || !(status && status.projectPath),
-                        title: t('panel.affectedButtonTitle'),
-                        onClick: () => runQuery('affected', { files: manualFiles() }),
-                        children: busyOr('affected', t('btn.affected'), t('msg.analyzing')),
                       }),
                     ],
                   }),
@@ -4320,12 +4331,17 @@ window.__ModuleLoader__.load({
       const [hits, setHits] = React.useState({ kind: 'idle' })
       const [callers, setCallers] = React.useState({ kind: 'idle' })
       const [explore, setExplore] = React.useState({ kind: 'idle' })
-      // 2026-12：卡片那边的「上下文 / 影响面」搬到这里。两档各存一份结果，
-      // 切回来还在（与卡片按路由分槽同一个取向）。
+      // 2026-12：卡片那边的「上下文」搬到这里；结果自己存一份，切回来还在
+      // （与卡片按路由分槽同一个取向）。
       const [context, setContext] = React.useState({ kind: 'idle' })
-      const [affected, setAffected] = React.useState({ kind: 'idle' })
-      // 「影响面」吃的是**改动文件列表**，不是关键词——插件不猜（不读 git status），由用户填。
-      const [files, setFiles] = React.useState('')
+      /*
+       * 两个上限旋钮（CLI 的 `--max-files` / `--max-nodes`）：宿主早就支持，此前客户端
+       * 从不传，于是永远用 CLI 默认——实测同一句查询默认能到「7 个文件 / 八百来行」，
+       * 塞在一个 260px 高的 <pre> 里滚不动。空串 = 不传（走 CLI 默认），非法值走
+       * positiveIntText() 归一成 undefined，不把用户改到一半的中间态发下去。
+       */
+      const [maxFiles, setMaxFiles] = React.useState('')
+      const [maxNodes, setMaxNodes] = React.useState('')
       /*
        * 竞态守卫：连按两次回车、或切项目后旧请求才回来时，**旧响应不能覆盖新结果**。
        * 用递增序号而不是布尔 cancelled——同一类请求会连发多次，布尔标志救不了第二次。
@@ -4334,7 +4350,6 @@ window.__ModuleLoader__.load({
       const exploreSeq = React.useRef(0)
       const callersSeq = React.useRef(0)
       const contextSeq = React.useRef(0)
-      const affectedSeq = React.useRef(0)
       /*
        * 切项目时清空结果。这个组件以固定 key 挂载（只换 props），不清的话在新项目的
        * 页面上仍显示上一个项目的命中与 explore 输出——数据是对的，对象已换人了。
@@ -4344,12 +4359,10 @@ window.__ModuleLoader__.load({
         exploreSeq.current += 1
         callersSeq.current += 1
         contextSeq.current += 1
-        affectedSeq.current += 1
         setHits({ kind: 'idle' })
         setCallers({ kind: 'idle' })
         setExplore({ kind: 'idle' })
         setContext({ kind: 'idle' })
-        setAffected({ kind: 'idle' })
       }, [props.projectPath])
 
       const runSearch = () => {
@@ -4374,7 +4387,7 @@ window.__ModuleLoader__.load({
         if (q === '') return
         const seq = exploreSeq.current += 1
         setExplore({ kind: 'loading' })
-        api('/api/dsh-codegraph/explore' + qs({ path: props.projectPath, q }))
+        api('/api/dsh-codegraph/explore' + qs({ path: props.projectPath, q, maxFiles: positiveIntText(maxFiles) }))
           .then((data) => {
             if (exploreSeq.current !== seq) return
             setExplore({ kind: 'ready', output: String(data.output ?? '') })
@@ -4394,7 +4407,7 @@ window.__ModuleLoader__.load({
         if (q === '') return
         const seq = contextSeq.current += 1
         setContext({ kind: 'loading' })
-        api('/api/dsh-codegraph/context' + qs({ path: props.projectPath, q }))
+        api('/api/dsh-codegraph/context' + qs({ path: props.projectPath, q, maxNodes: positiveIntText(maxNodes) }))
           .then((data) => {
             if (contextSeq.current !== seq) return
             setContext({ kind: 'ready', output: String(data.output ?? '') })
@@ -4402,45 +4415,6 @@ window.__ModuleLoader__.load({
           .catch((error) => {
             if (contextSeq.current !== seq) return
             setContext({ kind: 'failed', error: summaryErrorText(error) })
-          })
-      }
-
-      /**
-       * 影响面：吃**改动文件列表**，回会被影响到的符号。
-       *
-       * 文件列表按逗号 / 换行切开、去重后逐个 append 到查询串（buildQuery 对数组逐个
-       * append，折成单个逗号串在 CLI 侧会被当成一个路径）。
-       */
-      const runAffected = () => {
-        const seen = []
-        for (const piece of files.split(/[\n,]/)) {
-          const value = piece.trim()
-          if (value !== '' && !seen.includes(value)) seen.push(value)
-        }
-        if (seen.length === 0) return
-        const seq = affectedSeq.current += 1
-        setAffected({ kind: 'loading' })
-        api('/api/dsh-codegraph/affected' + qs({ path: props.projectPath, files: seen }))
-          .then((data) => {
-            if (affectedSeq.current !== seq) return
-            /*
-             * 响应形状是**对象**，不是数组：`{ changedFiles, affectedTests, totalDependentsTraversed }`。
-             * 首版按数组读（`Array.isArray(raw) ? raw : []`）于是永远空——真机点了一次
-             * 才发现「没有受影响的符号」是假的（同一份 CLI 结果里有 71 个受影响测试）。
-             * 保留「老 CLI 直接回数组」的兜底，两者都认。
-             */
-            const raw = data.affected
-            const tests = Array.isArray(raw?.affectedTests) ? raw.affectedTests : (Array.isArray(raw) ? raw : [])
-            setAffected({
-              kind: 'ready',
-              items: tests,
-              changed: Array.isArray(raw?.changedFiles) ? raw.changedFiles : [],
-              traversed: Number(raw?.totalDependentsTraversed ?? 0) || 0,
-            })
-          })
-          .catch((error) => {
-            if (affectedSeq.current !== seq) return
-            setAffected({ kind: 'failed', error: summaryErrorText(error) })
           })
       }
 
@@ -4466,8 +4440,7 @@ window.__ModuleLoader__.load({
       const submit = () => {
         if (mode === 'name') runSearch()
         else if (mode === 'text') runExplore()
-        else if (mode === 'context') runContext()
-        else runAffected()
+        else runContext()
       }
 
       // 提交按钮跟着模式走：原先两档都写「搜索符号」，在「自然语言探索」模式下
@@ -4476,19 +4449,14 @@ window.__ModuleLoader__.load({
         ? t('summary.query.byName')
         : mode === 'text'
           ? t('summary.query.byText')
-          : mode === 'context'
-            ? t('summary.query.context')
-            : t('summary.query.affected')
-      // 「影响面」填的是**文件列表**，其余三档填关键词/句子：输入框共用，但值分两个
-      // state——切档时不会把上一档的输入盖掉。
-      const inputValue = mode === 'affected' ? files : text
-      const setInput = mode === 'affected' ? setFiles : setText
+          : t('summary.query.context')
+      // 三档都吃同一份关键词/句子，输入框共用一个 state。
+      const inputValue = text
+      const setInput = setText
       const canSubmit = inputValue.trim() !== ''
       const inputPlaceholder = mode === 'name'
         ? t('summary.query.placeholder')
-        : mode === 'affected'
-          ? t('summary.query.affectedPlaceholder')
-          : t('summary.query.explorePlaceholder')
+        : t('summary.query.explorePlaceholder')
 
       return jsxs('div', {
         className: 'cgs_treeRoot',
@@ -4502,11 +4470,10 @@ window.__ModuleLoader__.load({
               role: 'group',
               'aria-label': t('summary.query.mode'),
               children: [
-                // 四档：搜索符号 / 自然语言探索 / 上下文 / 影响面。顺序按「从最常用到最专用」。
+                // 三档：搜索符号 / 自然语言探索 / 上下文。顺序按「从最常用到最专用」。
                 ['name', t('summary.query.byName')],
                 ['text', t('summary.query.byText')],
                 ['context', t('summary.query.context')],
-                ['affected', t('summary.query.affected')],
               ].map(([key, label]) => jsx('button', {
                 type: 'button',
                 className: mode === key ? 'cgs_segBtn cgs_segBtnOn' : 'cgs_segBtn',
@@ -4541,14 +4508,38 @@ window.__ModuleLoader__.load({
                     onClick: submit,
                     children: submitLabel,
                   }),
+                  /*
+                   * 上限旋钮：CLI 的 `--max-files`（explore）/ `--max-nodes`（context）。
+                   * 宿主两个都收，客户端此前从不传——于是永远吃 CLI 默认（实测能到
+                   * 7 个文件 / 八百来行，塞进一个 260px 的 <pre> 里滚不动）。只在吃
+                   * 它们的这两档出现；空串 = 不传（走默认），非法值由 positiveIntText
+                   * 归一成 undefined，不把改到一半的中间态发下去。
+                   */
+                  mode === 'name' ? null : jsxs('label', {
+                    className: 'cgs_knob',
+                    title: mode === 'text' ? t('summary.query.maxFilesTitle') : t('summary.query.maxNodesTitle'),
+                    children: [
+                      jsx('span', { children: mode === 'text' ? t('summary.query.maxFiles') : t('summary.query.maxNodes') }),
+                      jsx('input', {
+                        className: 'cgs_numInput',
+                        type: 'number',
+                        min: 1,
+                        value: mode === 'text' ? maxFiles : maxNodes,
+                        'aria-label': mode === 'text' ? t('summary.query.maxFiles') : t('summary.query.maxNodes'),
+                        onChange: mode === 'text'
+                          ? (event) => setMaxFiles(event.target.value)
+                          : (event) => setMaxNodes(event.target.value),
+                      }),
+                    ],
+                  }),
                 ],
               }),
-              // 后两档（上下文 / 影响面）从卡片搬过来，光看标签分不出它们吃什么输入，
-              // 所以带一行说明；前两档的说明在结果区下面，不重复。
-              mode === 'context' || mode === 'affected'
+              // 「上下文」从卡片搬过来，光看标签分不出它吃什么输入，所以带一行说明；
+              // 前两档的说明在结果区下面，不重复。
+              mode === 'context'
                 ? jsx('span', {
                   className: 'cgs_checkHint',
-                  children: mode === 'context' ? t('summary.query.contextHint') : t('summary.query.affectedHint'),
+                  children: t('summary.query.contextHint'),
                 })
                 : null,
             ],
@@ -4630,8 +4621,12 @@ window.__ModuleLoader__.load({
               explore.kind === 'failed'
                 ? jsx('div', { className: 'cgs_empty', children: t('summary.query.exploreFailed', { error: explore.error }) })
                 : null,
+              // 没命中时 CLI 只回一行 `No relevant code found …`：原样塞进 <pre> 就是
+              // 「一个空框」，和面板坏了分不清。判据在 pure.js，正反都有真机输出兜着。
               explore.kind === 'ready'
-                ? jsx('pre', { className: 'cgs_pre', children: explore.output })
+                ? (queryOutputEmpty('explore', explore.output)
+                  ? summaryEmpty(t('summary.query.noHitsTitle'), t('summary.query.noHitsHint'))
+                  : jsx('pre', { className: 'cgs_pre', children: explore.output }))
                 : summaryEmpty(t('summary.query.idleTitle'), t('summary.query.explainHint')),
             ],
           }) : mode === 'context' ? jsxs('div', {
@@ -4643,65 +4638,16 @@ window.__ModuleLoader__.load({
               context.kind === 'failed'
                 ? jsx('div', { className: 'cgs_empty', children: t('summary.structure.loadFailed', { error: context.error }) })
                 : null,
-              // context 回的是 markdown 原文，与 explore 一样按等宽原样显示（不引 markdown 渲染器）。
+              // context 回的是 markdown 原文，与 explore 一样按等宽原样显示（不引 markdown
+              // 渲染器）。没命中时只有 `## Code Context` + `**Query:** …` 两行，同样换成
+              // 空态提示，避免「看起来像坏了」。
               context.kind === 'ready'
-                ? jsx('pre', { className: 'cgs_pre', children: context.output })
+                ? (queryOutputEmpty('context', context.output)
+                  ? summaryEmpty(t('summary.query.noHitsTitle'), t('summary.query.noHitsHint'))
+                  : jsx('pre', { className: 'cgs_pre', children: context.output }))
                 : summaryEmpty(t('summary.query.idleTitle'), t('summary.query.contextHint')),
             ],
-          }) : jsxs('div', {
-            className: 'cgs_treeRoot',
-            children: [
-              affected.kind === 'loading'
-                ? jsx('div', { className: 'cgs_empty', children: t('summary.query.searching') })
-                : null,
-              affected.kind === 'failed'
-                ? jsx('div', { className: 'cgs_empty', children: t('summary.structure.loadFailed', { error: affected.error }) })
-                : null,
-              affected.kind === 'idle'
-                ? summaryEmpty(t('summary.query.idleTitle'), t('summary.query.affectedHint'))
-                : null,
-              affected.kind === 'ready' && affected.items.length === 0
-                ? summaryEmpty(t('summary.query.affectedEmpty'), t('summary.query.affectedHint'))
-                : null,
-              // 影响面的正文是「哪些测试会受影响」（CLI 回的是受影响测试清单 + 遍历了多少依赖）。
-              affected.kind === 'ready' && affected.items.length > 0
-                ? jsxs(React.Fragment, {
-                  children: [
-                    jsx('p', {
-                      className: 'cgs_muted',
-                      children: t('summary.query.affectedMeta', {
-                        tests: fmtNum(affected.items.length),
-                        deps: fmtNum(affected.traversed),
-                      }),
-                    }),
-                    jsx('div', {
-                      className: 'cgs_surface cgs_surfacePad',
-                      children: affected.items.map((item, index) => {
-                        // 元素可能是字符串，也可能是带 path/file 的对象（老 CLI 形态）。
-                        const label = typeof item === 'string'
-                          ? item
-                          : String(item?.path ?? item?.file ?? JSON.stringify(item))
-                        return jsx('div', {
-                          className: 'cgs_hotRow',
-                          title: label,
-                          children: jsx('span', { className: 'cgs_hotPath', children: label }),
-                        }, label + '-' + String(index))
-                      }),
-                    }),
-                  ],
-                })
-                : null,
-              // 改动文件原样回显：用户填的可能是一串，确认「这次算的是这几个文件」。
-              affected.kind === 'ready'
-                ? jsx('p', {
-                  className: 'cgs_muted',
-                  children: t('summary.query.affectedChanged', {
-                    files: affected.changed.length === 0 ? '—' : affected.changed.join('、'),
-                  }),
-                })
-                : null,
-            ],
-          }),
+          }) : null
         ],
       })
     }
@@ -5256,7 +5202,7 @@ window.__ModuleLoader__.load({
     /**
      * 全局设置页：默认项目 / Agent 集成（4 项）/ 运行状况（CLI + 采纳率 + 诊断包）。
      *
-     * 只放**跨项目**的东西。按项目生效的能力（同步 / 重建 / 解锁 / 撤销、搜索、影响面）
+     * 只放**跨项目**的东西。按项目生效的能力（同步 / 重建 / 解锁 / 撤销、搜索、探索、上下文）
      * 属于「维护」「查询」页签——放进这里会让人误以为改一次就作用于所有项目。
      */
     function summarySettings(state, diagnoseState, handlers) {
