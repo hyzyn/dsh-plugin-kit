@@ -652,13 +652,39 @@ try {
         const heads = [...settingsRoot().querySelectorAll('li button')]
           .map((el) => (el.innerText ?? '').replace(/\\s+/g, ' ').trim())
           .filter(Boolean)
+        /*
+         * 卡片是不是真的带上了样式（2026-12-13 补）：只数张数会漏掉「卡片在、但没样式」那一档——
+         * tty 的 li.tt_card 一度整张裸掉（UA 项目符号 + 无描边 + 标题描述挤成一行），
+         * 而张数、文案、按钮全都是对的，UI12 照样绿。判据取两条 CSS 事实：
+         *   ① listStyleType 不是 disc（裸 li 一定有符号）；
+         *   ② 上边框宽度不为 0（卡片材质是 .5px/1px 发丝描边）。
+         * 只认 ul.kit_list 的直接条目：卡片内层列表（连接簿、渠道…）也是 li，
+         * 不能拿它们的样式当卡片判据。
+         */
+        const kitList = settingsRoot().querySelector('ul.kit_list')
+        const naked = kitList === null ? [] : [...kitList.querySelectorAll('li')]
+          .filter((li) => li.closest('ul') === kitList && (li.innerText ?? '').trim() !== '')
+          .map((li) => {
+            const style = getComputedStyle(li)
+            return {
+              text: (li.innerText ?? '').replace(/\\s+/g, ' ').trim().slice(0, 10),
+              bullet: style.listStyleType,
+              border: style.borderTopWidth,
+            }
+          })
+          .filter((card) => card.bullet === 'disc' || card.border === '0px')
         window.__dshUi.clickText('关闭')
-        return { opened: readNav().length > 0, nav, clicked, heads }
+        return { opened: readNav().length > 0, nav, clicked, heads, hasList: kitList !== null, naked }
       })()`)
+      /*
+       * 裸卡片判据与成因见上面 evaluate 块里的注释：张数对 ≠ 渲染对。`hasList === false`
+       * （设置页没渲染出 ul.kit_list）已由张数那一条兜住，这里不重复判红。
+       */
+      const nakedCards = Array.isArray(kitRow.naked) ? kitRow.naked : []
       record(
-        'UI12 设置里有与「通用设置」平级的「插件配置」行，并列出 kit 插件卡片',
-        kitRow.opened === true && kitRow.nav.includes('插件配置') && kitRow.clicked === true && kitRow.heads.length >= 8,
-        `设置面板=${String(kitRow.opened)} 导航=${JSON.stringify(kitRow.nav)} 卡片 ${String(kitRow.heads.length)} 张：${kitRow.heads.map((h) => h.slice(0, 12)).join(' / ')}`,
+        'UI12 设置里有与「通用设置」平级的「插件配置」行，并列出 kit 插件卡片（且都真的带样式）',
+        kitRow.opened === true && kitRow.nav.includes('插件配置') && kitRow.clicked === true && kitRow.heads.length >= 8 && nakedCards.length === 0,
+        `设置面板=${String(kitRow.opened)} 导航=${JSON.stringify(kitRow.nav)} 卡片 ${String(kitRow.heads.length)} 张：${kitRow.heads.map((h) => h.slice(0, 12)).join(' / ')}；裸渲染 ${String(nakedCards.length)} 张${nakedCards.length === 0 ? '' : `：${nakedCards.map((c) => `${c.text}(bullet=${c.bullet},border=${c.border})`).join(' / ')}`}`,
       )
       if (shotDir !== undefined) await chrome.screenshot(join(shotDir, 'kit-settings-row.png'))
     }

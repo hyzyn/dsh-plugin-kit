@@ -13761,6 +13761,15 @@ function TtySettingsCard(props) {
     ]
     exports.apply = (ctx) => {
       installI18n(ctx)
+      /*
+       * 样式**在 apply 期就注入**（与 dsh-docker 的同一位置对齐），不能等某个界面第一次打开：
+       * 宿主提供 `sidebar.panellist` 之后侧栏入口由宿主自己画，`mountSidebarEntry()` 这条
+       * 兜底路径根本不跑，而它此前是本包**唯一的启动期**注入点。于是「设置 → 插件配置」里
+       * 的终端卡片（`settings.kit.item`，在任何终端面板打开之前就会渲染）整张裸掉：
+       * `<li>` 顶一个项目符号、标题与描述挤成一行、Kit 徽标与箭头直接跟在文字后面。
+       * 打开过一次终端面板它就“自愈”（`openModal` 里也会注入），所以看着像偶发。
+       */
+      ensureStyle()
       sessionsService = ctx.sessions
       /*
        * 官方凭据引用的浏览器侧命名空间（可选）。
