@@ -24,6 +24,8 @@ import {
   stripEmptyFlowSequenceRoot,
   terminateChild,
 } from '@hyzyn/dsh-kit'
+import { canListTools, listRegisteredTools } from '@hyzyn/dsh-kit'
+import type { ToolListing, ToolListingService } from '@hyzyn/dsh-kit'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -624,12 +626,17 @@ function registeredToolCounts(ctx: Context, serverNames: string[]): Map<string, 
       return undefined
     }
   }
-  const schemas = (service as { schemas?: () => unknown } | undefined)?.schemas
-  if (typeof schemas !== 'function') return undefined
-
-  let list: unknown
+  /*
+   * 枚举口跨档：`schemas()` ≤0.2.2-rc.5，`getAll()` ≥0.3.0-alpha.1（判据在 `@hyzyn/dsh-kit` 的
+   * `tools-compat`，**别在这里再写一份**）。2026-12-12 实测正是这条让 0.3.0-alpha.1 上的
+   * `toolCount` 恒 undefined → `/restart` 的 `connection` 永远 `pending`（工具明明已回到注册表），
+   * 而所有单测照样全绿——所以它必须有这次一起修，不是可选项。
+   */
+  // 读不到 `tools` 服务 = **不知道**（不是 0）：调用方据此让字段缺省，界面才不下结论。
+  if (!canListTools(service)) return undefined
+  let list: ReadonlyArray<ToolListing>
   try {
-    list = schemas.call(service)
+    list = listRegisteredTools(service)
   } catch {
     /* 注册表不可读按「不知道」处理 */
     return undefined

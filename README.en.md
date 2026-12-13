@@ -115,12 +115,27 @@ direction and how they cooperate: [docs/architecture.md](docs/architecture.md) (
 
 ### System requirements
 
-- DeepSeek-Harness installed and `dsh web` starts normally. **Seventeen DSH cohorts are currently
+- DeepSeek-Harness installed and `dsh web` starts normally. **Nineteen DSH cohorts are currently
   supported: `0.1.7-rc.2`, `0.2.0-rc.1`, `0.2.0-rc.2`, `0.2.1-alpha.1`, `0.2.1-alpha.2`,
   `0.2.1-alpha.5`, `0.2.1-rc.1`, `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.1-rc.4`, `0.2.1-rc.5`,
-  `0.2.2-alpha.3`, `0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, `0.2.2-rc.4` and `0.2.2-rc.5`**;
-  `0.1.6-alpha.2` and earlier are no longer supported (the newest twelve cohorts are explicit
-  declarations, but **not all are zero-difference**: `0.2.2-alpha.3` removed one theme token, and
+  `0.2.2-alpha.3`, `0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`,
+  `0.3.0-alpha.1` and `0.3.0-rc.1`**;
+  `0.1.6-alpha.2` and earlier are no longer supported (the newest cohorts are explicit
+  declarations, but **not all are zero-difference**: **`0.3.0-alpha.1` is a real cohort switch** —
+  the `0.3.0` line **deletes** `ctx.tools.schemas()` outright in favour of `getAll()`, and this
+  repo's four consumers now fall back across both names (otherwise read-only tool trimming, MCP
+  on-demand loading and the global-search MCP channel would degrade **silently** while the unit
+  tests stayed green); the executor is also split into a root registry
+  (`dsh-tool-executor-native` → `dsh-tool-registry-native`); theme tokens go 450 → 453 (+3 / −0,
+  snapshot regenerated with the cohort), client slots 116 → 149 (+35 / −2 / 0 renamed, all six this
+  repo registers survive), and the host's own Node floor rises to `^24.22.3 || >=26.13.1` (this
+  repo's dev floor is still 22.19); `0.3.0-rc.1` is an **explicit declaration that is
+  zero-difference on the reference surface** within the same 0.3.0 line — comparing alpha.1 → rc.1
+  file by file leaves the package set identical and the `lib/` of every host package this repo
+  imports byte-identical, with the only real change being the client slot catalogue 149 → 150 (a new
+  `conversation.session.panel.activity.item.actions`, which this repo does not register) plus the
+  position of `dsh-cua-bundle` in the official bundle list; theme tokens stay at 453.
+  `0.2.2-alpha.3` removed one theme token, and
   the rss / search sidebar hover was adapted with it; `0.2.1-alpha.5` carried real host behaviour
   changes in the evaluator, `engines.dsh`, credentials and the macOS picker; `0.2.2-rc.2` leaves the
   host API surface untouched but grows the theme-token table by 36 entries (414 → 450, additions

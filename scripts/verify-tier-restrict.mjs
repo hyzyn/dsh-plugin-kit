@@ -50,7 +50,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { createLiveHarness, resolveRuntimeLoader, verifyRealPatchUnchanged } from './lib/live-harness.mjs'
+import { createLiveHarness, loadFirstRuntime, resolveRuntimeLoader, verifyRealPatchUnchanged, mountSessionDataIfPresent, mountToolRegistry } from './lib/live-harness.mjs'
+import { listRegisteredTools } from './lib/tool-listing.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (name) => {
@@ -117,7 +118,12 @@ try {
   const Tools = await loadRuntime('@deepseek-ai/dsh-tools')
   const Scope = await loadRuntime('@deepseek-ai/dsh-scope')
   const Agent = await loadRuntime('@deepseek-ai/dsh-agent')
-  const Session = await loadRuntime('@deepseek-ai/dsh-session')
+  /* 会话实现跨档（0.3.0-alpha.1）：`SessionStore` 搬进 `dsh-session-store`，
+   * `dsh-session` 只剩再导出的类型。两个名字都在 `loadFirstRuntime` 里认。 */
+  const Session = await loadFirstRuntime(loadRuntime, [
+    '@deepseek-ai/dsh-session-store',
+    '@deepseek-ai/dsh-session',
+  ])
   const Projections = await loadRuntime('@deepseek-ai/dsh-session-projection')
   const Sandbox = await loadRuntime('@deepseek-ai/dsh-sandbox-policy')
   const SystemPrompt = await loadRuntime('@deepseek-ai/dsh-system-prompt')
@@ -133,10 +139,13 @@ try {
    * 所以必须是 projections → sessions → systemPrompt → tools → sandboxPolicy → agents。
    */
   const root = new Context()
+  await mountSessionDataIfPresent(root, loadRuntime)
   await root.plugin(pick(Projections, 'SessionProjectionRegistry'))
   await root.plugin(pick(Session, 'SessionStore'))
   await root.plugin(pick(SystemPrompt, 'SystemPrompt'))
   await root.plugin(pick(Tools, 'ToolRuntime'), {})
+  // 0.3.0-alpha.1 起 ToolRuntime 不再自带 root（见 scripts/lib/live-harness.mjs 的 mountToolRegistry）。
+  await mountToolRegistry(root, loadRuntime)
   await root.plugin(pick(Sandbox, 'SandboxPolicyService'), {})
   await root.plugin(pick(Agent, 'AgentRegistry'))
 
@@ -199,7 +208,7 @@ try {
   await root.agents.announce(agentB, 'startup')
 
   /** agent 真正看得见的工具名（宿主按 scope 投影的那一份，不是我们自己算的）。 */
-  const view = (agent) => root.tools.schemas(agent).map((schema) => schema.name)
+  const view = (agent) => listRegisteredTools(root.tools, agent).map((schema) => schema.name)
   /**
    * 这一档**不该**出现在模型面前的工具：从**分类表现算**（write / exec 两类），不在这里抄一份
    * 名字清单——抄一份就是第三份真相源，表一改它就开始说谎。mcp 的探针名单独加（它的语义判不了，

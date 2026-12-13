@@ -36,7 +36,8 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { createLiveHarness, resolveRuntimeLoader, verifyRealPatchUnchanged } from './lib/live-harness.mjs'
+import { createLiveHarness, loadFirstRuntime, resolveRuntimeLoader, verifyRealPatchUnchanged, mountSessionDataIfPresent } from './lib/live-harness.mjs'
+import { listRegisteredTools } from './lib/tool-listing.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (name) => {
@@ -85,7 +86,13 @@ try {
   const { Context } = await loadRuntime('@deepseek-ai/cordis')
   const Tools = await loadRuntime('@deepseek-ai/dsh-tools')
   const SystemPrompt = await loadRuntime('@deepseek-ai/dsh-system-prompt')
-  const ExecutorNative = await loadRuntime('@deepseek-ai/dsh-tool-executor-native')
+  /* 执行器跨档（2026-12-12 实测 0.3.0-alpha.1）：该档起执行器拆成 **root registry**——
+   * `dsh-tool-registry-native` 的 `apply()` 只有一句 `ctx.tools.setRoot(...)`，旧的
+   * `dsh-tool-executor-native` 整个不在。两个名字都在 `loadFirstRuntime` 里认。 */
+  const ToolRegistry = await loadFirstRuntime(loadRuntime, [
+    '@deepseek-ai/dsh-tool-registry-native',
+    '@deepseek-ai/dsh-tool-executor-native',
+  ])
   const Scope = await loadRuntime('@deepseek-ai/dsh-scope')
   const Agent = await loadRuntime('@deepseek-ai/dsh-agent')
   const McpClient = await loadRuntime('@deepseek-ai/dsh-mcp-client')
@@ -107,8 +114,9 @@ try {
   root = new Context()
   await root.plugin(pick(SystemPrompt, 'SystemPrompt'))
   await root.plugin(pick(Tools, 'ToolRuntime'), {})
-  await root.plugin(ExecutorNative)
+  await root.plugin(ToolRegistry)
   const Projections = await loadRuntime('@deepseek-ai/dsh-session-projection')
+  await mountSessionDataIfPresent(root, loadRuntime)
   await root.plugin(pick(Projections, 'SessionProjectionRegistry'))
   await root.plugin(pick(Agent, 'AgentRegistry'))
 
@@ -136,7 +144,7 @@ try {
   )
   fibers.push(pluginFiber)
 
-  const globalView = () => root.tools.schemas().map((schema) => schema.name)
+  const globalView = () => listRegisteredTools(root.tools).map((schema) => schema.name)
 
   /* ---------- 造一个真 agent 用于真调用 ---------- */
   const agent = { id: 'restart-verify', session: { id: 'restart-verify', header: { cwd: workDir } } }

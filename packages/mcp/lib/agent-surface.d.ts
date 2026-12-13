@@ -24,7 +24,8 @@
  * ## 为什么名单必须现算（与 kit 同一个坑）
  *
  * `restrict()` 对**任何一个**不在全局注册集里的名字整体抛错（`unknown global tool …`），
- * 所以 deny 只能由 `schemas()` 投影出的真实名字现算：注册了才裁，没注册不点名。也正因为如此，
+ * 所以 deny 只能由宿主枚举出的真实名字现算（`schemas()` ≤`0.2.2-rc.5` / `getAll()`
+ * ≥`0.3.0-alpha.1`，见 {@link ToolsServiceLike}）：注册了才裁，没注册不点名。也正因为如此，
  * `tools/change`（server 后连上 / 插件热重载）必须按**新注册集**重算——否则新连上的 server
  * 会带着全套工具露在模型面前。
  *
@@ -43,18 +44,18 @@
  * 只影响「模型看得见什么」，没有资格让会话失败。
  */
 import type { Context } from '@deepseek-ai/cordis';
-/** `schemas()` 投影里本模块只用到的字段（`name` 是唯一的键）。 */
-interface ToolSchemaLike {
-    name?: unknown;
-}
+import type { ToolListingService } from '@hyzyn/dsh-kit';
 /**
- * `tools` 服务在本模块用到的两个方法（结构化声明——本包不依赖宿主包的类型）。
+ * `tools` 服务在本模块用到的形状（结构化声明）。
  *
- * `schemas` 是公开方法，**不传 scope = 全局视图**；`restrict` 只能从 **agent 自己的 ctx** 上取到
- * 带 scope 的那一份（见 {@link toolsOf}）。
+ * 枚举口 `schemas()` / `getAll()` 的跨档判据**只在 `@hyzyn/dsh-kit` 的 `tools-compat` 认**
+ * （`0.3.0-alpha.1` 把 `schemas()` 整个删掉、换成 `getAll()`）；只认旧名字的代价是按需加载
+ * **静默失效**——方法不存在 → 判「服务不可用」→ `mcp__*` 全量常驻可见。
+ *
+ * **不传 scope = 全局视图**；`restrict` 只能从 **agent 自己的 ctx** 上取到带 scope 的那一份
+ * （见 {@link toolsOf}）。
  */
-export interface ToolsServiceLike {
-    schemas(scope?: unknown): ReadonlyArray<ToolSchemaLike>;
+export interface ToolsServiceLike extends ToolListingService {
     restrict?(filter: {
         allow?: readonly string[];
         deny?: readonly string[];
@@ -133,4 +134,3 @@ export declare function planSurfaceDeny(registered: readonly string[], loaded: r
  * 都不额外发——默认档位的空行为就是「与今天完全一致」。
  */
 export declare function attachAgentSurface(toolsCtx: Context, options: AgentSurfaceOptions): () => void;
-export {};

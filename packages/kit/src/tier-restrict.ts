@@ -24,12 +24,13 @@
  * context**（codegraph `src/scope.ts` 的文件头把这条链路逐行记过），于是限制正好落在该 agent
  * 的分层里（`dsh-scope` 的 `ScopedLayers.effect` 按 `scopeOf(ctx)` 分桶）。
  *
- * ## 名单必须与 `schemas()` 求交
+ * ## 名单必须与宿主的注册集求交
  *
  * `restrict()` 对**任何一个**不在当前全局工具集里的名字整体抛错（`unknown global tool ...`），
  * 而各插件的注册集都是**条件式**的（tty 没配连接簿就没有 `sftp_*`、没配隧道就没有 `tunnel_*`；
  * docker 的能力开关关闭时那 5 个写 / 执行工具根本没注册）。直接传分类表全量 = 在「只配了基础
- * 工具」的会话上把整次裁剪炸掉。所以 deny 一律由 `schemas()` 投影出的**真实名字**现算：
+ * 工具」的会话上把整次裁剪炸掉。所以 deny 一律由宿主枚举出的**真实名字**现算
+ * （`schemas()` ≤`0.2.2-rc.5` / `getAll()` ≥`0.3.0-alpha.1`，见 {@link ToolsServiceLike}）：
  * 注册了才裁，没注册不点名。
  *
  * ## 边界（刻意不做的事）
@@ -65,21 +66,18 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveSessionTier } from './tier-gate.js'
 import type { TierClass, TierContext, TierServicesSnapshot } from './tier-gate.js'
-
-/** `schemas()` 投影里本模块只用到的字段（`name` 是唯一的键）。 */
-interface ToolSchemaLike {
-  name?: unknown
-}
+import { canListTools, listRegisteredTools } from './tools-compat.js'
+import type { ToolListing, ToolListingService } from './tools-compat.js'
 
 /**
- * `tools` 服务在本模块用到的两个方法（结构化声明——本包不依赖宿主包的类型）。
+ * `tools` 服务在本模块用到的形状（结构化声明——本包不依赖宿主包的类型）。
  *
- * `schemas` 是公开方法（`dsh-tools/lib/types/index.d.ts`），**不传 scope = 全局视图**：
- * 拿它取真实名字，再自己按前缀 / 分类表过滤，就是「前缀裁剪」的正确姿势（`restrict` 本身
- * 只认精确名字，没有通配）。
+ * 枚举口 `schemas()` / `getAll()` 的跨档判据**只在 [`tools-compat.ts`](./tools-compat.ts) 认**
+ * （`0.3.0-alpha.1` 把 `schemas()` 整个删掉、换成 `getAll()`）；这里只声明「它还能下 restrict」。
+ * 拿枚举结果取真实名字，再自己按前缀 / 分类表过滤，就是「前缀裁剪」的正确姿势
+ * （`restrict` 本身只认精确名字，没有通配）。
  */
-export interface ToolsServiceLike {
-  schemas(scope?: unknown): ReadonlyArray<ToolSchemaLike>
+export interface ToolsServiceLike extends ToolListingService {
   restrict?(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
 }
 
@@ -178,10 +176,9 @@ export function shouldRestrictForTier(tier: TierContext): boolean {
 /** 取一个 context 绑定的 `tools` 服务（取不到 = 环境不支持，调用方按「不裁剪」处理）。 */
 function toolsOf(target: unknown): ToolsServiceLike | undefined {
   if (target === null || typeof target !== 'object') return undefined
-  const usable = (candidate: unknown): candidate is ToolsServiceLike =>
-    candidate !== null &&
-    typeof candidate === 'object' &&
-    typeof (candidate as ToolsServiceLike).schemas === 'function'
+  // 「服务可用」的判据只有一份（`tools-compat.ts` 的 `canListTools`）：`schemas` ≤0.2.2-rc.5，
+  // `getAll` ≥0.3.0-alpha.1，任一存在即可用。
+  const usable = (candidate: unknown): candidate is ToolsServiceLike => canListTools(candidate)
   // ① `agent.ctx.tools`：宿主按调用方 context 重绑 `this` 的那一份（scope 就藏在它里面）。
   try {
     const direct = (target as { tools?: unknown }).tools
@@ -200,11 +197,12 @@ function toolsOf(target: unknown): ToolsServiceLike | undefined {
   return undefined
 }
 
-/** 从宿主 `schemas()` 的全局视图里取真实注册名（投影异常一律按空集处理，不炸调用方）。 */
+/** 从宿主的**全局视图**里取真实注册名（枚举口见 `tools-compat.ts`；异常一律按空集处理，不炸调用方）。 */
 function globalToolNames(host: ToolsServiceLike): string[] {
-  let schemas: ReadonlyArray<ToolSchemaLike>
+  let schemas: ReadonlyArray<ToolListing>
   try {
-    schemas = host.schemas()
+    // `getAll()` 在没选 root 的宿主上会抛 `ToolRegistryUnavailableError` —— 与旧名字的失败模式一起走 catch。
+    schemas = listRegisteredTools(host)
   } catch {
     return []
   }

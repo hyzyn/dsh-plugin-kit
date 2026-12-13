@@ -38,7 +38,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { createLiveHarness, resolveRuntimeLoader, verifyRealPatchUnchanged } from './lib/live-harness.mjs'
+import { createLiveHarness, resolveRuntimeLoader, verifyRealPatchUnchanged, mountSessionDataIfPresent, mountToolRegistry } from './lib/live-harness.mjs'
+import { listRegisteredTools } from './lib/tool-listing.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (name) => {
@@ -125,7 +126,7 @@ const projectBare = makeProject(workDir, 'bare-project')
 // 让「没有有效索引」这一档成立：bare 项目没有 .codegraph/
 rmSync(join(projectBare, '.codegraph'), { recursive: true, force: true })
 
-const agentTools = (ctx, agent) => ctx.tools.schemas(agent).filter((s) => s.name.startsWith('mcp__codegraph__'))
+const agentTools = (ctx, agent) => listRegisteredTools(ctx.tools, agent).filter((s) => s.name.startsWith('mcp__codegraph__'))
 
 let root
 try {
@@ -140,6 +141,9 @@ try {
   root = new Context()
   await root.plugin(SystemPrompt.SystemPrompt ?? SystemPrompt.default)
   await root.plugin(Tools.ToolRuntime ?? Tools.default, {})
+  // 0.3.0-alpha.1 起 ToolRuntime 不再自带 root（见 scripts/lib/live-harness.mjs 的 mountToolRegistry）。
+  await mountToolRegistry(root, loadRuntime)
+  await mountSessionDataIfPresent(root, loadRuntime)
   await root.plugin(Projections.SessionProjectionRegistry)
   await root.plugin(AgentPkg.AgentRegistry)
 
@@ -174,7 +178,7 @@ try {
     `pids=${mcpPidsFor(projectIndexed).join(',') || '(无)'}`)
 
   // ---------- 2. 全局层干净：没索引的 agent 不能继承到别人的工具 ----------
-  const globalNames = root.tools.schemas(undefined).map((s) => s.name)
+  const globalNames = listRegisteredTools(root.tools, undefined).map((s) => s.name)
   record('全局层没有 mcp 工具（无索引的 agent 不会继承）',
     !globalNames.some((n) => n.startsWith('mcp__')),
     `schemas(global)=[${globalNames.join(',')}]`)

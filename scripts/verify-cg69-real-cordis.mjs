@@ -16,7 +16,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { resolveRuntimeLoader } from './lib/live-harness.mjs'
+import { resolveRuntimeLoader, mountSessionDataIfPresent, mountToolRegistry } from './lib/live-harness.mjs'
+import { listRegisteredTools } from './lib/tool-listing.mjs'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const workDir = mkdtempSync(join(tmpdir(), 'cg69-real-cordis-'))
@@ -39,7 +40,7 @@ const makeProject = (name) => {
 }
 
 const projectIndexed = makeProject('indexed')
-const agentTools = (ctx, agent) => ctx.tools.schemas(agent).filter((s) => s.name.startsWith('mcp__codegraph__'))
+const agentTools = (ctx, agent) => listRegisteredTools(ctx.tools, agent).filter((s) => s.name.startsWith('mcp__codegraph__'))
 const waitFor = async (fn, ms) => {
   const end = Date.now() + ms
   for (;;) {
@@ -63,6 +64,8 @@ try {
   root = new Context()
   await root.plugin(SystemPrompt.SystemPrompt ?? SystemPrompt.default)
   await root.plugin(Tools.ToolRuntime ?? Tools.default, {})
+  // 0.3.0-alpha.1 起 ToolRuntime 不再自带 root（见 scripts/lib/live-harness.mjs 的 mountToolRegistry）。
+  await mountToolRegistry(root, loadRuntime)
 
   /*
    * 关键：**先不装 AgentRegistry**。这就是真机上「agents 的提供者 fiber 还在 LOADING」
@@ -84,6 +87,7 @@ try {
    * 把**真** agents 服务装上：cordis 的 _refresh() 跑 inject 回调 → CG69 的修复路径。
    * 修复前：`agentEventsAvailable` 永远停在 false，此后创建的 agent 一个工具都拿不到。
    */
+  await mountSessionDataIfPresent(root, loadRuntime)
   await root.plugin(Projections.SessionProjectionRegistry)
   await root.plugin(AgentPkg.AgentRegistry)
 

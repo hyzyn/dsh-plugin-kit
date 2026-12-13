@@ -1,3 +1,4 @@
+import { canListTools, listRegisteredTools } from '@hyzyn/dsh-kit';
 /** 宿主给 MCP 工具的名字前缀（`mcp__<serverName>__<tool>`，由 `dsh-mcp-client` 决定）。 */
 const MCP_TOOL_PREFIX = 'mcp__';
 /**
@@ -63,9 +64,9 @@ export function planSurfaceDeny(registered, loaded, managed) {
 function toolsOf(target) {
     if (target === null || typeof target !== 'object')
         return undefined;
-    const usable = (candidate) => candidate !== null &&
-        typeof candidate === 'object' &&
-        typeof candidate.schemas === 'function';
+    // 「服务可用」的判据只有一份（`@hyzyn/dsh-kit` 的 `canListTools`）：`schemas` ≤0.2.2-rc.5，
+    // `getAll` ≥0.3.0-alpha.1，任一存在即可用。
+    const usable = (candidate) => canListTools(candidate);
     /*
      * ① `agent.ctx.tools`：宿主按调用方 context 重绑 `this` 的那一份（scope 就藏在它里面）。
      *    cordis 的 inject 守卫可能抛，所以整段包在 try 里；真宿主上这条路径是被
@@ -90,11 +91,12 @@ function toolsOf(target) {
     }
     return undefined;
 }
-/** 从宿主 `schemas()` 的全局视图里取真实注册名（投影异常一律按空集处理，不炸调用方）。 */
+/** 从宿主的**全局视图**里取真实注册名（枚举口见 `@hyzyn/dsh-kit` 的 `tools-compat`；异常一律按空集处理）。 */
 function globalToolNames(host) {
     let schemas;
     try {
-        schemas = host.schemas();
+        // `getAll()` 在没选 root 的宿主上会抛 `ToolRegistryUnavailableError` —— 与旧名字的失败模式一起走 catch。
+        schemas = listRegisteredTools(host);
     }
     catch {
         return [];

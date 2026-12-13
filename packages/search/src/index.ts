@@ -15,7 +15,8 @@
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { admitRoute, definePlugin, dshHome, registerLiteralSection } from '@hyzyn/dsh-kit'
+import { admitRoute, definePlugin, dshHome, listRegisteredTools, registerLiteralSection } from '@hyzyn/dsh-kit'
+import type { ToolListingService } from '@hyzyn/dsh-kit'
 import yaml from 'js-yaml'
 
 export interface Config {
@@ -599,11 +600,11 @@ interface McpToolHit {
 function searchMcpTools(ctx: Context, rawQuery: string, limit: number): McpToolHit[] {
   const query = normalizeQuery(rawQuery)
   if (query === '') return []
-  const tools = getService(ctx, 'tools') as {
-    schemas?(scope?: unknown): Array<{ name: string; description?: string }>
-  } | undefined
-  if (tools?.schemas === undefined) return []
-  const schemas = tools.schemas()
+  // 枚举口 `schemas()` / `getAll()` 的跨档判据只在 `@hyzyn/dsh-kit` 的 `tools-compat` 认
+  // （0.3.0-alpha.1 把 `schemas()` 整个删掉、换成 `getAll()`）。只认旧名字的后果是**全局搜索里的
+  // MCP 工具一路为空**——不报错、也不影响别的功能，所以两个都认、优先旧名字。
+  const tools = getService(ctx, 'tools') as ToolListingService | undefined
+  const schemas = listRegisteredTools(tools) as ReadonlyArray<{ name: string; description?: string }>
   const hits: McpToolHit[] = []
   for (const schema of schemas) {
     if (hits.length >= limit) break

@@ -741,6 +741,62 @@ env/codegraph，真 `agent/created` → 真 session → 真 MCP 子进程；真�
     恢复、并复核恢复后的 5 条服务器与运行中宿主报告的 `externalServers` 一致。教训：**给真机
     脚本传参前先确认它读的是哪个 flag**；「脚本没报错」不等于「它打的是隔离宿主」。
 
+  - **`0.3.0-alpha.1`（第十八档基线，2026-12-12 实测）**：**修边界，且是一次真换档**——
+    `0.3.0-alpha.1` 落在 `^0.2.2-rc.5` 展开的 `>=0.2.2-rc.5 <0.3.0-0` 之外。边界性证据不是推理：
+    本机真实 profile 里的**已发布版本**在 `0.3.0-alpha.1` 上被逐条跳过，日志原文
+    `skipping profile bundle … incompatible with dsh 0.3.0-alpha.1`。逐条判据与取证口径写在
+    `scripts/check-dsh-peers.mjs` 头部的第十八档条目（这里只记**这一档在本仓落成了什么**）。
+
+    **① 真正会静默退化的那一处（本轮唯一的运行代码修复）**：宿主 `dsh-tools` 把
+    `schemas(scope?)` 整个删掉、换成 `getAll(scope?)`。本仓 4 处消费——`kit` 的只读档工具裁剪、
+    `mcp` 的按需加载、`mcp` 的 `registeredToolCounts`（`/restart` 的 `connection` 判据）、`search`
+    的 MCP 工具通道——只认旧名字就会**静默变空**（不报错，单测夹具只实现 `schemas` 所以全绿）。
+    实测:在 `0.3.0-alpha.1` 真运行时上 `verify-mcp-restart` 的第 8 条断言报
+    `connection=pending toolCount=0`（工具明明已回到注册表），修完 `12/12`。
+    判据收进 `@hyzyn/dsh-kit` 的 `tools-compat`（`canListTools` / `listRegisteredTools`，    优先旧名字），新增 `packages/kit/test/tools-compat.test.ts`（8 条：三种宿主形态 + 抛错边界 +
+    优先旧名字）。`packages/kit` 因此 bump **0.8.1 → 0.8.2**，11 处钉子（10 个包 + 模板）跟齐。
+
+    **② 执行器拆 root registry**：`ToolRuntime` 不再自带 root，没挂 `dsh-tool-registry-native`
+    时 `tools.get/getAll/execute` 一律抛 `ToolRegistryUnavailableError`；旧包
+    `dsh-tool-executor-native` / `-ptc` 在该档整个不在。真机脚本侧收敛成
+    `launchFirstRuntime` / `mountToolRegistry`（`scripts/lib/live-harness.mjs`）。
+
+    **③ 主题与槽**：令牌 **450 → 453**（+3 / 0 删除，快照已重建，本仓在用的 54 个 `--dsw-*`
+    一个都没少）；客户端槽 **116 → 149**（+35 / −2 / 0 改名），本仓注册的 6 条全部存活；
+    可选插件 bundle 加载失败**仍然只是 warn**（白名单 7 → 8，判定函数逐字节相同）。
+    客户端半体**零改动**。
+
+    **④ 实测证据**：官方判定器（自报 `0.3.0-alpha.1`）**十八档 × 14 条目全放行**；隔离
+    `DSH_HOME` 起真宿主 + 11 个 `link:` 包 → **11/11 加载（10 `mounted` + 2 `agent tools
+    registered`）、0 `skipping`、0 `disabling`**，`dsh plugin add` 无需豁免；
+    `live-host-smoke --bootstrap --strict` **18/18 PASS**；进程内脚本 `verify-mcp-restart`
+    **12/12**、`verify-mcp-on-demand` **10/10**。**⑥ 源码兼容**：把工作区 `link:` 到该档 runtime
+    之后 `pnpm -r typecheck` **13/13 个包全绿**（类型来源换成 `0.3.0-alpha.1` 的 d.ts，
+    `cordis` / `dsh-tools` / `dsh-mcp-client` 这几个改动最大的包的导出面都还吃得下）。
+
+    **⑤ 欠账（测试夹具，不影响插件运行）**：另 4 个进程内脚本的「最小 root」还没补完该档新增的
+    服务链，实跑未绿——`verify-cg69-real-cordis` **2/3**、`verify-codegraph-agent-integration`
+    **8/9**（`多 agent 在同一项目各自挂上: agent1=1 agent2=0`）、`verify-codegraph-agent-scope`
+    **2/4**（两 scope 均空 + `reading 'get'`）、`verify-tier-restrict` **4/5**（首个失败
+    `root.sessions.create is not a function`——`SessionStore` 搬进 `dsh-session-store` 且服务面收窄）。
+    这四个脚本**不进 CI**（`pnpm verify:list` 只列不跑），缺口已按脚本逐条记在本条目里。
+  - **`0.3.0-rc.1`（第十九档基线，2026-12-13 实测）**：**显式声明，引用面零差异**——`0.3.0-rc.1` 本来就被
+    `^0.3.0-alpha.1` 覆盖（同一个 `0.3.0` 版本元组，预发布之间不比大小），加档只是把「适配到哪一档就写到
+    哪一档」落全。逐文件比对（alpha.1 装到一次性临时目录，rc.1 取本机 npm 全局）：宿主包集合一致、
+    本仓 import 的 18 个宿主包 `lib/` **全部逐字节相同**（含判定器 `dsh-app-boot` 与判定所依赖的
+    `dsh-tools` / `dsh-mcp-client`），运行时依赖区间与 `engines.node` 也与 alpha.1 相同。三处真实差异
+    都不在引用面内：客户端槽 **149 → 150**（新增 `conversation.session.panel.activity.item.actions`，
+    本仓注册的 6 条宿主槽全存活）、官方 bundle 清单里 `dsh-cua-bundle` / `auto-review` 的归类、
+    `dsh-client-modules` 的 commit 串。主题令牌 **453 → 453**，快照只用 rc.1 宿主重新生成（只换元数据）。
+    实测：官方判定器（自报 `0.3.0-rc.1`）**十九档 × 14 条目全放行**；隔离 `DSH_HOME` 起 rc.1 真宿主 +
+    11 个 `link:` 包 → **11/11 加载、0 `skipping`、0 `disabling`**，`dsh plugin add` 无需豁免，根页面
+    200（52923 B）且 docker / tty / rss 三个插件 API 均 200；`live-host-smoke --bootstrap --strict`
+    （`--dsh` 指向 rc.1）**18/18 PASS**；进程内 `verify-mcp-restart` **12/12**、`verify-mcp-on-demand`
+    **10/10**；工作区 link 到该档后 `pnpm -r typecheck` **13/13 包全绿**。第十八档记下的 4 个脚本夹具债
+    这一档同样未修（同一套最小 root 的服务链缺口，与宿主版本无关）。
+
+
+
 ## P0：agent 侧改 per-agent scoped MCP 挂载 ✅
 
 一次性能解决五个问题，是唯一改到「上限」的项：

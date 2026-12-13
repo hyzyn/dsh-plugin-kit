@@ -1,4 +1,5 @@
 import { resolveSessionTier } from './tier-gate.js';
+import { canListTools, listRegisteredTools } from './tools-compat.js';
 /**
  * 需要裁掉的名字：**注册集 ∩ 分类表里非 read 的那些**（纯函数，顺序跟随 `registered`）。
  *
@@ -75,9 +76,9 @@ export function shouldRestrictForTier(tier) {
 function toolsOf(target) {
     if (target === null || typeof target !== 'object')
         return undefined;
-    const usable = (candidate) => candidate !== null &&
-        typeof candidate === 'object' &&
-        typeof candidate.schemas === 'function';
+    // 「服务可用」的判据只有一份（`tools-compat.ts` 的 `canListTools`）：`schemas` ≤0.2.2-rc.5，
+    // `getAll` ≥0.3.0-alpha.1，任一存在即可用。
+    const usable = (candidate) => canListTools(candidate);
     // ① `agent.ctx.tools`：宿主按调用方 context 重绑 `this` 的那一份（scope 就藏在它里面）。
     try {
         const direct = target.tools;
@@ -99,11 +100,12 @@ function toolsOf(target) {
     }
     return undefined;
 }
-/** 从宿主 `schemas()` 的全局视图里取真实注册名（投影异常一律按空集处理，不炸调用方）。 */
+/** 从宿主的**全局视图**里取真实注册名（枚举口见 `tools-compat.ts`；异常一律按空集处理，不炸调用方）。 */
 function globalToolNames(host) {
     let schemas;
     try {
-        schemas = host.schemas();
+        // `getAll()` 在没选 root 的宿主上会抛 `ToolRegistryUnavailableError` —— 与旧名字的失败模式一起走 catch。
+        schemas = listRegisteredTools(host);
     }
     catch {
         return [];

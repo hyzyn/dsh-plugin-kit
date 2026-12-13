@@ -374,8 +374,105 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  *    实测证据：官方判定器（自报运行时 `0.2.2-rc.5`）**十七档 × 14 条目全放行**；隔离
  *    `DSH_HOME` 起真宿主后全部包加载、0 行 `skipping profile bundle`、0 行
  *    `disabling profile plugin row`。逐条落点见 `packages/codegraph/ROADMAP.md` 的第十七档条目。
+
+ *  - **0.3.0-alpha.1（第十八档基线，2026-12-12 实测）**：**修边界，而且是一次真换档**——
+ *    `0.3.0-alpha.1` 落在 `^0.2.2-rc.5` 展开的 `>=0.2.2-rc.5 <0.3.0-0` **之外**，老段判死它。
+ *    边界性证据不是推理：本机真实 profile 里**已发布版本**在 `0.3.0-alpha.1` 上逐条被跳过，
+ *    日志原文 `skipping profile bundle … incompatible with dsh 0.3.0-alpha.1`（`@hyzyn/dsh-env`
+ *    / `-mcp` / `-prompt` / `-profile` / `-rss` / `-codegraph` / `-tty` / `-search` / `-docker` /
+ *    `-kit-settings` / `-loglens` 与第三方 `dshmarket` 全中）。
+ *    **宿主侧变化（逐条对到本仓引用面）**：
+ *      · `@deepseek-ai/dsh` 的依赖集合 **91 → 99**；宿主包集合删 **9**（`dsh-tool-executor-native`
+ *        / `-ptc`、`dsh-tool-office`、`dsh-tool-working-directory`、`dsh-personalized-recommendations`、
+ *        `dsh-client-ui-settings-plugins` / `-settings-plugin-inventory`、`dsh-experimental-cua-macos`、
+ *        `libreoffice-kit-wasm`）、增 **59**（`dsh-tool-registry-native` / `-ptc`、`dsh-client-ui-slots`、
+ *        `dsh-exec-host` / `-ssh`、`dsh-session-store` / `-data` / `-persistence-sqlite`、`dsh-fs`、 *        `dsh-error`、`dsh-latest-reminder` 等）。
+ *      · 运行时依赖：`cordis` 4.1.0 → **4.2.0**（`ctx.root` 由字符串属性改成 `Symbol` 键、
+ *        `Service.config` → `Service.metadata`、`emit()` 改「跑完再聚合 AggregateError」——前两条
+ *        **本仓零引用**，第三条只会更宽容）；`cordis-plugin-loader` 1.1.0 → 1.2.0（新增
+ *        `validateOptions`，条目缺 `name` 时 create/update 直接抛 `EntryValidationError`；本仓只读
+ *        `entries()`，不写条目）；`schemastery` 3.19.0 → 3.20.0 与 `cosmokit` 1.9.0 → 1.10.0 的
+ *        `lib/` **逐字节相同**（只有版本串与依赖区间变）。
+ *      · **`dsh-tools` 删掉了 `schemas(scope?)`**（A `lib/types/index.d.ts:110` 有、B 整份无），
+ *        替代品是 `getAll(scope?) → readonly ToolDefinition[]`（B `:169`）。本仓有 **4 处**消费：
+ *        `kit` 的 `attachTierRestrict`（只读档工具裁剪）、`mcp` 的 `attachAgentSurface`（按需加载）、
+ *        `mcp` 的 `registeredToolCounts`（`/restart` 的 `connection` 判据）、`search` 的 MCP 工具通道。
+ *        只认旧名字的后果是**静默退化**（不报错、单测全绿：夹具只实现 `schemas`），2026-12-12 在
+ *        `0.3.0-alpha.1` 真运行时上实测到 `/restart` 的 `connection` 恒 `pending`、`toolCount` 恒空。
+ *        处置：判据收进 `@hyzyn/dsh-kit` 的 `tools-compat`（`canListTools` / `listRegisteredTools`，
+ *        **优先旧名字**，17 个老 cohort 上行为逐字不变），4 处一起改，并加 `tools-compat.test.ts`
+ *        （三种宿主形态 + 抛错边界）把这个契约钉住。
+ *      · 执行器拆成 **root registry**：`ToolRuntime` 不再自带 root，`dsh-tool-registry-native` 的
+ *        `apply()` 只有一句 `ctx.tools.setRoot(...)`；没有它 `tools.get/getAll/execute` 一律抛
+ *        `ToolRegistryUnavailableError`。真机脚本的 `loadFirstRuntime` / `mountToolRegistry` 就是这条。
+ *      · 主题令牌 **450 → 453**（+3 / 0 删除 / 0 改名：`--dsw-alias-appearance-selected-border`、
+ *        `-selected-fill`、`--dsw-alias-bg-presentation-stage`）；快照已用该档宿主重新生成，
+ *        本仓在用的 54 个 `--dsw-*` **一个都没少**。
+ *      · 客户端槽 **116 → 149**（+35 / −2 / **0 改名**）：删掉的是 `settings.plugins.tab` 与
+ *        `conversation.session.header.actions.subagent.footer`（随 `dsh-client-ui-settings-plugins*`
+ *        整包下线）；槽注册表内核搬进新包 `dsh-client-ui-slots`（消费方改 `…/client` 子路径），
+ *        `children → renderSlot` 机制与 `registerOptions` 未变。本仓注册的 6 条
+ *        （`plugins.bundle.config` / `plugins.row.config` / `sidebar.right.pane.tab` / `settings.section`
+ *        / `sidebar.panellist` / `main`）**全部存活**，`settings.kit.item` 是自声明、与宿主无关。
+ *        可选插件客户端 bundle 加载失败**仍然只是 warn**（白名单 7 → 8 条内置包，函数体逐字节相同）。
+ *      · 官方 bundle 清单扩容（新增 `CONNECTOR_BUNDLES` / `DESKTOP_ONLY_BUNDLES` /
+ *        `OFFICIAL_CONNECTOR_CATALOG`），本仓零引用。**产品级提示**：新增的
+ *        `dsh-experimental-terminal-bundle` 是「可安装的官方 terminal bundle」，与 `@hyzyn/dsh-tty`
+ *        功能面重叠，同装时的表现要在验收里留意。
+ *      · 宿主 `engines.node`：`>=24.9.0` → **`^24.22.3 || >=26.13.1`**（排除 25 线）。本仓开发下限
+ *        仍是 22.19，但**要跑这一档的宿主**得是 24.22.3+（本机 `dsh --version` 已是该档）。
+ *    **本仓改动面**：运行代码 4 处 `schemas()` 收敛到 `@hyzyn/dsh-kit` 的 `tools-compat`；
+ *    `packages/kit` 因此 bump（0.8.1 → 0.8.2，11 处钉子跟齐）；主题令牌快照重建；
+ *    `scripts/lib/live-harness.mjs` 新增 `loadFirstRuntime` / `mountToolRegistry` /
+ *    `mountSessionDataIfPresent` 与 `scripts/lib/tool-listing.mjs`（真机脚本的跨档入口）。
+ *    客户端半体**零改动**。
+ *    **实测证据**：① 官方判定器（`--app-boot`，自报运行时 `0.3.0-alpha.1`）**十八档 × 14 条目全放行**。
+ *    ② 隔离 `DSH_HOME`（`/tmp`）起真宿主、11 个可安装包 `link:` 进去：**11/11 全部加载**（10 行
+ *    `mounted` + `dsh-tty` / `dsh-docker` 各一行 `agent tools registered`）、**0 行
+ *    `skipping profile bundle`、0 行 `disabling profile plugin row`**，`dsh plugin add` **无需任何豁免**。
+ *    ③ `live-host-smoke --bootstrap --strict`（`DSH_HOME` 指向一次性 `/tmp` 目录）**18/18 PASS**。
+ *    ④ 进程内真机脚本（link 到该档 runtime 后实跑）：`verify-mcp-restart` **12/12**、
+ *    `verify-mcp-on-demand` **10/10** 全绿——`/restart` 的 `connection` 判据正是靠 ④ 才暴露并修好的。
+ *    ⚠️ 同一轮实测里仍有 4 个进程内脚本**没跑绿**（它们的「最小 root」还没补完该档新增的服务链，
+ *    属**测试夹具债**、不影响插件运行）：`verify-cg69-real-cordis` 2/3、
+ *    `verify-codegraph-agent-integration` 8/9、`verify-codegraph-agent-scope` 2/4、
+ *    `verify-tier-restrict` 4/5（首个失败是 `root.sessions.create is not a function`——
+ *    `SessionStore` 在该档搬进 `dsh-session-store` 且服务面收窄）。台账见
+ *    `packages/codegraph/ROADMAP.md` 的第十八档条目。
+
+ *  - **0.3.0-rc.1（第十九档基线，2026-12-13 实测）**：**显式声明，引用面零差异**——`0.3.0-rc.1` 本来就被
+ *    `^0.3.0-alpha.1` 覆盖（同一个 `0.3.0` 版本元组，预发布之间不比大小），加档只是把「适配到哪一档就写到
+ *    哪一档」落全。取证口径：两边**都用 npm 装**（alpha.1 装到一次性临时目录，rc.1 取本机 npm 全局），
+ *    各 650 / 649 个宿主包，集合**完全一致**（rc.1 侧少的那个是 CLI 伞包 `@deepseek-ai/dsh`——它只作为
+ *    安装入口存在，不是删除）。本仓 import 的宿主包 `lib/` **全部逐字节相同**：`cordis` 4.2.0 /
+ *    `cordis-plugin-loader` 1.2.0 / `schemastery` 3.20.0 / `cosmokit` 1.10.0 / `dsh-tools` /
+ *    `dsh-mcp-client` / `dsh-app-boot`（判定器）/ `dsh-client-ui-theme` / `dsh-base` / `dsh-web-app` /
+ *    `dsh-system-prompt` / `dsh-session-projection` / `dsh-session-data` / `dsh-session-store` /
+ *    `dsh-tool-registry-native` / `dsh-agent` / `dsh-scope` / `dsh-client-locale`；运行时依赖的版本区间与
+ *    alpha.1 **完全相同**（`~4.2.0` / `~3.20.0` / `~1.2.0`），`engines.node` 仍是 `^24.22.3 || >=26.13.1`。
+ *    三处真实差异，查清后**一处都不落在本仓引用面内**：
+ *      · `dsh-cordis-client-runner` 的槽目录 **149 → 150**（+1 / 0 删除 / 0 改名：新增
+ *        `conversation.session.panel.activity.item.actions`，`ui-session-panel` 那个面板里"一行里除 goto 之外的
+ *        控件位"）——本仓注册的 6 条宿主槽（`main` / `sidebar.panellist` / `sidebar.right.pane.tab` /
+ *        `settings.section` / `plugins.bundle.config` / `plugins.row.config`）**全部存活**；
+ *      · `dsh-official-bundles` 的清单把 `dsh-cua-bundle` 挪进了 `MORE_BUNDLES` 并把 `auto-review` 调到
+ *        `EXPERIMENTAL_BUNDLES`（本仓零引用）；
+ *      · `dsh-client-modules` 只差内嵌的 commit 串（`f7175e9` → `644b8bf`）。
+ *    主题令牌 **453 → 453**（`dsh-client-ui-theme/lib/client.js` 逐字节相同），快照只用 rc.1 宿主重新生成、
+ *    只换了 `dshVersion` / `generatedAt` 两个元数据位。
+ *    实测证据：① 官方判定器（自报运行时 `0.3.0-rc.1`）**十九档 × 14 条目全放行**；
+ *    ② 隔离 `DSH_HOME` 起 rc.1 真宿主、11 个可安装包 `link:` 进去：**11/11 全部加载**（10 行 `mounted` +
+ *    `dsh-tty` / `dsh-docker` 各一行 `agent tools registered`）、**0 行 `skipping profile bundle`、
+ *    0 行 `disabling profile plugin row`**，`dsh plugin add` **无需任何豁免**；根页面带 token 换 cookie 后
+ *    **200（52923 B）**，`/api/dsh-docker/targets`（24 B）、`/api/dsh-tty/config`（1015 B）、
+ *    `/api/dsh-rss/config`（1859 B）均 **200**；③ `live-host-smoke --bootstrap --strict`（`--dsh` 指向 rc.1）
+ *    **18/18 PASS**；④ 进程内真机脚本 `verify-mcp-restart` **12/12**、`verify-mcp-on-demand` **10/10**；
+ *    ⑤ 工作区 link 到该档后 `pnpm -r typecheck` **13/13 包全绿**。
+ *    ⚠️ 第十八档那条记下的 4 个进程内脚本夹具债（`cg69-real-cordis` / `agent-integration` /
+ *    `agent-scope` / `tier-restrict`）在这一档**同样未修**——它们是**同一套最小 root 的服务链缺口**，
+ *    与宿主版本无关，不随加档变好也不变坏（明细见 ROADMAP 第十八档条目）。
  */
-const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5']
+const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1']
 /** 成熟下限：最低支持的 cohort，市场展示位与它一致，也是本仓历史文档里的基线。 */
 const DSH_COHORT = DSH_COHORTS[0]
 /**

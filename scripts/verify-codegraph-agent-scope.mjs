@@ -30,7 +30,8 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createTempWorkDir, resolveRuntimeLoader } from './lib/live-harness.mjs'
+import { createTempWorkDir, resolveRuntimeLoader, mountToolRegistry } from './lib/live-harness.mjs'
+import { listRegisteredTools } from './lib/tool-listing.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (name) => {
@@ -175,6 +176,8 @@ try {
   const root = new Context()
   await root.plugin(SystemPrompt.SystemPrompt ?? SystemPrompt.default)
   await root.plugin(ToolRuntime, {})
+  // 0.3.0-alpha.1 起 ToolRuntime 不再自带 root（见 scripts/lib/live-harness.mjs 的 mountToolRegistry）。
+  await mountToolRegistry(root, loadRuntime)
   scopeA = createScope(root, agentA)
   scopeB = createScope(root, agentB)
 
@@ -185,16 +188,16 @@ try {
 
   // 反面：传 agent.ctx 当 scope 键会静默解析成**空层**（不报错）——这正是为什么
   // 本插件与 dsh-agent-loop 都必须用 agent 对象，而不是 agent.ctx。
-  const wrongKeyEmpty = root.tools.schemas(scopeA.ctx).length === 0
+  const wrongKeyEmpty = listRegisteredTools(root.tools, scopeA.ctx).length === 0
   record('反面确认：拿 agent.ctx 当 scope 键会静默得到空视图（这是踩坑点，不是 bug）',
     wrongKeyEmpty,
-    `schemas(agent.ctx).length = ${String(root.tools.schemas(scopeA.ctx).length)}`)
+    `schemas(agent.ctx).length = ${String(listRegisteredTools(root.tools, scopeA.ctx).length)}`)
 
   // ---------- 2. 挂载：两个 scope 同名 serverName ----------
   await scopeA.ctx.plugin(McpClient, cfgFor(projectA))
   await scopeB.ctx.plugin(McpClient, cfgFor(projectB))
-  const nameA = root.tools.schemas(agentA).map((s) => s.name)
-  const nameB = root.tools.schemas(agentB).map((s) => s.name)
+  const nameA = listRegisteredTools(root.tools, agentA).map((s) => s.name)
+  const nameB = listRegisteredTools(root.tools, agentB).map((s) => s.name)
   const codegraphA = nameA.filter((n) => n.startsWith('mcp__codegraph__'))
   const codegraphB = nameB.filter((n) => n.startsWith('mcp__codegraph__'))
   record('两个 scope 挂同名 serverName 均成功，各自看到 codegraph 工具',
@@ -209,7 +212,7 @@ try {
     `defA===defB: ${String(defA === defB)} · defA.execute===defB.execute: ${String(defA?.execute === defB?.execute)}`)
 
   // ---------- 3. 全局层干净（无索引的 agent 不该继承到任何 codegraph 工具） ----------
-  const globalNames = root.tools.schemas(undefined).map((s) => s.name)
+  const globalNames = listRegisteredTools(root.tools, undefined).map((s) => s.name)
   record('全局层未被污染：没有 mcp__ 工具泄漏给未挂载的 agent',
     !globalNames.some((n) => n.startsWith('mcp__')),
     `schemas(global) = [${globalNames.join(',')}]`)
@@ -245,9 +248,9 @@ try {
     `等待 ${String(gone)} · A 残留 pid: ${afterA.join(',') || '(无，已回收)'} · B 仍在: ${afterB.join(',') || '(无——不该为空！)'}`)
 
   record('释放 scope A 后：A 的工具视图消失，B 的仍在',
-    root.tools.schemas(agentA).every((s) => !s.name.startsWith('mcp__codegraph__'))
-      && root.tools.schemas(agentB).some((s) => s.name.startsWith('mcp__codegraph__')),
-    `A: [${root.tools.schemas(agentA).map((s) => s.name).join(',')}] · B: [${root.tools.schemas(agentB).map((s) => s.name).join(',')}]`)
+    listRegisteredTools(root.tools, agentA).every((s) => !s.name.startsWith('mcp__codegraph__'))
+      && listRegisteredTools(root.tools, agentB).some((s) => s.name.startsWith('mcp__codegraph__')),
+    `A: [${listRegisteredTools(root.tools, agentA).map((s) => s.name).join(',')}] · B: [${listRegisteredTools(root.tools, agentB).map((s) => s.name).join(',')}]`)
 
   // ---------- 7. 换项目必须换 scope（同 scope 不能重挂同名） ----------
   // 这条对应本插件挂载器里的「cwd 变了就 detach + 重新 attach」实现。
@@ -256,7 +259,7 @@ try {
   const agentA2 = { id: 'agent-A2' }
   const fresh = createScope(root, agentA2)
   await fresh.ctx.plugin(McpClient, cfgFor(projectA))
-  const freshOk = root.tools.schemas(agentA2).some((s) => s.name.startsWith('mcp__codegraph__'))
+  const freshOk = listRegisteredTools(root.tools, agentA2).some((s) => s.name.startsWith('mcp__codegraph__'))
   record('换项目走「新 scope」是可行的（重挂同一 scope 会被同名拒绝）',
     freshOk,
     `新 scope 拿到工具: ${String(freshOk)}`)

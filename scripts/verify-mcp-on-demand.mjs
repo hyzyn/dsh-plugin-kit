@@ -53,7 +53,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { createLiveHarness, resolveRuntimeLoader, verifyRealPatchUnchanged } from './lib/live-harness.mjs'
+import { createLiveHarness, loadFirstRuntime, resolveRuntimeLoader, verifyRealPatchUnchanged, mountSessionDataIfPresent } from './lib/live-harness.mjs'
+import { listRegisteredTools } from './lib/tool-listing.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (name) => {
@@ -117,7 +118,12 @@ try {
   const Projections = await loadRuntime('@deepseek-ai/dsh-session-projection')
   const SystemPrompt = await loadRuntime('@deepseek-ai/dsh-system-prompt')
   // 0.2.2 线起 ToolRuntime 不再吃 `mode`：要不要原生执行由「挂没挂 executor」决定
-  const ExecutorNative = await loadRuntime('@deepseek-ai/dsh-tool-executor-native')
+  /* 执行器跨档（2026-12-12 实测 0.3.0-alpha.1）：该档起执行器拆成 root registry（见
+   * `loadFirstRuntime` 的注释），旧名字 `dsh-tool-executor-native` 在该档整个不在。 */
+  const ToolRegistry = await loadFirstRuntime(loadRuntime, [
+    '@deepseek-ai/dsh-tool-registry-native',
+    '@deepseek-ai/dsh-tool-executor-native',
+  ])
   const McpClient = await loadRuntime('@deepseek-ai/dsh-mcp-client')
   const plugin = await import(pathToFileURL(join(repoRoot, 'packages', 'mcp', 'lib', 'index.js')).href)
   const { createScope } = Scope
@@ -155,13 +161,14 @@ try {
   root.provide('loader', { entries: () => [] })
   await root.plugin(pick(SystemPrompt, 'SystemPrompt'))
   await root.plugin(pick(Tools, 'ToolRuntime'), {})
-  await root.plugin(ExecutorNative)
+  await root.plugin(ToolRegistry)
+  await mountSessionDataIfPresent(root, loadRuntime)
   await root.plugin(Projections.SessionProjectionRegistry)
   await root.plugin(pick(Agent, 'AgentRegistry'))
 
   /** agent 真正看得见的工具名（宿主按 scope 投影的那一份，不是我们自己算的）。 */
-  const view = (ctx, agent) => ctx.tools.schemas(agent).map((schema) => schema.name)
-  const globalView = (ctx) => ctx.tools.schemas().map((schema) => schema.name)
+  const view = (ctx, agent) => listRegisteredTools(ctx.tools, agent).map((schema) => schema.name)
+  const globalView = (ctx) => listRegisteredTools(ctx.tools).map((schema) => schema.name)
 
   /* ---------- 真 mcp-client（stdio，拉起真探针服务器） ---------- */
   const clientFiber = await root.plugin(McpClient, {
@@ -286,7 +293,8 @@ try {
   eagerRoot.provide('loader', { entries: () => [] })
   await eagerRoot.plugin(pick(SystemPrompt, 'SystemPrompt'))
   await eagerRoot.plugin(pick(Tools, 'ToolRuntime'), {})
-  await eagerRoot.plugin(ExecutorNative)
+  await eagerRoot.plugin(ToolRegistry)
+  await mountSessionDataIfPresent(eagerRoot, loadRuntime)
   await eagerRoot.plugin(Projections.SessionProjectionRegistry)
   await eagerRoot.plugin(pick(Agent, 'AgentRegistry'))
   // 先手工注册一个 mcp__* 探针工具（eager 下没人该把它摘掉；它同时是「restrict 没发」的证据）

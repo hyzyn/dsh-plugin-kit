@@ -24,7 +24,8 @@
  * ## 为什么名单必须现算（与 kit 同一个坑）
  *
  * `restrict()` 对**任何一个**不在全局注册集里的名字整体抛错（`unknown global tool …`），
- * 所以 deny 只能由 `schemas()` 投影出的真实名字现算：注册了才裁，没注册不点名。也正因为如此，
+ * 所以 deny 只能由宿主枚举出的真实名字现算（`schemas()` ≤`0.2.2-rc.5` / `getAll()`
+ * ≥`0.3.0-alpha.1`，见 {@link ToolsServiceLike}）：注册了才裁，没注册不点名。也正因为如此，
  * `tools/change`（server 后连上 / 插件热重载）必须按**新注册集**重算——否则新连上的 server
  * 会带着全套工具露在模型面前。
  *
@@ -43,23 +44,23 @@
  * 只影响「模型看得见什么」，没有资格让会话失败。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { canListTools, listRegisteredTools } from '@hyzyn/dsh-kit'
+import type { ToolListing, ToolListingService } from '@hyzyn/dsh-kit'
 
 /** 宿主给 MCP 工具的名字前缀（`mcp__<serverName>__<tool>`，由 `dsh-mcp-client` 决定）。 */
 const MCP_TOOL_PREFIX = 'mcp__'
 
-/** `schemas()` 投影里本模块只用到的字段（`name` 是唯一的键）。 */
-interface ToolSchemaLike {
-  name?: unknown
-}
-
 /**
- * `tools` 服务在本模块用到的两个方法（结构化声明——本包不依赖宿主包的类型）。
+ * `tools` 服务在本模块用到的形状（结构化声明）。
  *
- * `schemas` 是公开方法，**不传 scope = 全局视图**；`restrict` 只能从 **agent 自己的 ctx** 上取到
- * 带 scope 的那一份（见 {@link toolsOf}）。
+ * 枚举口 `schemas()` / `getAll()` 的跨档判据**只在 `@hyzyn/dsh-kit` 的 `tools-compat` 认**
+ * （`0.3.0-alpha.1` 把 `schemas()` 整个删掉、换成 `getAll()`）；只认旧名字的代价是按需加载
+ * **静默失效**——方法不存在 → 判「服务不可用」→ `mcp__*` 全量常驻可见。
+ *
+ * **不传 scope = 全局视图**；`restrict` 只能从 **agent 自己的 ctx** 上取到带 scope 的那一份
+ * （见 {@link toolsOf}）。
  */
-export interface ToolsServiceLike {
-  schemas(scope?: unknown): ReadonlyArray<ToolSchemaLike>
+export interface ToolsServiceLike extends ToolListingService {
   restrict?(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void
 }
 
@@ -170,10 +171,9 @@ export function planSurfaceDeny(
 /** 取一个 context 绑定的 `tools` 服务（取不到 = 环境不支持，调用方按「不裁剪」处理）。 */
 function toolsOf(target: unknown): ToolsServiceLike | undefined {
   if (target === null || typeof target !== 'object') return undefined
-  const usable = (candidate: unknown): candidate is ToolsServiceLike =>
-    candidate !== null &&
-    typeof candidate === 'object' &&
-    typeof (candidate as ToolsServiceLike).schemas === 'function'
+  // 「服务可用」的判据只有一份（`@hyzyn/dsh-kit` 的 `canListTools`）：`schemas` ≤0.2.2-rc.5，
+  // `getAll` ≥0.3.0-alpha.1，任一存在即可用。
+  const usable = (candidate: unknown): candidate is ToolsServiceLike => canListTools(candidate)
   /*
    * ① `agent.ctx.tools`：宿主按调用方 context 重绑 `this` 的那一份（scope 就藏在它里面）。
    *    cordis 的 inject 守卫可能抛，所以整段包在 try 里；真宿主上这条路径是被
@@ -195,11 +195,12 @@ function toolsOf(target: unknown): ToolsServiceLike | undefined {
   return undefined
 }
 
-/** 从宿主 `schemas()` 的全局视图里取真实注册名（投影异常一律按空集处理，不炸调用方）。 */
+/** 从宿主的**全局视图**里取真实注册名（枚举口见 `@hyzyn/dsh-kit` 的 `tools-compat`；异常一律按空集处理）。 */
 function globalToolNames(host: ToolsServiceLike): string[] {
-  let schemas: ReadonlyArray<ToolSchemaLike>
+  let schemas: ReadonlyArray<ToolListing>
   try {
-    schemas = host.schemas()
+    // `getAll()` 在没选 root 的宿主上会抛 `ToolRegistryUnavailableError` —— 与旧名字的失败模式一起走 catch。
+    schemas = listRegisteredTools(host)
   } catch {
     return []
   }

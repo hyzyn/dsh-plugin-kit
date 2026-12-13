@@ -185,3 +185,75 @@ export function resolveRuntimeLoader(repoRoot) {
     loadRuntime: (specifier) => import(pathToFileURL(runtimeRequire.resolve(specifier)).href),
   }
 }
+
+/**
+ * 依次尝试若干运行时包名，返回第一个能解析到的模块——**跨 cohort 的包改名只在这一处认**。
+ *
+ * 这一档（`0.3.0-alpha.1`）的真实变化：执行器被拆成 **root registry**，
+ * `@deepseek-ai/dsh-tool-registry-native` 的 `apply()` 只做一句 `ctx.tools.setRoot(...)`；
+ * 旧的 `dsh-tool-executor-native` / `dsh-tool-executor-ptc` 在该档**整个不在**（包集合比对
+ * 的 9 个删除项里就有它们）。会话实现同理搬进了 `dsh-session-store`（`dsh-session` 只再导出类型）。
+ *
+ * 失败时把**每个**包名与原因一起报出来：只报最后一个会让人以为是名字写错了。
+ *
+ * @param loadRuntime - `resolveRuntimeLoader()` 给出的加载器。
+ * @param specifiers - 候选包名（**新 → 旧**）。
+ */
+export async function loadFirstRuntime(loadRuntime, specifiers) {
+  const failures = []
+  for (const specifier of specifiers) {
+    try {
+      return await loadRuntime(specifier)
+    } catch (error) {
+      failures.push(`${specifier}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  throw new Error(`运行时包一个都加载不到（宿主换档后包名可能变了）：\n  ${failures.join('\n  ')}`)
+}
+
+/**
+ * 给真机脚本的**最小 root** 补上会话数据链——只在新 cohort 上生效。
+ *
+ * `0.3.0-alpha.1` 起 `dsh-session-projection` 静态 inject `sessionData`（新包
+ * `@deepseek-ai/dsh-session-data`）：不挂它，投影服务永远不激活，随后 `AgentRegistry`
+ * （同样 inject `sessionProjections`）也不激活——症状是 `root.agents` 直接不存在。
+ * 老 cohort 没有这个包，`loadRuntime` 抛错就返回 `false`（那时投影不依赖它，行为逐字不变）。
+ *
+ * @returns 是否真的挂上了（`false` = 这一档没有这个包，调用方无需关心）。
+ */
+export async function mountSessionDataIfPresent(root, loadRuntime) {
+  let module
+  try {
+    module = await loadRuntime('@deepseek-ai/dsh-session-data')
+  } catch {
+    return false
+  }
+  const service = module.SessionDataService ?? module.default
+  if (service === undefined) return false
+  await root.plugin(service)
+  return true
+}
+
+/**
+ * 挂上**工具 root**（跨档）：`0.3.0-alpha.1` 起 `ToolRuntime` 不再自带 root，没有 registry 插件时
+ * `tools.get/getAll/execute` 一律抛 `ToolRegistryUnavailableError`；老 cohort 里 `ToolRuntime`
+ * 自己就注册了 root，不需要额外挂。
+ *
+ * 两个名字都试（新 → 旧），**两个都解析不到时返回 `false`**：那是「没 link 到真宿主」或更老的
+ * cohort，由调用方决定要不要当致命错误。
+ *
+ * @returns 是否真的挂上了。
+ */
+export async function mountToolRegistry(root, loadRuntime) {
+  let module
+  try {
+    module = await loadFirstRuntime(loadRuntime, [
+      '@deepseek-ai/dsh-tool-registry-native',
+      '@deepseek-ai/dsh-tool-executor-native',
+    ])
+  } catch {
+    return false
+  }
+  await root.plugin(module)
+  return true
+}
