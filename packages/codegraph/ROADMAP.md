@@ -794,6 +794,30 @@ env/codegraph，真 `agent/created` → 真 session → 真 MCP 子进程；真�
     （`--dsh` 指向 rc.1）**18/18 PASS**；进程内 `verify-mcp-restart` **12/12**、`verify-mcp-on-demand`
     **10/10**；工作区 link 到该档后 `pnpm -r typecheck` **13/13 包全绿**。第十八档记下的 4 个脚本夹具债
     这一档同样未修（同一套最小 root 的服务链缺口，与宿主版本无关）。
+  - **`0.3.0-rc.2`（第二十档基线，2026-12-15 实测）**：**显式声明，引用面零差异**——`0.3.0-rc.2` 本来就被
+    `^0.3.0-rc.1` 覆盖（同一个 `0.3.0` 版本元组，预发布之间不比大小），加档只是把「适配到哪一档就写到
+    哪一档」落全。取证口径：rc.1 与 rc.2 都从 npm 装到一次性临时目录逐文件比对；宿主 `@deepseek-ai`
+    包集合 **390 → 389**，只少了随 CUA 内置化退休的 `dsh-cua-bundle`；`@deepseek-ai/dsh` 的依赖集合
+    **99 → 98**（同样只删 `dsh-cua-bundle`），其余都是 rc.1 → rc.2 的版本号同步；运行时依赖版本区间
+    （`cordis ~4.2.0` / `cordis-plugin-loader ~1.2.0` / `schemastery ~3.20.0` / `cosmokit ~1.10.0`）与
+    `engines.node`（`^24.22.3 || >=26.13.1`）不变。本仓引用面：
+    `cordis` / `cordis-plugin-loader` / `schemastery` / `cosmokit` / `dsh-mcp-client` /
+    `dsh-tool-executor-native` / `dsh-client-ui-theme` 的 `lib/`、`dsh-tools` 的运行时 `lib/index.js`、
+    `dsh` CLI 的 `lib/` **全部逐字节相同**；`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` /
+    `dsh-base` 的差异只是注释或文档链接；`dsh-app-boot` 的判定器 `plugin-compatibility.ts` 逐字节相同，
+    只在 profile 读取时新增 `migrateCuaBundle`（把旧 `@deepseek-ai/dsh-cua-bundle` 选择迁到内置 `ui-cua`
+    配置），`dsh-web-app` 新增 `cua.patch.yml`；`dsh-official-bundles` 移除 CUA bundle 并新增 `cua-mcp`
+    模板；本仓对 CUA 零引用。客户端槽 **150 → 151**（+1：`plugins.item.control`；0 删除 / 0 改名；本仓注册的
+    6 条宿主槽 `main` / `sidebar.panellist` / `sidebar.right.pane.tab` / `settings.section` /
+    `plugins.bundle.config` / `plugins.row.config` 全存活；`dsh-client-ui-plugin-manager` 另增量提供
+    `pluginNavigation.openItem`）。主题令牌 **453 → 453**（`dsh-client-ui-theme/lib/client.js` 逐字节相同），
+    快照只用 rc.2 宿主重新生成、只换 `dshVersion` / `generatedAt` 两个元数据位。
+    实测：官方判定器（自报 `0.3.0-rc.2`）**二十档 × 14 条目全放行**；隔离 `DSH_HOME` 起 rc.2 真宿主 +
+    11 个 `link:` 包 → **11/11 加载、0 `skipping profile bundle`、0 `disabling profile plugin row`**，
+    `dsh plugin add` 无需豁免；`live-host-smoke --bootstrap --strict`（`--dsh` 指向 rc.2）**18/18 PASS**；
+    `pnpm -r build` / `pnpm -r typecheck` 13/13 包全绿、`pnpm test` **4504/4504**；`dsh-peers:check`（静态 +
+    官方判定器）/ `toolchain:check` / `kit-pins:check` 全绿。第十八档记下的 4 个脚本夹具债仍属未修的夹具问题
+    （同一套最小 root 的服务链缺口，与宿主版本无关）。
 
 
 

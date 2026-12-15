@@ -115,11 +115,11 @@ direction and how they cooperate: [docs/architecture.md](docs/architecture.md) (
 
 ### System requirements
 
-- DeepSeek-Harness installed and `dsh web` starts normally. **Nineteen DSH cohorts are currently
+- DeepSeek-Harness installed and `dsh web` starts normally. **Twenty DSH cohorts are currently
   supported: `0.1.7-rc.2`, `0.2.0-rc.1`, `0.2.0-rc.2`, `0.2.1-alpha.1`, `0.2.1-alpha.2`,
   `0.2.1-alpha.5`, `0.2.1-rc.1`, `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.1-rc.4`, `0.2.1-rc.5`,
   `0.2.2-alpha.3`, `0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`,
-  `0.3.0-alpha.1` and `0.3.0-rc.1`**;
+  `0.3.0-alpha.1`, `0.3.0-rc.1` and `0.3.0-rc.2`**;
   `0.1.6-alpha.2` and earlier are no longer supported (the newest cohorts are explicit
   declarations, but **not all are zero-difference**: **`0.3.0-alpha.1` is a real cohort switch** —
   the `0.3.0` line **deletes** `ctx.tools.schemas()` outright in favour of `getAll()`, and this
@@ -134,7 +134,7 @@ direction and how they cooperate: [docs/architecture.md](docs/architecture.md) (
   file by file leaves the package set identical and the `lib/` of every host package this repo
   imports byte-identical, with the only real change being the client slot catalogue 149 → 150 (a new
   `conversation.session.panel.activity.item.actions`, which this repo does not register) plus the
-  position of `dsh-cua-bundle` in the official bundle list; theme tokens stay at 453.
+  position of `dsh-cua-bundle` in the official bundle list; theme tokens stay at 453. `0.3.0-rc.2` is another **explicit declaration that is zero-difference on the reference surface**: comparing rc.1 → rc.2 file by file leaves the host package set smaller only by `dsh-cua-bundle` (retired as Computer Use moves to a built-in setting), and the `lib/` of every host runtime package this repo imports is byte-identical (`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` / `dsh-base` only changed comment links; `dsh-app-boot` only adds the CUA bundle migration while its evaluator is byte-identical; `dsh-client-ui-theme` is byte-identical and theme tokens stay at 453). Client slots move 150 → 151 (new `plugins.item.control`, 0 removed / 0 renamed, all six this repo registers survive); CUA moves into built-in `ui-cua` config and the official bundle list follows it, with zero CUA references in this repo.
   `0.2.2-alpha.3` removed one theme token, and
   the rss / search sidebar hover was adapted with it; `0.2.1-alpha.5` carried real host behaviour
   changes in the evaluator, `engines.dsh`, credentials and the macOS picker; `0.2.2-rc.2` leaves the

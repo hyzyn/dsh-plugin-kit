@@ -112,8 +112,8 @@ dsh-plugin-kit 是给 DeepSeek Harness（DSH）Web GUI 用的通用插件集合�
 
 ### 系统要求
 
-- 已安装 DeepSeek-Harness，`dsh web` 可正常启动。**当前适配十九档基线：DSH `0.1.7-rc.2`、`0.2.0-rc.1`、
-  `0.2.0-rc.2`、`0.2.1-alpha.1`、`0.2.1-alpha.2`、`0.2.1-alpha.5`、`0.2.1-rc.1`、`0.2.1-rc.2`、`0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.3`、`0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3`、`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-alpha.1` 与 `0.3.0-rc.1`**；
+- 已安装 DeepSeek-Harness，`dsh web` 可正常启动。**当前适配二十档基线：DSH `0.1.7-rc.2`、`0.2.0-rc.1`、
+  `0.2.0-rc.2`、`0.2.1-alpha.1`、`0.2.1-alpha.2`、`0.2.1-alpha.5`、`0.2.1-rc.1`、`0.2.1-rc.2`、`0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.3`、`0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3`、`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-alpha.1`、`0.3.0-rc.1` 与 `0.3.0-rc.2`**；
   `0.1.6-alpha.2` 及更早不再支持（最新各档都是显式声明，但不都是零差异：**`0.3.0-alpha.1` 是一次
   真换档**——`0.3.0` 线把 `ctx.tools.schemas()` **整个删掉**、换成 `getAll()`，本仓 4 处消费已改成
   「两个名字都认」的回退（不然只读档工具裁剪 / MCP 按需加载 / 全局搜索的 MCP 通道会**静默失效**，
@@ -124,7 +124,7 @@ dsh-plugin-kit 是给 DeepSeek Harness（DSH）Web GUI 用的通用插件集合�
   **显式声明、引用面零差异**档——alpha.1 → rc.1 逐文件比对：包集合一致、本仓 import 的宿主包
   `lib/` 全部逐字节相同，唯一真实变化是客户端槽 149 → 150（新增
   `conversation.session.panel.activity.item.actions`，本仓零注册）与官方 bundle 清单里
-  `dsh-cua-bundle` 的位置，主题令牌仍是 453。`0.2.2-alpha.3` 移除了一个
+  `dsh-cua-bundle` 的位置，主题令牌仍是 453；`0.3.0-rc.2` 也是**显式声明、引用面零差异**档——rc.1 → rc.2 逐文件比对：宿主包集合只少了随 CUA 内置化退休的 `dsh-cua-bundle`，本仓 import 的宿主运行代码 `lib/` 全部逐字节相同（`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` / `dsh-base` 只改文档链接注释；`dsh-app-boot` 仅新增 CUA bundle 迁移、判定器逐字节相同；`dsh-client-ui-theme` 逐字节相同、主题令牌仍 453），客户端槽 150 → 151（新增 `plugins.item.control`，0 删除 / 0 改名，本仓注册的 6 条全存活），CUA 移入内置 `ui-cua` 配置、官方 bundle 清单随之调整，本仓对 CUA 零引用。`0.2.2-alpha.3` 移除了一个
   主题令牌，rss / search 的侧栏 hover 已随档适配；`0.2.1-alpha.5` 带着判定器、`engines.dsh`、凭据与
   macOS picker 的真实行为变化；`0.2.2-rc.2` 的宿主 API 面零改动，但主题令牌表扩了 36 个
   （414 → 450，只增不删），快照已随档重建；`0.2.2-rc.4` 带着 `dsh-llm` 的新错误码
