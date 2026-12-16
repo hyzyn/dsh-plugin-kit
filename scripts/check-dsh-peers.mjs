@@ -498,8 +498,43 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  *    ④ `pnpm -r build` / `pnpm -r typecheck` 13/13 包全绿、`pnpm test` **4504/4504**；`dsh-peers:check`（静态 +
  *    官方判定器）/ `toolchain:check` / `kit-pins:check` 全绿。第十八档那条 4 个进程内脚本夹具债与宿主版本无关，
  *    这一档同样未修（明细见 ROADMAP 第十八档条目）。
+ *  - **0.3.0-rc.3（第二十一档基线，2026-12-16 实测）**：**显式声明，引用面零差异**——`0.3.0-rc.3` 本来就被
+ *    `^0.3.0-rc.2` 覆盖（同一个 `0.3.0` 版本元组，预发布之间不比大小），加档只是把「适配到哪一档就写到
+ *    哪一档」落全。取证口径：rc.2 与 rc.3 都从 npm 装到一次性临时目录逐文件比对；宿主 `@deepseek-ai`
+ *    包集合 **389 → 389**（0 增 0 删）、`@deepseek-ai/dsh` 的依赖集合 **98 → 98**、`engines.node` 仍为
+ *    `^24.22.3 || >=26.13.1`；运行时依赖只抬补丁位且代码逐字节相同：`cordis` 4.2.0 → 4.2.1、
+ *    `cordis-plugin-loader` 1.2.0 → 1.2.1、`schemastery` 3.20.0 → 3.20.1、`cosmokit` 1.10.0 → 1.10.1、
+ *    `cordis-plugin-group` / `-include` 1.2.0 → 1.2.1、`cordis-plugin-timer` 1.3.0 → 1.3.1。本仓引用面：
+ *      · 本仓 import 的宿主包 `lib/` 全部逐字节相同——判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、
+ *        `dsh-user-approval`、`dsh-client-ui-theme`、`dsh-client-locale`、`dsh-host-webserver`、`dsh-settings`、
+ *        `dsh-credentials` / `-local`、`dsh-sandbox`、`dsh-launch-environment`、`dsh-headless`、`dsh-session-query`、
+ *        `dsh-base`、`dsh-scope`、`dsh-subprocess` / `-local`、`dsh-system-prompt`、`dsh-web-app` 运行时等；
+ *        `dsh-tools` / `dsh-system-prompt` 只在 README 改措辞。
+ *      · 有真实 `lib/` 差异的 14 个包全部在本仓引用面之外：CUA 系列 `dsh-cua` / `dsh-app-cast` /
+ *        `dsh-cua-animations` / `dsh-cua-macos`、提问与审批 `dsh-user-questions` / `dsh-client-ui-user-questions` /
+ *        `dsh-client-ui-approval`、聊天预设配套 `dsh-tool-registry-native`（新增可选 `allow`） /
+ *        `dsh-working-directory-context`（新增 `required`）/ `dsh-working-directory`（仅注释）、
+ *        `dsh-cordis-client-runner` / `dsh-cordis-host-runner`（API 目录）、`dsh-experimental-liveshare`、
+ *        `dsh-api-remotes`（`lib/client.js` 内嵌 sourceLocation）。`dsh-web-app` 与 `dsh-sdk-preset` 的
+ *        `presets/chat.patch.yml` 新增 `optional-working-directory-context`（`required: false`）与
+ *        `tool-registry-native`（`allow: [web_search, web_fetch]`），内置 chat 预设只保留网页工具并省去工作目录行；
+ *        `dsh-cua` 另新增首次使用提示与 `ui-cua.enabled` 默认值改为 `true`（macOS / Windows），`offerSkill` 默认
+ *        `true`；`dsh-user-questions` 新增阻塞超时 `watchTimeout` / `holdTimeout` 与审批 `autoReject`；
+ *        本仓对这些接口 / 预设零引用。
+ *      · 客户端槽 **151 → 152**（+1：`app-cast.overlay`；0 删除 / 0 改名）；本仓注册的 6 条宿主槽
+ *        `main` / `sidebar.panellist` / `sidebar.right.pane.tab` / `settings.section` /
+ *        `plugins.bundle.config` / `plugins.row.config` 全部存活。
+ *      · 主题令牌 **453 → 453**（`dsh-client-ui-theme/lib/client.js` 逐字节相同）；快照只用 rc.3 宿主重新生成，
+ *        只换 `dshVersion` / `generatedAt` 两个元数据位。
+ *    实测证据：① 官方判定器（自报运行时 `0.3.0-rc.3`）**二十一档 × 14 条目全放行**；② 隔离 `DSH_HOME` 起 rc.3
+ *    真宿主、11 个可安装包 `link:` 进去：**11/11 全部加载**（10 行 `mounted` + `dsh-tty` / `dsh-docker` 各一行
+ *    `agent tools registered`）、**0 行 `skipping profile bundle`、0 行 `disabling profile plugin row`**，
+ *    `dsh plugin add` **无需任何豁免**；③ `live-host-smoke --bootstrap --strict`（PATH 上的 `dsh` 为 0.3.0-rc.3）**18/18 PASS**；
+ *    ④ `pnpm -r build` / `pnpm -r typecheck` 13/13 包全绿、`pnpm test` **4504/4504**；`dsh-peers:check`（静态 +
+ *    官方判定器）/ `toolchain:check` / `kit-pins:check` 全绿。第十八档那条 4 个进程内脚本夹具债与宿主版本无关，
+ *    这一档同样未修（明细见 ROADMAP 第十八档条目）。
  */
-const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2']
+const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']
 /** 成熟下限：最低支持的 cohort，市场展示位与它一致，也是本仓历史文档里的基线。 */
 const DSH_COHORT = DSH_COHORTS[0]
 /**
