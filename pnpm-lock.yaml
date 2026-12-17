@@ -15,37 +15,37 @@ importers:
         specifier: link:scripts/dsh-peer-stub
         version: link:scripts/dsh-peer-stub
       '@hyzyn/dsh-codegraph':
-        specifier: 0.8.3
+        specifier: 0.8.4
         version: link:packages/codegraph
       '@hyzyn/dsh-docker':
-        specifier: 0.18.3
+        specifier: 0.18.4
         version: link:packages/docker
       '@hyzyn/dsh-env':
-        specifier: 0.3.23
+        specifier: 0.3.24
         version: link:packages/env
       '@hyzyn/dsh-kit-settings':
-        specifier: 0.2.14
+        specifier: 0.2.15
         version: link:packages/kit-settings
       '@hyzyn/dsh-loglens':
-        specifier: 0.1.14
+        specifier: 0.1.15
         version: link:packages/loglens
       '@hyzyn/dsh-mcp':
-        specifier: 0.3.19
+        specifier: 0.3.20
         version: link:packages/mcp
       '@hyzyn/dsh-profile':
-        specifier: 0.2.21
+        specifier: 0.2.22
         version: link:packages/profile
       '@hyzyn/dsh-prompt':
-        specifier: 0.2.21
+        specifier: 0.2.22
         version: link:packages/prompt
       '@hyzyn/dsh-rss':
-        specifier: 0.6.3
+        specifier: 0.6.4
         version: link:packages/rss
       '@hyzyn/dsh-search':
-        specifier: 0.6.3
+        specifier: 0.6.4
         version: link:packages/search
       '@hyzyn/dsh-tty':
-        specifier: 0.42.4
+        specifier: 0.42.5
         version: link:packages/tty
     devDependencies:
       '@vitest/coverage-v8':
@@ -67,37 +67,37 @@ importers:
         specifier: link:../../scripts/dsh-peer-stub
         version: link:../../scripts/dsh-peer-stub
       '@hyzyn/dsh-codegraph':
-        specifier: 0.8.3
+        specifier: 0.8.4
         version: link:../codegraph
       '@hyzyn/dsh-docker':
-        specifier: 0.18.3
+        specifier: 0.18.4
         version: link:../docker
       '@hyzyn/dsh-env':
-        specifier: 0.3.23
+        specifier: 0.3.24
         version: link:../env
       '@hyzyn/dsh-kit-settings':
-        specifier: 0.2.14
+        specifier: 0.2.15
         version: link:../kit-settings
       '@hyzyn/dsh-loglens':
-        specifier: 0.1.14
+        specifier: 0.1.15
         version: link:../loglens
       '@hyzyn/dsh-mcp':
-        specifier: 0.3.19
+        specifier: 0.3.20
         version: link:../mcp
       '@hyzyn/dsh-profile':
-        specifier: 0.2.21
+        specifier: 0.2.22
         version: link:../profile
       '@hyzyn/dsh-prompt':
-        specifier: 0.2.21
+        specifier: 0.2.22
         version: link:../prompt
       '@hyzyn/dsh-rss':
-        specifier: 0.6.3
+        specifier: 0.6.4
         version: link:../rss
       '@hyzyn/dsh-search':
-        specifier: 0.6.3
+        specifier: 0.6.4
         version: link:../search
       '@hyzyn/dsh-tty':
-        specifier: 0.42.4
+        specifier: 0.42.5
         version: link:../tty
     devDependencies:
       '@deepseek-ai/cordis':
@@ -1399,6 +1399,7 @@ packages:
 
   glob@10.4.5:
     resolution: {integrity: sha512-7Bv8RF0k6xjo7d4A/PxYLbUCfb6c+Vpd2/mB2yRDlew7Jb5hEXiCD9ibfO7wpk8i4sevK6DFny9h7EYbM3/sHg==}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
     hasBin: true
 
   has-flag@4.0.0:

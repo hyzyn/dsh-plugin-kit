@@ -795,6 +795,37 @@ env/codegraph，真 `agent/created` → 真 session → 真 MCP 子进程；真�
     **10/10**；工作区 link 到该档后 `pnpm -r typecheck` **13/13 包全绿**。第十八档记下的 4 个脚本夹具债
     这一档同样未修（同一套最小 root 的服务链缺口，与宿主版本无关）。
 
+- **`0.3.0-rc.4`（第二十二档基线，2026-12-17 实测）**：**显式声明，引用面零差异**——`0.3.0-rc.4` 本来就被
+  `^0.3.0-rc.3` 覆盖（同一个 `0.3.0` 版本元组，预发布之间不比大小），加档只是把「适配到哪一档就写到
+  哪一档」落全。取证口径：rc.3 取 npm 安装树、rc.4 取本机 pnpm 全局 store 的完整闭包逐文件比对；宿主
+  `@deepseek-ai` 包集合 **389 → 389**（0 增 0 删）、`@deepseek-ai/dsh` 的依赖集合 **98 → 98**、
+  `engines.node` 仍为 `^24.22.3 || >=26.13.1`；378 个 `dsh-*` 宿主包统一由 `0.3.0-rc.3` 升到
+  `0.3.0-rc.4`，`cordis` 4.2.1 / `cordis-plugin-loader` 1.2.1 / `cordis-plugin-include` 1.2.1 /
+  `cordis-plugin-timer` 1.3.1 / `schemastery` 3.20.1 / `cosmokit` 1.10.1 保持原位，`cordis-plugin-group`
+  仅因 npm 树解析到 1.2.1、pnpm 树解析到 1.2.0 而版本号不同、源码逐字节相同。本仓引用面：
+    · 本仓 package.json / 源码 import 的 20 个宿主包 `lib/` 全部逐字节相同（含判定器 `dsh-app-boot`、
+      `dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`、`dsh-client-locale`、
+      `dsh-host-webserver`、`dsh-settings`、`dsh-credentials` / `-local`、`dsh-sandbox`、`dsh-launch-environment`、
+      `dsh-headless`、`dsh-session-query`、`dsh-base`、`dsh-scope`、`dsh-subprocess` / `-local`、
+      `dsh-system-prompt`、`dsh-web-app` 等）。
+    · 有真实 `lib/` 差异的只有 2 个包，且均在本仓引用面之外：`dsh-tool-bash` 把内置 `bash` 工具的
+      `description` 从执行 / 回放 schema 的必填位移到模型参数包装层（执行、`validateCommandArgs`、
+      `presentBashCall` 容忍省略 description，模型参数外层仍要求 `description` + `command`），
+      `dsh-client-ui-tool` 的 `terminal-card-model` 配合按 `meta.cwd` 识别无 description 的一次性 bash；
+      本仓不注册 `bash` 工具、不 import `dsh-client-ui-tool`、不消费 `presentCall` / 工具参数 `required`。
+    · 客户端槽声明无增删（全部宿主 `client.js` 抽取 `renderSlot` / `renderFactorySlot` 槽名 **165 → 165**，
+      0 新增 / 0 删除 / 0 改名）；本仓注册的 6 条宿主槽 `main` / `sidebar.panellist` / `sidebar.right.pane.tab` /
+      `settings.section` / `plugins.bundle.config` / `plugins.row.config` 所在宿主包逐字节相同、真机渲染全存活。
+    · 主题令牌 **453 → 453**（`dsh-client-ui-theme/lib/client.js` 逐字节相同）；快照用 rc.4 宿主重新生成，
+      只换 `dshVersion` / `generatedAt` 两个元数据位。
+  实测：官方判定器（自报 `0.3.0-rc.4`）**二十二档 × 14 条目全放行**；隔离 `DSH_HOME` 起 rc.4 真宿主 +
+  11 个 `link:` 包 → **11/11 加载**（10 行 `mounted` + `dsh-tty` / `dsh-docker` 的 `agent tools registered`；
+  0 行 `skipping profile bundle`、0 行 `disabling profile plugin row`），`dsh plugin add` 无需豁免，
+  根页面 200（54822 B）且 docker / tty / rss 三个插件 API 均 200；`live-host-smoke --bootstrap --strict --render`
+  （PATH 上的 `dsh` 为 0.3.0-rc.4）**23/23 PASS**；进程内 `verify-mcp-restart` **12/12**、
+  `verify-mcp-on-demand` **10/10**；`pnpm -r build` / `pnpm -r typecheck` 13/13 包全绿、`pnpm test`
+  **4504/4504**；`dsh-peers:check`（静态 + 官方判定器）/ `toolchain:check` / `kit-pins:check` 全绿。
+  第十八档记下的 4 个脚本夹具债仍属未修的夹具问题（同一套最小 root 的服务链缺口，与宿主版本无关）。
 - **`0.3.0-rc.3`（第二十一档基线，2026-12-16 实测）**：**显式声明，引用面零差异**——`0.3.0-rc.3` 本来就被
   `^0.3.0-rc.2` 覆盖（同一个 `0.3.0` 版本元组，预发布之间不比大小），加档只是把「适配到哪一档就写到
   哪一档」落全。取证口径：rc.2 与 rc.3 都从 npm 装到一次性临时目录逐文件比对；宿主 `@deepseek-ai`
