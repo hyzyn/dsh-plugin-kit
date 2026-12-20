@@ -86,8 +86,8 @@
 
 | 档 | 包 |
 |---|---|
-| 复杂 | `docker` · `tty` · `codegraph` · `kit` · `loglens` |
-| 中等 | `rss` · `search` · `mcp` |
+| 复杂 | `docker` · `tty` · `codegraph` · `kit` · `loglens` · `rss` |
+| 中等 | `search` · `mcp` |
 | 简单 | `profile` · `env` · `prompt` · `kit-settings` · `all` |
 
 > **本表是报告，不是判据**：档位由 [`scripts/docs-index.mjs`](../scripts/docs-index.mjs) 按实测行数**现算**
@@ -100,6 +100,9 @@
 >
 > 2026-10-25 复核：`mcp` 的 README 涨到 157 行，越过 100 行线回到**中等**档
 > （成因：`3ceddae1d` 的渐进披露整改给 README 补了工具面说明），本表已同步。
+>
+> 2026-12-20 复核：`rss` 建了权威 `DEFECTS.md` 台账（2026-11-14），按判据归**复杂**档
+> （`docs-index` 现算：「有权威 DEFECTS.md 台账」），已从「中等」移入「复杂」。
 
 **三条纪律**：
 

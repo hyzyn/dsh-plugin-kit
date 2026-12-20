@@ -32,28 +32,6 @@
 
 </p>
 
-## Just landed · log query (`@hyzyn/dsh-loglens`)
-
-<p align="center">
-  <a href="packages/loglens/README.md"><img src="https://cdn.jsdelivr.net/gh/hyzyn/dsh-plugin-kit@main/docs/dsh-plugin-kit-loglens-query.png" alt="The log query card: query string with dialect-specific clickable examples, filter chips, time distribution (axis labels and the peak), and result rows" width="900"></a>
-</p>
-
-Search **Elasticsearch / OpenSearch** logs without leaving the card: one shared source list, direct queries,
-volume over time and drill-down by field. On the agent side it registers the `loglens_*` **read-only** tools
-(`loglens_sources` / `loglens_search` / `loglens_fields` / `loglens_facets` / `loglens_context`).
-Docker container logs need no second stack: they are a **collection source** reusing the existing `docker_logs`.
-
-- **One query surface**: several sources are switched and searched inside the same card; the query string gets clickable examples and placeholders in each source's own dialect
-- **Drill down from the result**: click a bar in the volume chart to zoom to that window (reversible); the group-by board answers "which service is erroring", and clicking a value turns it into a filter
-- **Both consumers share one layer**: the panel and the agent tools go through the same normalization and clamping, so `loglens_search` returns the shape the panel shows
-- **Read-only, and fenced**: all four routes sit behind the hardened loopback gate (every action but the on/off switch also needs the same-origin proof); egress is decided on the resolved IP (link-local / cloud-metadata addresses refused), never follows redirects, and is capped in size and time
-
-```sh
-dsh plugin --profile web add @hyzyn/dsh-loglens
-```
-
-Full usage, configuration shape and contracts → [packages/loglens/README.md](packages/loglens/README.md).
-
 ## What it is
 
 dsh-plugin-kit is a general-purpose plugin collection for the DeepSeek Harness (DSH) Web GUI.

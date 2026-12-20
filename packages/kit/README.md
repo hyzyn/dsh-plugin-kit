@@ -86,6 +86,26 @@ const sessionQuery = getService(ctx, 'sessionQuery')
 const patchFile = join(dshHome(), 'cordis.patch.yml')
 ```
 
+### 宿主工具枚举口兼容（`tools-compat`）
+
+宿主 `tools` 服务的枚举方法跨 cohort 有两个名字：`schemas(scope?)`（`0.2.2-rc.5` 及更早，返回投影后的
+schema）与 `getAll(scope?)`（`0.3.0-alpha.1` 起，返回完整 `ToolDefinition`；`schemas()` 已被整个删掉）。
+名单只在下面这一处认，调用方不要自己判断——只认旧名字会在 0.3.0 线上静默失效，只认新名字又会弄坏
+声明支持的旧 cohort：
+
+- `canListTools(service)` —— 服务上有没有可用的枚举口（`schemas` 或 `getAll` 是函数即可）；
+  `null` / `undefined` / 非对象返回 `false`；
+- `listRegisteredTools(service, scope?)` —— 列出注册集（`scope` 缺省 = 全局视图）；两个名字都认、
+  **优先旧名字 `schemas`**；服务不可用或两个名字都没有时返回空数组；枚举本身抛错时**原样抛出**，
+  由调用方按各自的降级口径处理（例如 `attachTierRestrict` 的只读档裁剪按空集）。
+  `mcp` 的按需加载与 `search` 的 MCP 工具通道也走它。
+
+```ts
+import { canListTools, listRegisteredTools } from '@hyzyn/dsh-kit'
+
+const listed = listRegisteredTools(ctx.tools)
+```
+
 ### HTTP 路由辅助（`http`）
 
 宿主半体路由的共用围栏与响应样板，类型是结构化的 `ReqLike` / `ResLike`
