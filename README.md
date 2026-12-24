@@ -13,7 +13,7 @@
   &nbsp;
   <img src="https://img.shields.io/npm/dt/@hyzyn%2Fdsh-all?style=flat-square&label=downloads" alt="Downloads">
   &nbsp;
-  <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License">
+  <a href="https://github.com/the-shop/mitnc/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
 </p>
 
 <p align="center">
@@ -91,8 +91,8 @@ dsh-plugin-kit 是给 DeepSeek Harness（DSH）Web GUI 用的通用插件集合�
 
 ### 系统要求
 
-- 已安装 DeepSeek-Harness，`dsh web` 可正常启动。**当前适配二十二档基线：DSH `0.1.7-rc.2`、`0.2.0-rc.1`、
-  `0.2.0-rc.2`、`0.2.1-alpha.1`、`0.2.1-alpha.2`、`0.2.1-alpha.5`、`0.2.1-rc.1`、`0.2.1-rc.2`、`0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.3`、`0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3`、`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3` 与 `0.3.0-rc.4`**；
+- 已安装 DeepSeek-Harness，`dsh web` 可正常启动。**当前适配二十三档基线：DSH `0.1.7-rc.2`、`0.2.0-rc.1`、
+  `0.2.0-rc.2`、`0.2.1-alpha.1`、`0.2.1-alpha.2`、`0.2.1-alpha.5`、`0.2.1-rc.1`、`0.2.1-rc.2`、`0.2.1-rc.3`、`0.2.1-rc.4`、`0.2.1-rc.5`、`0.2.2-alpha.3`、`0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2-rc.3`、`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-alpha.1`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3`、`0.3.0-rc.4` 与 `0.3.0-rc.5`**；
   `0.1.6-alpha.2` 及更早不再支持（最新各档都是显式声明，但不都是零差异：**`0.3.0-alpha.1` 是一次
   真换档**——`0.3.0` 线把 `ctx.tools.schemas()` **整个删掉**、换成 `getAll()`，本仓 4 处消费已改成
   「两个名字都认」的回退（不然只读档工具裁剪 / MCP 按需加载 / 全局搜索的 MCP 通道会**静默失效**，
@@ -103,7 +103,7 @@ dsh-plugin-kit 是给 DeepSeek Harness（DSH）Web GUI 用的通用插件集合�
   **显式声明、引用面零差异**档——alpha.1 → rc.1 逐文件比对：包集合一致、本仓 import 的宿主包
   `lib/` 全部逐字节相同，唯一真实变化是客户端槽 149 → 150（新增
   `conversation.session.panel.activity.item.actions`，本仓零注册）与官方 bundle 清单里
-  `dsh-cua-bundle` 的位置，主题令牌仍是 453；`0.3.0-rc.2` 也是**显式声明、引用面零差异**档——rc.1 → rc.2 逐文件比对：宿主包集合只少了随 CUA 内置化退休的 `dsh-cua-bundle`，本仓 import 的宿主运行代码 `lib/` 全部逐字节相同（`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` / `dsh-base` 只改文档链接注释；`dsh-app-boot` 仅新增 CUA bundle 迁移、判定器逐字节相同；`dsh-client-ui-theme` 逐字节相同、主题令牌仍 453），客户端槽 150 → 151（新增 `plugins.item.control`，0 删除 / 0 改名，本仓注册的 6 条全存活），CUA 移入内置 `ui-cua` 配置、官方 bundle 清单随之调整，本仓对 CUA 零引用；`0.3.0-rc.3` 同样是**显式声明、引用面零差异**档——rc.2 → rc.3 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变，`cordis` / `cordis-plugin-loader` / `schemastery` / `cosmokit` / `cordis-plugin-group` / `-include` / `-timer` 只抬补丁位且代码逐字节相同，本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽 151 → 152（仅新增 `app-cast.overlay`，0 删除 / 0 改名，本仓注册的 6 条宿主槽全存活）。真实变化集中在 CUA（`ui-cua` 在 macOS / Windows 默认开启、内置 `computer-use` 技能默认提供、`app-cast` 覆盖层）、用户提问 / 审批倒计时（`dsh-user-questions` 新增 `watchTimeout` / `holdTimeout` 与 `autoReject`）与聊天预设（`dsh-tool-registry-native` 新增可选 `allow`、`dsh-working-directory-context` 新增 `required: false`，内置 chat 预设只保留 `web_search` / `web_fetch` 并省略工作目录提示）；本仓对这些接口与预设零引用，无需改插件代码。`0.3.0-rc.4` 同样是**显式声明、引用面零差异**档——rc.3 → rc.4 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变；378 个 `dsh-*` 宿主包统一从 `0.3.0-rc.3` 升到 `0.3.0-rc.4`，`cordis` / `cordis-plugin-loader` / `cordis-plugin-include` / `cordis-plugin-timer` / `schemastery` / `cosmokit` 保持原位，`cordis-plugin-group` 仅 npm 树（1.2.1）与 pnpm 树（1.2.0）解析差异、源码逐字节相同；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽声明无增删（165 → 165，本仓注册的 6 条宿主槽全存活）。真实 `lib/` 差异仅落在 2 个本仓引用面之外的包：`dsh-tool-bash` 把内置 `bash` 工具 `description` 从执行 / 回放 schema 的必填位移到模型参数包装层（执行与 `presentBashCall` 容忍省略），`dsh-client-ui-tool` 的 `terminal-card-model` 配合按 `meta.cwd` 识别无 description 的一次性 bash；本仓不注册 `bash` 工具、不 import `dsh-client-ui-tool`、不消费 `presentCall` / 工具参数 `required`，零引用，无需改插件代码。`0.2.2-alpha.3` 移除了一个
+  `dsh-cua-bundle` 的位置，主题令牌仍是 453；`0.3.0-rc.2` 也是**显式声明、引用面零差异**档——rc.1 → rc.2 逐文件比对：宿主包集合只少了随 CUA 内置化退休的 `dsh-cua-bundle`，本仓 import 的宿主运行代码 `lib/` 全部逐字节相同（`dsh-tools` / `dsh-session-projection` / `dsh-client-modules` / `dsh-base` 只改文档链接注释；`dsh-app-boot` 仅新增 CUA bundle 迁移、判定器逐字节相同；`dsh-client-ui-theme` 逐字节相同、主题令牌仍 453），客户端槽 150 → 151（新增 `plugins.item.control`，0 删除 / 0 改名，本仓注册的 6 条全存活），CUA 移入内置 `ui-cua` 配置、官方 bundle 清单随之调整，本仓对 CUA 零引用；`0.3.0-rc.3` 同样是**显式声明、引用面零差异**档——rc.2 → rc.3 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变，`cordis` / `cordis-plugin-loader` / `schemastery` / `cosmokit` / `cordis-plugin-group` / `-include` / `-timer` 只抬补丁位且代码逐字节相同，本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽 151 → 152（仅新增 `app-cast.overlay`，0 删除 / 0 改名，本仓注册的 6 条宿主槽全存活）。真实变化集中在 CUA（`ui-cua` 在 macOS / Windows 默认开启、内置 `computer-use` 技能默认提供、`app-cast` 覆盖层）、用户提问 / 审批倒计时（`dsh-user-questions` 新增 `watchTimeout` / `holdTimeout` 与 `autoReject`）与聊天预设（`dsh-tool-registry-native` 新增可选 `allow`、`dsh-working-directory-context` 新增 `required: false`，内置 chat 预设只保留 `web_search` / `web_fetch` 并省略工作目录提示）；本仓对这些接口与预设零引用，无需改插件代码。`0.3.0-rc.4` 同样是**显式声明、引用面零差异**档——rc.3 → rc.4 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变；378 个 `dsh-*` 宿主包统一从 `0.3.0-rc.3` 升到 `0.3.0-rc.4`，`cordis` / `cordis-plugin-loader` / `cordis-plugin-include` / `cordis-plugin-timer` / `schemastery` / `cosmokit` 保持原位，`cordis-plugin-group` 仅 npm 树（1.2.1）与 pnpm 树（1.2.0）解析差异、源码逐字节相同；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453；客户端槽声明无增删（165 → 165，本仓注册的 6 条宿主槽全存活）。真实 `lib/` 差异仅落在 2 个本仓引用面之外的包：`dsh-tool-bash` 把内置 `bash` 工具 `description` 从执行 / 回放 schema 的必填位移到模型参数包装层（执行与 `presentBashCall` 容忍省略），`dsh-client-ui-tool` 的 `terminal-card-model` 配合按 `meta.cwd` 识别无 description 的一次性 bash；本仓不注册 `bash` 工具、不 import `dsh-client-ui-tool`、不消费 `presentCall` / 工具参数 `required`，零引用，无需改插件代码。`0.3.0-rc.5` 同样是**显式声明、引用面零差异**档——rc.4 → rc.5 逐文件比对：389 个宿主包集合一致、`dsh` 依赖集合 98 → 98、`engines.node` 不变；378 个 `dsh-*` 宿主包统一从 `0.3.0-rc.4` 升到 `0.3.0-rc.5`，`cordis` / `cordis-plugin-loader` / `cordis-plugin-include` / `cordis-plugin-timer` / `cordis-plugin-group` / `schemastery` / `cosmokit` 保持原位；本仓 import 的宿主包 `lib/`（含判定器 `dsh-app-boot`、`dsh-tools`、`dsh-mcp-client`、`dsh-user-approval`、`dsh-client-ui-theme`）全部逐字节相同，主题令牌仍 453，客户端槽声明无增删（164 → 164，本仓注册的 6 条宿主槽全存活）。原始字节比对中另 5 个包（`dsh-exec-host` / `dsh-timeline` / `dsh-client-ui-connectors` / `dsh-client-ui-settings-account` / `dsh-client-ui-settings-general`）只差版本串；有非版本串差异的 5 个包全部在本仓引用面之外——`dsh-tool-pwsh` 把内置 `pwsh` 工具的 `description` 在执行 / 回放 schema 中可选化（模型参数层仍必填，与 rc.4 的 `dsh-tool-bash` 同形态）、`dsh-client-ui-tool` 的 `terminal-card-model` 按 `meta.cwd` 识别一次性 `pwsh` 并把超时转后台任务的标记按无退出码路径处理、`dsh-cua-macos` 换原生 helper 的 bundle hash、`dsh-client-modules` 仅内嵌 commit 串（`63fc956` → `2166715`）、`dsh-client-ui-sidebar` 仅内嵌版本与 commit 串（`0.3.0-rc.4-63fc956` → `0.3.0-rc.5-2166715`）；本仓不注册 `bash` / `pwsh` 工具、不 import `dsh-client-ui-tool` / `dsh-cua-macos` / `dsh-client-modules` / `dsh-client-ui-sidebar`，不消费 `presentCall` / 工具参数 `required`，零引用，无需改插件代码。`0.2.2-alpha.3` 移除了一个
   主题令牌，rss / search 的侧栏 hover 已随档适配；`0.2.1-alpha.5` 带着判定器、`engines.dsh`、凭据与
   macOS picker 的真实行为变化；`0.2.2-rc.2` 的宿主 API 面零改动，但主题令牌表扩了 36 个
   （414 → 450，只增不删），快照已随档重建；`0.2.2-rc.4` 带着 `dsh-llm` 的新错误码
@@ -250,7 +250,7 @@ dsh plugin --profile web add link:$(pwd)/packages/<name>
 
 ## 许可证
 
-本仓库以 [Apache License 2.0](LICENSE) 授权。
+本仓库以 [MIT + NO CLAUDE License 1.0（MITNC-1.0）](LICENSE) 授权。
 
 ## 贡献者
 

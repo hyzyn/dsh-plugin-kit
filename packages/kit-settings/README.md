@@ -46,4 +46,4 @@ kit 插件同时提供两个入口，指向**同一份配置**：
 
 ## License
 
-Apache-2.0
+[MIT + NO CLAUDE License 1.0（MITNC-1.0）](../../LICENSE)

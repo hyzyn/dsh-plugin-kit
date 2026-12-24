@@ -870,4 +870,4 @@ pnpm test                                    # 仓库级 vitest（本包 test/ �
 
 ## 版本 / 许可证
 
-`@hyzyn/dsh-docker`（版本以 `package.json` 为准） · [Apache License 2.0](../../LICENSE)
+`@hyzyn/dsh-docker`（版本以 `package.json` 为准） · [MIT + NO CLAUDE License 1.0（MITNC-1.0）](../../LICENSE)

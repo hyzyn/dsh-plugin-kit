@@ -358,9 +358,11 @@ function selfTest() {
 }
 
 /* CLI（人工核对用；测试走各 check* 与 parseCohorts 纯函数） */
-if (process.argv.includes('--self-test')) selfTest()
+const isMain = process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`
 
-if (process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`) {
+if (isMain && process.argv.includes('--self-test')) selfTest()
+
+if (isMain) {
   const pairing = readVitestPairingInputs()
   const dsh = readDshPinInputs()
   const violations = [

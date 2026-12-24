@@ -1,6 +1,6 @@
 {
   "name": "@hyzyn/dsh-plugin-kit",
-  "version": "0.1.93",
+  "version": "0.1.94",
   "type": "module",
   "description": "通用 DSH 插件库（pnpm monorepo）：模板插件、插件开发工具包、一键聚合安装包。根包同时是全家桶 bundle（dsh.bundle.patch），DSH 与插件市场可直接识别安装。",
   "main": "lib/index.js",
@@ -51,7 +51,7 @@
     "no-public-ip:message": "node scripts/check-no-public-ip.mjs",
     "internal-ids:check": "node scripts/check-internal-identifiers.mjs --self-test && node scripts/check-internal-identifiers.mjs",
     "internal-ids:message": "node scripts/check-internal-identifiers.mjs",
-    "readme-facts:check": "node scripts/check-readme-facts.mjs --self-test && node scripts/check-readme-facts.mjs",
+    "readme-facts:check": "node scripts/check-readme-facts.mjs --self-test && node scripts/check-readme-facts.mjs && node scripts/check-readme-cohorts.mjs --self-test && node scripts/check-readme-cohorts.mjs",
     "readme-structure:check": "node scripts/check-readme-structure.mjs",
     "release:publish": "node scripts/release-publish-tag.mjs",
     "release:preflight": "node scripts/release-publish-tag.mjs --preflight",
@@ -68,7 +68,7 @@
     "node": ">=22.19.0",
     "pnpm": ">=10"
   },
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hyzyn/dsh-plugin-kit.git"
@@ -86,20 +86,20 @@
     "access": "public"
   },
   "dependencies": {
-    "@hyzyn/dsh-codegraph": "0.8.4",
-    "@hyzyn/dsh-docker": "0.18.4",
-    "@hyzyn/dsh-env": "0.3.24",
-    "@hyzyn/dsh-kit-settings": "0.2.15",
-    "@hyzyn/dsh-loglens": "0.1.15",
-    "@hyzyn/dsh-mcp": "0.3.20",
-    "@hyzyn/dsh-profile": "0.2.22",
-    "@hyzyn/dsh-prompt": "0.2.22",
-    "@hyzyn/dsh-rss": "0.6.4",
-    "@hyzyn/dsh-search": "0.6.4",
-    "@hyzyn/dsh-tty": "0.42.5"
+    "@hyzyn/dsh-codegraph": "0.8.5",
+    "@hyzyn/dsh-docker": "0.18.5",
+    "@hyzyn/dsh-env": "0.3.25",
+    "@hyzyn/dsh-kit-settings": "0.2.16",
+    "@hyzyn/dsh-loglens": "0.1.16",
+    "@hyzyn/dsh-mcp": "0.3.21",
+    "@hyzyn/dsh-profile": "0.2.23",
+    "@hyzyn/dsh-prompt": "0.2.23",
+    "@hyzyn/dsh-rss": "0.6.5",
+    "@hyzyn/dsh-search": "0.6.5",
+    "@hyzyn/dsh-tty": "0.42.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4"
+    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4 || ^0.3.0-rc.5"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

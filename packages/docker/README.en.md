@@ -1035,4 +1035,4 @@ browser-side performance budget and the manual steps live in
 
 ## Version / license
 
-`@hyzyn/dsh-docker` (see `package.json` for the version) · [Apache License 2.0](../../LICENSE)
+`@hyzyn/dsh-docker` (see `package.json` for the version) · [MIT + NO CLAUDE License 1.0 (MITNC-1.0)](../../LICENSE)

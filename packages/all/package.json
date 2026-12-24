@@ -1,6 +1,6 @@
 {
   "name": "@hyzyn/dsh-all",
-  "version": "0.1.99",
+  "version": "0.1.100",
   "description": "dsh-plugin-kit 聚合安装包：一条 bundle patch 挂载仓库内全部插件（cordis.patch.yml 与 dependencies 由 scripts/aggregate.mjs 自动生成，勿手改）。",
   "keywords": [
     "dsh",
@@ -41,17 +41,17 @@
     }
   },
   "dependencies": {
-    "@hyzyn/dsh-codegraph": "0.8.4",
-    "@hyzyn/dsh-docker": "0.18.4",
-    "@hyzyn/dsh-env": "0.3.24",
-    "@hyzyn/dsh-kit-settings": "0.2.15",
-    "@hyzyn/dsh-loglens": "0.1.15",
-    "@hyzyn/dsh-mcp": "0.3.20",
-    "@hyzyn/dsh-profile": "0.2.22",
-    "@hyzyn/dsh-prompt": "0.2.22",
-    "@hyzyn/dsh-rss": "0.6.4",
-    "@hyzyn/dsh-search": "0.6.4",
-    "@hyzyn/dsh-tty": "0.42.5"
+    "@hyzyn/dsh-codegraph": "0.8.5",
+    "@hyzyn/dsh-docker": "0.18.5",
+    "@hyzyn/dsh-env": "0.3.25",
+    "@hyzyn/dsh-kit-settings": "0.2.16",
+    "@hyzyn/dsh-loglens": "0.1.16",
+    "@hyzyn/dsh-mcp": "0.3.21",
+    "@hyzyn/dsh-profile": "0.2.23",
+    "@hyzyn/dsh-prompt": "0.2.23",
+    "@hyzyn/dsh-rss": "0.6.5",
+    "@hyzyn/dsh-search": "0.6.5",
+    "@hyzyn/dsh-tty": "0.42.6"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",
@@ -66,7 +66,7 @@
     "cordis.patch.yml",
     "README.md"
   ],
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hyzyn/dsh-plugin-kit.git",
@@ -80,7 +80,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4"
+    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4 || ^0.3.0-rc.5"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {
