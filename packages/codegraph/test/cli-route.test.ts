@@ -19,14 +19,16 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { dirname, join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import * as kit from '@hyzyn/dsh-kit'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 // 只取 rmStubDir：本文件**自己**有 writeStubCli（带按名缓存与 writeStubCliAt），
 // 从 helper 再导一个同名函数会把它覆盖掉（实测：52 条用例全红）。
 import { rmStubDir } from './stub-cli.js'
-import { apply, describeMcpToolState, isWeakEdge, staleReasonsFromStatus } from '../src/index.js'
-import type { McpSyncStatus, ProbeTuning } from '../src/index.js'
+import { apply, describeMcpToolState, inject, isWeakEdge, name, staleReasonsFromStatus } from '../src/index.js'
+import type { McpSyncStatus, ProbeTuning, ProjectEntry } from '../src/index.js'
 
 const POSIX = process.platform !== 'win32'
 const sandbox = mkdtempSync(join(tmpdir(), 'dsh-cg-route-'))
@@ -232,42 +234,45 @@ function fakeRes(onEvent?: (event: string, listener: () => void) => void): { rea
   }
 }
 
-/** 只提供 webServer 的假宿主上下文；settings / systemPrompt 刻意不给。 */
-function mountRoutes(
+/** 用真实 fiber 接住 inject 和 effect 的释放函数；重挂时复用同一个路由表，不能靠覆盖掩盖重复注册。 */
+function routeHost() {
+  const ctx = new Context()
+  const routes = new Map<string, CapturedRoute>()
+  ctx.provide('webServer', {
+    register(route: CapturedRoute) {
+      if (routes.has(route.path)) throw new Error(`重复注册 ${route.path}`)
+      routes.set(route.path, route)
+      return () => routes.delete(route.path)
+    },
+  } as never)
+  return { ctx, routes, detachWorkspace: async () => {}, unmount: async () => {} }
+}
+
+async function mountRoutes(
   command: string,
   extra: Record<string, unknown> = {},
-  /** 假宿主的工作区目录：模拟侧栏里用户已经加过的那一列。 */
-  workspaces: string[] = [],
-): Map<string, CapturedRoute> {
-  const routes = new Map<string, CapturedRoute>()
-  const ctx = {
-    inject(names: string[], callback: (sub: unknown) => void) {
-      if (names.includes('workspaceRegistry')) {
-        callback({ workspaceRegistry: { list: () => workspaces.map((path) => ({ path })) } })
-      }
-      if (!names.includes('webServer')) return
-      callback({
-        effect: (fn: () => unknown) => fn(),
-        webServer: {
-          register(route: CapturedRoute) {
-            routes.set(route.path, route)
-            return () => {}
-          },
-        },
-      })
-    },
-    effect(fn: () => unknown) {
-      fn()
-    },
-  }
-  type ApplyArgs = Parameters<typeof apply>
-  apply(ctx as unknown as ApplyArgs[0], {
+  workspaceRegistry: { list(): unknown[]; environments?: { mainDirectory(id: string): string } } = { list: () => [] },
+  host = routeHost(),
+): Promise<Map<string, CapturedRoute>> {
+  const { ctx, routes } = host
+  const detach = ctx.provide('workspaceRegistry', workspaceRegistry as never)
+  host.detachWorkspace = async () => { await detach() }
+  const fiber = await ctx.plugin({ name, inject, apply }, {
     command,
     defaultPath: project,
     announceToAgent: false,
     usageGuidance: false,
     ...extra,
-  } as ApplyArgs[1])
+  })
+  let mounted = true
+  host.unmount = async () => {
+    if (!mounted) return
+    mounted = false
+    await fiber.dispose()
+    await detach()
+    expect(routes.size).toBe(0)
+  }
+  onTestFinished(host.unmount)
   return routes
 }
 
@@ -298,20 +303,20 @@ async function call(
 
 describe('宿主路由（stub CLI）', () => {
   it('index：indexForce 打开时 --force 排在 -- 之前并透传到 CLI', async () => {
-    const routes = mountRoutes(echoCli(), { indexForce: true })
+    const routes = await mountRoutes(echoCli(), { indexForce: true })
     const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: project } })
     expect(capture.status).toBe(200)
     expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--force', '--', project]))
   })
 
   it('index：indexForce 关闭时不带 --force', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: project } })
     expect(String(capture.body?.output)).toContain(JSON.stringify(['index', '--', project]))
   })
 
   it('sync：走 `sync -- <path>`', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: { path: project } })
     expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', project]))
   })
@@ -328,7 +333,7 @@ describe('宿主路由（stub CLI）', () => {
     // （重跑本文件、或另一个进程在这个临时树里跑过同样的用例）都会拿到 409，
     // 表现为「偶发失败」。自造目录让这条用例不再依赖执行顺序与残留状态。
     const fresh = mkdtempSync(join(sandbox, 'init-fresh-'))
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: fresh } })
     expect(capture.status).toBe(200)
     expect(String(capture.body?.output)).toContain(JSON.stringify(['init', '--', fresh]))
@@ -349,7 +354,7 @@ describe('宿主路由（stub CLI）', () => {
     const already = mkdtempSync(join(sandbox, 'init-already-'))
     mkdirSync(join(already, '.codegraph'), { recursive: true })
     writeFileSync(join(already, '.codegraph', 'codegraph.db'), '')
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: already } })
     expect(capture.status).toBe(409)
     expect(String(capture.body?.error)).toContain('重建索引')
@@ -357,7 +362,7 @@ describe('宿主路由（stub CLI）', () => {
 
   it('init：路径不存在/不是目录时 400，不把字符串直接丢给 CLI', async () => {
     // 这是本插件唯一往用户项目里写东西的入口，不能凭一个字符串就开工
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const missing = await call(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: join(sandbox, 'no-such-dir') } })
     expect(missing.status).toBe(400)
     expect(String(missing.body?.error)).toContain('路径不存在')
@@ -368,7 +373,7 @@ describe('宿主路由（stub CLI）', () => {
   })
 
   it('init：只认 POST + 回环来源', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     expect((await call(routes, '/api/dsh-codegraph/init')).status).toBe(405)
     expect((await call(routes, '/api/dsh-codegraph/init', { method: 'POST', remoteAddress: '10.0.0.9' })).status).toBe(403)
   })
@@ -402,7 +407,7 @@ describe('宿主路由（stub CLI）', () => {
   })
 
   it('查询类超时：报错点名 cliTimeoutMs', async () => {
-    const routes = mountRoutes(sleepCli(), { cliTimeoutMs: 300 })
+    const routes = await mountRoutes(sleepCli(), { cliTimeoutMs: 300 })
     const capture = await call(routes, '/api/dsh-codegraph/status', {
       url: `/api/dsh-codegraph/status?path=${encodeURIComponent(project)}`,
     })
@@ -411,14 +416,14 @@ describe('宿主路由（stub CLI）', () => {
   })
 
   it('索引类超时：报错点名 indexTimeoutMs（查询档不影响它）', async () => {
-    const routes = mountRoutes(sleepCli(), { cliTimeoutMs: 300, indexTimeoutMs: 300 })
+    const routes = await mountRoutes(sleepCli(), { cliTimeoutMs: 300, indexTimeoutMs: 300 })
     const capture = await call(routes, '/api/dsh-codegraph/index', { method: 'POST', body: { path: project } })
     expect(capture.status).toBe(500)
     expect(String(capture.body?.error)).toContain('indexTimeoutMs')
   })
 
   it('非回环来源 / 非本机 Host 一律 403', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const byAddress = await call(routes, '/api/dsh-codegraph/status', { remoteAddress: '10.0.0.7' })
     expect(byAddress.status).toBe(403)
     const byHost = await call(routes, '/api/dsh-codegraph/status', { host: 'evil.example.com' })
@@ -426,7 +431,7 @@ describe('宿主路由（stub CLI）', () => {
   })
 
   it('方法不符 405', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const wrongMethod = await call(routes, '/api/dsh-codegraph/status', { method: 'POST', body: {} })
     expect(wrongMethod.status).toBe(405)
   })
@@ -521,7 +526,9 @@ function mountFull(command: string, extra: Record<string, unknown> = {}, tuning?
   }
 
   type ApplyArgs = Parameters<typeof apply>
-  apply(ctx as unknown as ApplyArgs[0], { command, defaultPath: project, ...extra } as ApplyArgs[1], tuning)
+  // definePlugin 对外只声明两个参数；第三个是此夹具专用的探测调时入口。
+  const applyWithTuning: (...args: [...ApplyArgs, ProbeTuning?]) => void = apply
+  applyWithTuning(ctx as unknown as ApplyArgs[0], { command, defaultPath: project, ...extra } as ApplyArgs[1], tuning)
   return {
     routes,
     sections,
@@ -1054,7 +1061,7 @@ describe('跟随活动会话（POST /follow）', () => {
 
 describe('CG01：POST body 畸形/非对象一律 400，不再静默改用默认项目', () => {
   it('sync / index / init / follow / default-path / settings 都拒收', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     for (const route of ['sync', 'index', 'init', 'follow', 'default-path', 'settings']) {
       const malformed = await call(routes, `/api/dsh-codegraph/${route}`, { method: 'POST', rawBody: '{oops' })
       expect(malformed.status, route).toBe(400)
@@ -1065,7 +1072,7 @@ describe('CG01：POST body 畸形/非对象一律 400，不再静默改用默认
   })
 
   it('空对象仍是合法的「用户没指定路径」——走默认项目', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/sync', { method: 'POST', body: {} })
     expect(capture.status).toBe(200)
     expect(String(capture.body?.output)).toContain(JSON.stringify(['sync', '--', project]))
@@ -1104,7 +1111,7 @@ describe('CG02：路由层的祖先口径', () => {
 
   it('子目录里点「初始化索引」→ 409（祖先已有索引，不再诱导嵌套 init）', async () => {
     const { sub } = repoWithSub()
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: sub } })
     expect(capture.status).toBe(409)
     expect(String(capture.body?.error)).toContain('祖先')
@@ -1113,7 +1120,7 @@ describe('CG02：路由层的祖先口径', () => {
 
 describe('CG05：超时/取消的兜底', () => {
   it('请求断连（res close 且未写完）会中止正在跑的索引命令（CG30）', async () => {
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const routes = await mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
     let fireClose: (() => void) | undefined
     const capture = fakeRes((event, listener) => {
       if (event === 'close') fireClose = listener
@@ -1131,7 +1138,7 @@ describe('CG05：超时/取消的兜底', () => {
   })
 
   it('POST /cancel 能取消登记中的索引命令；空表时 cancelled=0', async () => {
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const routes = await mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
     const capture = fakeRes()
     const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: project } }), capture.res)
     await new Promise((resolve) => setTimeout(resolve, 80))
@@ -1152,7 +1159,7 @@ describe('CG05：超时/取消的兜底', () => {
     const root = indexedProject('cg52-root-')
     const sub = join(root, 'packages', 'sub')
     mkdirSync(sub, { recursive: true })
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const routes = await mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
 
     const capture = fakeRes()
     const pending = routes.get('/api/dsh-codegraph/uninit')!.handler(fakeReq({ method: 'POST', body: { path: sub } }), capture.res)
@@ -1175,7 +1182,7 @@ describe('CG05：超时/取消的兜底', () => {
   it('CG53：/cancel 的畸形 body 回 400，且**没有**顺手取消任何运行', async () => {
     // 以前 /cancel 用裸 readBody，把「body 没读出来」当成「没指定 path」→ 一个被截断的
     // `{path:"x"}` 会**升级**成「取消全部」，把别的项目正在跑的索引一起杀掉。
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const routes = await mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
     const capture = fakeRes()
     const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: project } }), capture.res)
     await new Promise((resolve) => setTimeout(resolve, 80))
@@ -1190,7 +1197,7 @@ describe('CG05：超时/取消的兜底', () => {
   })
 
   it('CG53：`{}`（合法 JSON、未指定 path）仍然 = 取消全部', async () => {
-    const routes = mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
+    const routes = await mountRoutes(sleepCli(), { indexTimeoutMs: 10_000 })
     const capture = fakeRes()
     const pending = routes.get('/api/dsh-codegraph/index')!.handler(fakeReq({ method: 'POST', body: { path: project } }), capture.res)
     await new Promise((resolve) => setTimeout(resolve, 80))
@@ -1205,7 +1212,7 @@ describe('CG05：超时/取消的兜底', () => {
     // 补探测之前，报告里会是 `CLI 探测：尚未探测`——正是注释说「给一个空字段等于让
     // 提问者再猜一轮」要避免的那种状态（README 也一直写着「它可能补跑一次探测」）。
     const slowProbe = stubCli('cg54-slow-cli', 'setTimeout(() => { console.log("1.6.0") }, 700)')
-    const routes = mountRoutes(slowProbe, { announceToAgent: false, usageGuidance: false })
+    const routes = await mountRoutes(slowProbe, { announceToAgent: false, usageGuidance: false })
     const capture = await call(routes, '/api/dsh-codegraph/diagnose', {
       method: 'GET',
       url: '/api/dsh-codegraph/diagnose?path=' + encodeURIComponent(project),
@@ -1232,7 +1239,7 @@ describe('CG07：/follow 不再零校验落盘', () => {
 
 describe('CG09/CG10：查询族路由的 argv 与参数校验', () => {
   it('位置参数前带 -- 终止符；node 刻意不带 --json（CG27 钉住）', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const pathParam = `path=${encodeURIComponent(project)}`
     const query = await call(routes, '/api/dsh-codegraph/query', { url: `/api/dsh-codegraph/query?q=-abc&${pathParam}` })
     expect(query.status).toBe(200)
@@ -1249,7 +1256,7 @@ describe('CG09/CG10：查询族路由的 argv 与参数校验', () => {
   })
 
   it('limit/depth 非法值 400；limit 上限钳到 10000', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const pathParam = `path=${encodeURIComponent(project)}`
     for (const bad of ['-1', '0', 'abc']) {
       expect((await call(routes, '/api/dsh-codegraph/query', { url: `/api/dsh-codegraph/query?q=x&limit=${bad}&${pathParam}` })).status).toBe(400)
@@ -1262,7 +1269,7 @@ describe('CG09/CG10：查询族路由的 argv 与参数校验', () => {
   })
 
   it('路径不存在 → 400（CLI 对不存在的路径会静默回空结果）', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const missing = `path=${encodeURIComponent(join(sandbox, 'no-such-dir-cg10'))}`
     for (const route of ['status', 'query?q=x', 'callers?symbol=x', 'callees?symbol=x', 'impact?symbol=x', 'node?name=x']) {
       const sep = route.includes('?') ? '&' : '?'
@@ -1287,7 +1294,7 @@ describe('CG25：并存实例（同名不同 id）的设置互不串台', () => 
 
 describe('CG27：query/callers/callees/impact/node 的三态覆盖', () => {
   it('缺参 400 / 正常 200', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     expect((await call(routes, '/api/dsh-codegraph/query')).status).toBe(400)
     expect((await call(routes, '/api/dsh-codegraph/callers')).status).toBe(400)
     expect((await call(routes, '/api/dsh-codegraph/callees')).status).toBe(400)
@@ -1302,14 +1309,14 @@ describe('CG27：query/callers/callees/impact/node 的三态覆盖', () => {
 
   it('CLI 非零退出 → 500 且 stderr 原文可见', async () => {
     const failing = stubCli('exit-cli-cg27', 'console.error("boom-cg27"); process.exit(3)')
-    const routes = mountRoutes(failing)
+    const routes = await mountRoutes(failing)
     const capture = await call(routes, '/api/dsh-codegraph/query', { url: `/api/dsh-codegraph/query?q=x&path=${encodeURIComponent(project)}` })
     expect(capture.status).toBe(500)
     expect(String(capture.body?.error)).toContain('boom-cg27')
   })
 
   it('node 的 file 参数以 - 开头 → 400（commander 会把它当值吃掉）', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const capture = await call(routes, '/api/dsh-codegraph/node', { url: `/api/dsh-codegraph/node?name=x&file=-weird&path=${encodeURIComponent(project)}` })
     expect(capture.status).toBe(400)
     expect(String(capture.body?.error)).toContain('file 不能以 - 开头')
@@ -1483,7 +1490,7 @@ describe('P1-b：诊断包（GET /diagnose）', () => {
   })
 
   it('只认 GET + 回环来源', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     expect((await call(routes, '/api/dsh-codegraph/diagnose', { method: 'POST' })).status).toBe(405)
     const remote = await call(routes, '/api/dsh-codegraph/diagnose', { remoteAddress: '10.0.0.9' })
     expect(remote.status).toBe(403)
@@ -1501,11 +1508,267 @@ describe('项目列表：宿主工作区自动同步', () => {
   it('工作区目录即使没有会话，也直接出现在列表里', async () => {
     const workspace = join(sandbox, 'workspace-a')
     mkdirSync(workspace, { recursive: true })
-    const routes = mountRoutes(echoCli(), {}, [workspace])
+    const routes = await mountRoutes(echoCli(), {}, { list: () => [{ path: workspace }] })
     const capture = await call(routes, '/api/dsh-codegraph/summary/list')
     expect(capture.status).toBe(200)
     const list = (capture.body?.projects as Array<{ path: string, via: string }> | undefined) ?? []
     expect(list.find((item) => item.path === workspace)?.via).toBe('宿主工作区')
+  })
+
+  it.each(['projects', 'summary/list'])('%s：按默认环境现读主目录；坏环境不影响其余工作区', async (endpoint) => {
+    const directory = mkdtempSync(join(sandbox, 'workspace-env-'))
+    const legacy = mkdtempSync(join(sandbox, 'workspace-legacy-'))
+    const stale = join(sandbox, 'workspace-stale')
+    const entries: unknown[] = [{ defaultEnvironmentId: 'missing' }, null, { path: legacy }]
+    const routes = await mountRoutes(echoCli(), {}, {
+      list: () => entries,
+      environments: {
+        mainDirectory(id) {
+          if (id !== 'active') throw new Error('unknown environment')
+          return directory
+        },
+      },
+    })
+    // 启动后才加入；过渡形状中两种字段同时存在时，以环境为准。
+    entries.push({ defaultEnvironmentId: 'active', path: stale }, { defaultEnvironmentId: 'active' })
+    const capture = await call(routes, `/api/dsh-codegraph/${endpoint}`)
+    expect(capture.status).toBe(200)
+    const list = capture.body?.projects as Array<{ path: string; via: string }>
+    expect(list.filter((item) => item.path === directory)).toEqual([expect.objectContaining({ via: '宿主工作区' })])
+    expect(list.some((item) => item.path === legacy)).toBe(true)
+    expect(list.some((item) => item.path === stale)).toBe(false)
+  })
+
+  it('工作区列表暂时不可用不影响项目路由，服务恢复后重新同步', async () => {
+    const directory = mkdtempSync(join(sandbox, 'workspace-retry-'))
+    let ready = false
+    const routes = await mountRoutes(echoCli(), {}, {
+      list() {
+        if (!ready) throw new Error('registry offline')
+        return [{ defaultEnvironmentId: 'restored' }]
+      },
+      environments: { mainDirectory: () => directory },
+    })
+    expect((await call(routes, '/api/dsh-codegraph/projects')).status).toBe(200)
+    ready = true
+    const capture = await call(routes, '/api/dsh-codegraph/summary/list')
+    expect(capture.body?.projects).toContainEqual(expect.objectContaining({ path: directory, via: '宿主工作区' }))
+  })
+})
+
+describe('项目列表：容量与用户偏好', () => {
+  beforeEach(() => {
+    process.env.DSH_HOME = mkdtempSync(join(sandbox, 'registry-'))
+    onTestFinished(() => { process.env.DSH_HOME = dshHome })
+  })
+
+  const directories = (count: number) => Array.from({ length: count }, (_, i) => join(sandbox, `repo-${i}`))
+  const registry = (paths: string[]) => ({ list: () => paths.map((path) => ({ path })) })
+  const preference = { name: '保留我的名字', hidden: true, summary: { text: '人工维护的项目描述', source: 'manual' } }
+
+  async function request(routes: Map<string, CapturedRoute>, endpoint: string, body?: object) {
+    const capture = await call(routes, `/api/dsh-codegraph/${endpoint}`, body ? { method: 'POST', body } : {})
+    expect(capture.status).toBe(200)
+    return capture.body?.projects as ProjectEntry[]
+  }
+
+  async function customize(routes: Map<string, CapturedRoute>, path: string) {
+    await request(routes, 'summary/rename', { path, name: preference.name })
+    await request(routes, 'summary/visibility', { path, hidden: true })
+    const rows = await request(routes, 'summary/describe', { path, text: preference.summary.text })
+    expect(rows.find((row) => row.path === path)).toMatchObject(preference)
+  }
+
+  it.each([199, 200, 201])('%i 个工作区 + 独立默认项目：交替刷新不丢三项偏好', async (count) => {
+    const paths = directories(count)
+    const routes = await mountRoutes(echoCli(), {}, registry(paths))
+    const target = paths[100]!
+    await request(routes, 'projects')
+    await customize(routes, target)
+    for (const endpoint of ['summary/list', 'projects', 'summary/list']) {
+      const rows = await request(routes, endpoint)
+      expect(rows.find((row) => row.path === target)).toMatchObject(preference)
+      expect(rows.map((row) => row.path)).toEqual([project, ...paths.slice(0, 199)])
+    }
+  })
+
+  const store = () => join(process.env.DSH_HOME!, 'storages', 'codegraph-projects.json')
+  const readProjects = () => JSON.parse(readFileSync(store(), 'utf8')).projects as ProjectEntry[]
+
+  it('工作区服务撤销后不再读取旧服务；重挂期间只调用新服务', async () => {
+    const host = routeHost()
+    const old = vi.fn(() => [{ path: project }])
+    const routes = await mountRoutes(echoCli(), {}, { list: old }, host)
+    await request(routes, 'projects')
+    await host.detachWorkspace()
+    old.mockClear()
+    await request(routes, 'summary/list')
+    await host.unmount()
+    const fresh = vi.fn(() => [])
+    const next = await mountRoutes(echoCli(), {}, { list: fresh }, host)
+    fresh.mockClear()
+    await request(next, 'projects')
+    expect(fresh).toHaveBeenCalledTimes(1)
+    expect(old).not.toHaveBeenCalled()
+  })
+
+  it('刷新后马上卸载：写回三项偏好；原宿主换服务重挂只留一组路由', async () => {
+    const host = routeHost()
+    const paths = directories(200)
+    const target = paths[100]!
+    let calls = 0
+    const routes = await mountRoutes(echoCli(), {}, {
+      list() { calls++; return registry(paths).list() },
+    }, host)
+    const keys = [...routes.keys()]
+    await request(routes, 'projects')
+    await customize(routes, target)
+    await request(routes, 'summary/list')
+    await host.unmount()
+    const before = calls
+    expect(before).toBeGreaterThan(0)
+    expect(readProjects().find((row) => row.path === target)).toMatchObject({
+      displayName: preference.name, hidden: true, summary: preference.summary,
+    })
+    const next = await mountRoutes(echoCli(), {}, registry([target]), host)
+    expect([...next.keys()]).toEqual(keys)
+    const rows = await request(next, 'summary/list')
+    expect(rows.find((row) => row.path === target)).toMatchObject(preference)
+    expect(rows.some((row) => row.path === paths[50])).toBe(true) // 仍有空间时历史候选保留
+    expect(calls).toBe(before)
+  })
+
+  it('实际被挤出后跨卸载恢复，清空三项偏好后再淘汰不会复活', async () => {
+    const host = routeHost()
+    const target = join(sandbox, 'customized')
+    const paths = [target]
+    const mount = () => mountRoutes(echoCli(), {}, registry(paths), host)
+    const routes = await mount()
+    await request(routes, 'projects')
+    await customize(routes, target)
+    paths.splice(0, 1, ...directories(201))
+    expect((await request(routes, 'summary/list')).some((row) => row.path === target)).toBe(false)
+    await host.unmount()
+    expect(readProjects()).toHaveLength(200)
+    expect(readProjects().some((row) => row.path === target)).toBe(false)
+    expect(JSON.parse(readFileSync(store(), 'utf8')).preferences).toEqual([
+      expect.objectContaining({ path: target, displayName: preference.name, hidden: true, summary: expect.objectContaining(preference.summary) }),
+    ])
+    const next = await mount()
+    expect((await call(next, '/api/dsh-codegraph/summary/rename', {
+      method: 'POST', body: { path: target, name: '不应凭空登记' },
+    })).status).toBe(404)
+    paths.unshift(target)
+    const restored = await request(next, 'projects')
+    expect(restored.find((row) => row.path === target)).toMatchObject(preference)
+    await request(next, 'summary/rename', { path: target, name: '' })
+    await request(next, 'summary/visibility', { path: target, hidden: false })
+    await request(next, 'summary/describe', { path: target, text: '' })
+    paths.shift()
+    await request(next, 'projects')
+    await host.unmount()
+    expect(JSON.parse(readFileSync(store(), 'utf8')).preferences).toBeUndefined()
+    paths.unshift(target)
+    const reset = (await request(await mount(), 'summary/list')).find((row) => row.path === target)
+    expect(reset).toMatchObject({ name: 'customized', hidden: false })
+    expect(reset?.summary).toBeUndefined()
+  })
+
+  it('当前生效根、默认项目优先；工作区按宿主顺序归根去重后再截断', async () => {
+    const root = indexedProject('active-')
+    const sub = join(root, 'src')
+    mkdirSync(sub)
+    const paths = directories(201)
+    const routes = await mountRoutes(echoCli(), { followSession: true, mcpIntegration: false },
+      registry([paths[0]!, `${paths[0]}/.`, sub, root, ...paths, project]))
+    const follow = await call(routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: sub } })
+    expect(follow.body?.effectivePath).toBe(root)
+    for (const endpoint of ['projects', 'summary/list']) {
+      const rows = await request(routes, endpoint)
+      expect(rows.map((row) => row.path)).toEqual([root, project, ...paths.slice(0, 198)])
+      expect(rows[0]).toMatchObject({ indexed: true, via: '宿主工作区' })
+    }
+    const fallback = await call(routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: sandbox } })
+    expect(fallback.body?.effectivePath).toBe(project)
+    const rows = await request(routes, 'projects')
+    expect(rows.slice(0, 2).map((row) => row.path)).toEqual([project, sandbox])
+  })
+
+  it('读旧版内联偏好，归并重复根；淘汰只保留用户设置，不保存自动描述或普通访问', async () => {
+    const root = indexedProject('legacy-')
+    const target = join(root, 'src')
+    const paths = directories(201)
+    mkdirSync(dirname(store()), { recursive: true })
+    writeFileSync(store(), JSON.stringify({ version: 1, projects: [
+      null, { path: ' ' }, { path: target, hidden: true, summary: preference.summary, lastSeenAt: 1 },
+      { path: root, displayName: preference.name, lastSeenAt: 2 },
+      ...paths.map((path, i) => ({ path, lastSeenAt: i + 3, summary: { text: '自动描述' } })),
+    ] }))
+    const host = routeHost()
+    const routes = await mountRoutes(echoCli(), {}, registry(paths), host)
+    await request(routes, 'projects')
+    await host.unmount()
+    expect(JSON.parse(readFileSync(store(), 'utf8')).preferences).toHaveLength(1)
+    paths.unshift(target, root)
+    const rows = await request(await mountRoutes(echoCli(), {}, registry(paths)), 'summary/list')
+    expect(rows.filter((row) => row.path === root || row.path === target)).toHaveLength(1)
+    expect(rows.find((row) => row.path === root)).toMatchObject(preference)
+  })
+
+  it('新建索引后，历史子目录归并到根，偏好跟随且不重复占位', async () => {
+    const root = mkdtempSync(join(sandbox, 'new-index-'))
+    const sub = join(root, 'src')
+    mkdirSync(sub)
+    const routes = await mountRoutes(echoCli(), {}, registry([sub]))
+    await request(routes, 'projects')
+    await customize(routes, sub)
+    mkdirSync(join(root, '.codegraph'))
+    writeFileSync(join(root, '.codegraph', 'index.db'), '')
+    const rows = await request(routes, 'summary/list')
+    expect(rows.map((row) => row.path)).toEqual([project, root])
+    expect(rows[1]).toMatchObject(preference)
+  })
+
+  it('单项偏好独立保留，表外建索引后也能从子目录恢复', async () => {
+    const host = routeHost()
+    const root = mkdtempSync(join(sandbox, 'off-list-'))
+    const sub = join(root, 'src')
+    const paths = [sub, ...directories(2)]
+    const routes = await mountRoutes(echoCli(), {}, registry(paths), host)
+    await request(routes, 'summary/describe', { path: sub, text: preference.summary.text })
+    await request(routes, 'summary/visibility', { path: paths[1], hidden: true })
+    await request(routes, 'summary/rename', { path: paths[2], name: preference.name })
+    const previous = paths.splice(0, 3, ...directories(202).slice(2))
+    await request(routes, 'projects')
+    mkdirSync(join(root, '.codegraph'))
+    writeFileSync(join(root, '.codegraph', 'index.db'), '')
+    paths.unshift(root, ...previous)
+    const rows = await request(routes, 'summary/list')
+    expect(rows[1]).toMatchObject({ path: root, summary: preference.summary })
+    expect(rows[2]).toMatchObject({ path: previous[1], hidden: true })
+    expect(rows[3]).toMatchObject({ path: previous[2], name: preference.name })
+  })
+
+  it.each([
+    ['{', true],
+    ['{"projects":null}', true],
+    ['{"version":1,"projects":[],"concurrent":true}', false],
+  ] as const)('登记表写后校验异常告警，回滚损坏文件但不覆盖其他有效写入：%s', async (written, rollback) => {
+    const before = '{"version":1,"projects":[]}\n'
+    mkdirSync(dirname(store()), { recursive: true })
+    writeFileSync(store(), before)
+    const host = routeHost()
+    await mountRoutes(echoCli(), {}, registry([project]), host)
+    const write = vi.spyOn(kit, 'writeFileAtomic').mockImplementationOnce((file) => writeFileSync(file, written))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await host.unmount()
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('登记表保存失败'), expect.any(Error))
+      expect(readFileSync(store(), 'utf8')).toBe(rollback ? before : written)
+    } finally {
+      write.mockRestore()
+      warn.mockRestore()
+    }
   })
 })
 
@@ -1515,7 +1778,7 @@ describe('项目列表：宿主工作区自动同步', () => {
 
 describe('P1 索引生命周期：unlock 与过期信号', () => {
   it('unlock：走 `unlock -- <path>`，且目标必须真是目录', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     const ok = await call(routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: project } })
     expect(ok.status).toBe(200)
     expect(String(ok.body?.output)).toContain(JSON.stringify(['unlock', '--', project]))
@@ -1526,12 +1789,12 @@ describe('P1 索引生命周期：unlock 与过期信号', () => {
   })
 
   it('unlock：只认 POST + 回环，CLI 失败如实回报', async () => {
-    const routes = mountRoutes(echoCli())
+    const routes = await mountRoutes(echoCli())
     expect((await call(routes, '/api/dsh-codegraph/unlock')).status).toBe(405)
     expect((await call(routes, '/api/dsh-codegraph/unlock', { method: 'POST', remoteAddress: '10.0.0.9' })).status).toBe(403)
 
     const failing = stubCli('unlock-fail-cli', 'console.error("lock is held by pid 123"); process.exit(2)')
-    const bad = mountRoutes(failing)
+    const bad = await mountRoutes(failing)
     const capture = await call(bad, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: project } })
     expect(capture.status).toBe(500)
     expect(String(capture.body?.error)).toContain('lock is held by pid 123')
@@ -1540,7 +1803,7 @@ describe('P1 索引生命周期：unlock 与过期信号', () => {
   it('unlock：也接受不存在的锁（CLI 幂等，exit 0）', async () => {
     // 实测 codegraph 1.6.0：没锁时输出 "No stale lock files found" 且 exit 0
     const idle = stubCli('unlock-idle-cli', 'console.log("No stale lock files found — nothing to do")')
-    const routes = mountRoutes(idle)
+    const routes = await mountRoutes(idle)
     const capture = await call(routes, '/api/dsh-codegraph/unlock', { method: 'POST', body: { path: project } })
     // 只在失败时打响应体（ROADMAP「测试稳定性：cli-route.test.ts 在 Windows 上的负载敏感」那条）：
     // 500 是 `run()` 失败的统称，原因（spawn 的 error 还是子进程非零退出）全在这一行体里，

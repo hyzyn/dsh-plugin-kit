@@ -58,7 +58,7 @@
  * | B1 | 带授权启动 | `*Granted: true`；`allowExec` 按配置生效为 true |
  * | B2 | `POST {allowMutations:true}` | 200，有效值 true |
  * | B3 | agent 工具清单 | 多出 `docker_action` / `docker_image_*` / `docker_exec` |
- * | B3b | 授权后打 `/action` | 不再 403（过了门控，落到 docker 自身错误） |
+ * | B3b | 授权后打 `/action` | 受控 CLI 替身收到精确 argv，返回本实例标记，不访问 daemon |
  * | B4 | tty：打开 `allowProxyCommand` | 200 |
  * | B5 | 真跑一条必然失败的代理命令 | 文案带子进程 stderr（tty D66 的回归） |
  * | B6 | 浏览器加载的那份 client.js | 含 `allowProxyCommandGranted` / `hint.proxyCommandNotGranted` / `allowMutationsGranted` |
@@ -78,7 +78,8 @@
  *
  * 用法：
  *   node scripts/live-host-smoke.mjs [--dsh <path>] [--from <profile>] [--bootstrap] [--strict]
- *                                    [--keep] [--render] [--chrome <path>] [--chrome-arg <arg>…]
+ *                                    [--keep] [--restart] [--expect-kit <逗号分隔的包名后缀>]
+ *                                    [--render] [--chrome <path>] [--chrome-arg <arg>…]
  *   （等价入口：`pnpm live-smoke`；带渲染的 CI 形态见 ci.yml 的 `mount-smoke` job）
  *
  * `--chrome-arg --no-sandbox`：受限环境（DSH 文件沙箱 / CI 容器）里 Chrome **自己的** sandbox
@@ -89,6 +90,7 @@
  * **显式 `--render` 却找不到浏览器 → 1**（同上）。
  */
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -97,7 +99,11 @@ import { fileURLToPath } from 'node:url'
 import { Chrome } from './chrome-cdp.mjs'
 import { describeChromeSearch, findChrome } from './chrome-path.mjs'
 import { findDsh } from './dsh-exec.mjs'
-import { bootstrapLinkProfile, copyProfileTree } from './live-profile.mjs'
+import { bootstrapLinkProfile, copyProfileTree, dumpSmokeProfile, seedSmokePatch, smokeParsers } from './live-profile.mjs'
+import {
+  CONTAINER, checkLayer, deniedBeforeExecution, dockerStateMatches, executedAction, hasLocalTarget,
+  makeDockerFixture, toolsMatch, uniqueRow,
+} from './live-smoke-checks.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const dshHome = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh')
@@ -110,7 +116,7 @@ const profilesDir = path.join(dshHome, 'profiles')
  */
 const bridgePath = path.join(repoRoot, 'packages', 'tty', 'scripts', 'lib', 'proxy-bridge.mjs')
 /**
- * 播种进 profile 的**本地** docker 目标名。
+ * 播种进 profile 的**本地** docker 目标名（kind: local）。
  *
  * 为什么必须自己播一个：源 profile 里的目标可能全是 SSH 主机——`/action` 会先解析目标、再判能力门，
  * 拿一个不存在的名字去试只会得到「未知目标」（而不是我们要验的 403）；而拿 SSH 目标去试，
@@ -129,6 +135,15 @@ const value = (name) => {
 const strict = flag('--strict')
 const keep = flag('--keep')
 const bootstrap = flag('--bootstrap')
+const expectedKit = value('--expect-kit')?.split(',')
+if ((flag('--from') && !/^[\w][\w.-]*$/.test(value('--from') ?? ''))
+  || (flag('--expect-kit') && (!flag('--from') || bootstrap || !expectedKit?.every((id) => /^[a-z][a-z-]*$/.test(id))))) {
+  throw new Error('--from 需要明确的模板名；--expect-kit 必须与 --from 单独使用，禁止 bootstrap 回退')
+}
+// 外层决定隔离根目录。包括模板准备阶段在内，禁止继承活动 profile 或能力授权。
+for (const key of Object.keys(process.env)) {
+  if (/^DSH_(?:PROFILE(?:_DIR)?|KIT_HOME|(?:DOCKER|TTY)_ALLOW_.*)$/i.test(key)) delete process.env[key]
+}
 /**
  * `--render`：在 B 段（带授权实例）上再叠一层**无头浏览器渲染**验收。
  *
@@ -204,9 +219,10 @@ function pickSourceProfile(preferred) {
       continue
     }
     const linked = Object.entries(deps).filter(([dep, spec]) =>
-      dep.startsWith('@hyzyn/') && typeof spec === 'string' && spec.startsWith('link:') && spec.includes('/packages/'))
+      /^@hyzyn\/dsh-[a-z-]+$/.test(dep) && typeof spec === 'string' && spec.startsWith('link:'))
     if (linked.length === 0) continue
-    const repoLinked = linked.filter(([, spec]) => path.resolve(spec.slice('link:'.length)).startsWith(repoRoot))
+    const repoLinked = linked.filter(([dep, spec]) =>
+      path.resolve(path.dirname(pkgPath), spec.slice('link:'.length)) === path.join(repoRoot, 'packages', dep.slice('@hyzyn/dsh-'.length)))
     if (repoLinked.length === 0) continue
     return { name, deps, repoLinked: repoLinked.map(([dep]) => dep) }
   }
@@ -223,6 +239,11 @@ function copyProfile(sourceName, destName) {
   const from = path.join(profilesDir, sourceName)
   const to = path.join(profilesDir, destName)
   if (fs.existsSync(to)) throw new Error(`临时 profile 已存在，拒绝覆盖：${to}（换个 PID 或先手动删掉）`)
+  if (!fs.lstatSync(from).isDirectory()) throw new Error('拒绝通过链接复制 profile 根目录')
+  for (const name of ['profile.runtime.json', 'package.json', 'cordis.patch.yml', 'cordis.yml']) {
+    const stat = fs.lstatSync(path.join(from, name), { throwIfNoEntry: false })
+    if (stat && !stat.isFile()) throw new Error(`拒绝非普通配置文件：${name}`)
+  }
   copyProfileTree(from, to)
   return to
 }
@@ -234,63 +255,22 @@ function copyProfile(sourceName, destName) {
  *   - **把 docker 的 `allowMutations` / `allowExec` 改成 true**——本脚本要验的正是
  *     「配置里写着 true，但宿主没授权时有效值仍是 false」。
  */
-function seedProfile(profileDir, port) {
+function seedProfile(profileDir, port, fixture) {
+  const patchPath = path.join(profileDir, 'cordis.patch.yml')
+  const { changed } = seedSmokePatch(patchPath, {
+    target: LIVE_TARGET, dockerBin: fixture.dockerBin, loadPatches: smokeParsers(dsh).loadPatches,
+  })
+  console.log(`[${path.basename(profileDir)}] profile 播种回读通过 changed=${changed}`)
   const runtime = path.join(profileDir, 'profile.runtime.json')
   if (fs.existsSync(runtime)) fs.writeFileSync(runtime, JSON.stringify({ port }, null, 2))
   const pkgPath = path.join(profileDir, 'package.json')
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
   pkg.name = 'dsh-profile-live-smoke'
   fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2))
-  const patchPath = path.join(profileDir, 'cordis.patch.yml')
-  const text = fs.readFileSync(patchPath, 'utf8')
-  /*
-   * 播种**按 entry 作用域**做（别全局替换）：patch 文件里其它插件也可能有同名键。
-   * 目标：docker 的两个开关写成 true（验「配置里 true 也不算授权」），tty 的代理命令开关
-   * 写成 false（验「授权后能把开关打开」那一步）。
-   */
-  let entry = ''
-  let seededMutations = false
-  // 已经在 patch 里播过本机目标就不再插一遍（bootstrap 造的模板 profile 里本来就有一条）
-  let seededTarget = text.includes(`name: ${LIVE_TARGET}`)
-  const seeded = text.split('\n').flatMap((line) => {
-    const idMatch = /^-\s+id:\s*(\S+)\s*$/.exec(line)
-    if (idMatch !== null) {
-      entry = idMatch[1]
-      return line
-    }
-    if (entry === 'docker' && /^(\s*)(allowMutations|allowExec):\s*(true|false)\s*$/.test(line)) {
-      seededMutations = true
-      return [line.replace(/:\s*(true|false)\s*$/, ': true')]
-    }
-    if (entry === 'docker') {
-      // `targets:` 之后插一条本地目标（`targets: []` 也一并处理）——验收只碰本机
-      const inlineEmpty = /^(\s*)targets:\s*\[\s*\]\s*$/.exec(line)
-      if (inlineEmpty !== null) {
-        seededTarget = true
-        return [`${inlineEmpty[1]}targets:`, `${inlineEmpty[1]}  - name: ${LIVE_TARGET}`, `${inlineEmpty[1]}    kind: local`]
-      }
-      const block = /^(\s*)targets:\s*$/.exec(line)
-      if (block !== null) {
-        seededTarget = true
-        return [line, `${block[1]}  - name: ${LIVE_TARGET}`, `${block[1]}    kind: local`]
-      }
-    }
-    if (entry === 'tty' && /^(\s*)allowProxyCommand:\s*(true|false)\s*$/.test(line)) {
-      return [line.replace(/:\s*(true|false)\s*$/, ': false')]
-    }
-    return [line]
-  }).join('\n')
-  if (!seededMutations) {
-    console.log('  ⚠ 没在 docker entry 里找到 allowMutations/allowExec——「配置里写着 true」这条断言会失去意义')
-  }
-  if (!seededTarget) {
-    console.log(`  ⚠ 没能在 docker entry 里播入本地目标 ${LIVE_TARGET}——/action 的门控断言会落到「未知目标」上`)
-  }
-  fs.writeFileSync(patchPath, seeded)
 }
 
 /** 起一个宿主实例（独立端口、可选环境变量授权），返回句柄。 */
-async function startHost({ profileName, grants, dropEnv = [] }) {
+async function startHost({ profileName, grants, dropEnv = [], restart = false }) {
   const port = await freePort()
   const base = `http://127.0.0.1:${String(port)}`
   let output = ''
@@ -310,20 +290,44 @@ async function startHost({ profileName, grants, dropEnv = [] }) {
    * 也**不动** `DSH_HOME`（profile 里的 node_modules 是相对符号链接，换 DSH_HOME 会整批失联）。
    */
   const kitHome = path.join(profilesDir, profileName, '.kit-home')
+  if (!restart) fs.mkdirSync(kitHome, { mode: 0o700 })
   env.DSH_KIT_HOME = kitHome
+  const fixture = fixtures.get(profileName)
+  const granted = grants.DSH_DOCKER_ALLOW_MUTATIONS === '1'
+  const expected = { target: LIVE_TARGET, dockerBin: fixture.dockerBin, mutations: !restart || granted, proxy: restart && granted }
+  const phase = `${profileName}/${restart ? 'restart' : 'initial'}`
+  const patch = path.join(profilesDir, profileName, 'cordis.patch.yml')
+  const rows = smokeParsers(dsh).loadPatches(patch)
+  const composed = dumpSmokeProfile(dsh, profileName, fixture.cwd, env)
+  const kit = composed.filter((row) => row.name?.startsWith('@hyzyn/dsh-') && !row.disabled).map((row) => row.name).sort()
+  if (expectedKit && kit.join() !== requiredPackages.join()) throw new Error(`${phase}：宿主组合的插件清单与指定模板不符`)
+  for (const [label, layer] of [['patch', rows], ['dump', composed]]) {
+    const docker = uniqueRow(layer, 'id', 'docker')
+    const tty = uniqueRow(layer, 'id', 'tty')
+    if (layer === composed && (docker.name !== '@hyzyn/dsh-docker' || tty.name !== '@hyzyn/dsh-tty')) {
+      throw new Error(`${phase}：Docker/TTY 组合入口不符`)
+    }
+    console.log(`[${phase}] ${label}`, JSON.stringify(checkLayer(label, docker.config, tty.config, expected)))
+  }
+  console.log(`[${phase}] kit=${kit.join(',')} cwd=${fixture.cwd} grants=${kitHome}`)
   const child = spawn(dsh.binary, [...dsh.argv0, '--profile', profileName, '--no-open', '--port', String(port)], {
-    cwd: repoRoot,
+    cwd: fixture.cwd,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   child.stdout.on('data', (chunk) => { output += chunk.toString('utf8') })
   child.stderr.on('data', (chunk) => { output += chunk.toString('utf8') })
-  const handle = { child, port, base, log: () => output, cookie: '', kitHome, token: '' }
+  const handle = { child, port, base, log: () => output, cookie: '', kitHome, token: '', phase, granted, expected, fixture, patch }
+  hosts.push(handle) // 就绪超时或握手失败也必须能回收，只管自己 spawn 的孩子。
+  handle.closed = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })))
+  child.once('error', (error) => { handle.startError = error })
 
   // 就绪：日志里出现带 token 的 URL（DSH 的浏览器信任需要它换 cookie）
   const tokenUrl = await waitFor(() => {
+    if (handle.startError) throw handle.startError
+    if (child.exitCode !== null) throw new Error(`${phase}：宿主提前退出 ${child.exitCode}`)
     const m = /http:\/\/127\.0\.0\.1:\d+\/\?token=([A-Za-z0-9_-]+)/.exec(handle.log())
-    return m === null ? null : { url: m[0], token: m[1] }
+    return m === null || !m[0].startsWith(`${base}/`) ? null : { url: m[0], token: m[1] }
   }, 30_000, '宿主未在 30s 内打印带 token 的 URL（启动失败？日志见下）')
   /*
    * 把 token 留在句柄上：`--render` 那一段要**用带 token 的 URL 打开**（那就是用户在浏览器里
@@ -377,12 +381,15 @@ async function request(host, pathname, options = {}) {
   return { status: res.status, text, json }
 }
 
-function stopHost(host) {
-  try {
-    host.child.kill('SIGTERM')
-  } catch {
-    /* 已退出 */
-  }
+async function stopHost(host) {
+  if (host.stopped) return
+  host.child.kill('SIGTERM')
+  const timer = setTimeout(() => host.child.kill('SIGKILL'), 10_000)
+  const { code, signal } = await host.closed
+  clearTimeout(timer)
+  host.stopped = true
+  console.log(`[${host.phase}] exit=${code} signal=${signal}`)
+  if (signal === 'SIGKILL' || (code !== 0 && signal !== 'SIGTERM')) fail(`${host.phase} 宿主异常退出`)
 }
 
 /* ------------------------------- 主流程 ------------------------------- */
@@ -393,6 +400,7 @@ function stopHost(host) {
  */
 const profileDirs = []
 const hosts = []
+const fixtures = new Map()
 
 const dsh = findDsh({ explicit: value('--dsh') })
 if (dsh === null) {
@@ -442,6 +450,11 @@ if (source === null) {
   process.exit(strict ? 1 : 0)
 }
 
+const requiredPackages = (expectedKit ?? ['docker', 'tty']).map((id) => `@hyzyn/dsh-${id}`).sort()
+if (!requiredPackages.every((name) => source.repoLinked.includes(name))
+  || (expectedKit && [...source.repoLinked].sort().join() !== requiredPackages.join())) {
+  throw new Error('指定模板与实际 link 插件不符，拒绝回退')
+}
 const profileName = `live-smoke-${String(process.pid)}`
 /**
  * **每个实例一份 profile 拷贝**。
@@ -458,7 +471,7 @@ const grants = {
 
 console.log(`[live-host-smoke] dsh=${dsh.label}`)
 console.log(`[live-host-smoke] 模板 profile=${source.name}（link 到本仓：${source.repoLinked.join(', ')}）`)
-console.log(`[live-host-smoke] 一次性 profile=${profileName}（跑完删除；${keep ? '--keep 已指定，保留' : '不碰你的 profile'}）`)
+console.log(`[live-host-smoke] 一次性 profile=${profileName}（${keep ? '--keep 已指定，保留' : '跑完删除，不碰你的 profile'}）`)
 /*
  * 把你的授权文件**念一遍**再跑（只读）。这一行是给「A 段为什么能是无授权实例」留的现场：
  * 你机器上明明有 N 条持久授权，而 A 依然报 `*Granted: false` —— 那句话本身就证明了
@@ -473,7 +486,7 @@ console.log(`[live-host-smoke] 一次性 profile=${profileName}（跑完删除�
   } catch {
     /* 不存在 / 坏文件都按「读不到」打印：这条只是日志 */
   }
-  console.log(`[live-host-smoke] 你自己的授权文件：${yours}（${count}）——两实例都读不到它，各自用 profile 里的 .kit-home`)
+  console.log(`[live-host-smoke] 外层授权文件（${count}）——两实例各自使用 profile 里的 .kit-home`)
 }
 
 /** 建一份一次性 profile 拷贝（各自独立，跑完统一删）。 */
@@ -481,39 +494,47 @@ async function makeProfile(suffix) {
   const name = `${profileName}-${suffix}`
   const dir = copyProfile(source.name, name)
   profileDirs.push(dir)
-  seedProfile(dir, await freePort())
+  for (const pkg of requiredPackages) {
+    const installed = fs.realpathSync(path.join(dir, 'node_modules', pkg))
+    const local = fs.realpathSync(path.join(repoRoot, 'packages', pkg.slice('@hyzyn/dsh-'.length)))
+    if (installed !== local) throw new Error(`${pkg} 实际链接未指向本仓`)
+  }
+  const fixture = makeDockerFixture(dir)
+  fixtures.set(name, fixture)
+  seedProfile(dir, await freePort(), fixture)
   return name
 }
 try {
-  // ---- 实例 A：无授权（配置里却写着 true） ----
   const nameA = await makeProfile('a')
-  const hostA = await startHost({ profileName: nameA, grants: {}, dropEnv: ['SSH_AUTH_SOCK'] })
-  hosts.push(hostA)
-  console.log(`\n[A] 无授权实例 ${hostA.base}（授权目录已隔离：${hostA.kitHome}）\n`)
-  await assertUngranted(hostA)
-
-  // ---- 实例 B：带宿主侧授权 ----
   const nameB = await makeProfile('b')
+  const hostA = await startHost({ profileName: nameA, grants: {}, dropEnv: ['SSH_AUTH_SOCK'] })
   const hostB = await startHost({ profileName: nameB, grants })
-  hosts.push(hostB)
-  console.log(`\n[B] 带授权实例 ${hostB.base}（授权目录已隔离：${hostB.kitHome}）\n`)
+  // 两份启动快照必须先封存。settings/describe 是只读 RPC；任何配置写入都在此屏障之后。
+  await captureStartup(hostA)
+  await captureStartup(hostB)
+  console.log('[live-host-smoke] A/B 初始快照就绪，开始配置写入')
+  await assertUngranted(hostA)
   await assertGranted(hostB)
 
   // ---- 实例 B 上的无头渲染（--render）：证明界面真能在浏览器里跑起来 ----
   if (render) await assertRendered(hostB)
-} catch (error) {
-  fail('脚本自身执行', error instanceof Error ? error.message : String(error))
-  for (const host of hosts) console.log(`\n---- ${host.base} 启动日志尾部 ----\n` + host.log().split('\n').slice(-25).join('\n'))
-} finally {
-  for (const host of hosts) stopHost(host)
-  await new Promise((resolve) => setTimeout(resolve, 800))
-  for (const host of hosts) {
-    try {
-      host.child.kill('SIGKILL')
-    } catch {
-      /* 已退出 */
+  if (flag('--restart')) {
+    await Promise.all([stopHost(hostA), stopHost(hostB)])
+    const patches = [hostA, hostB].map((host) => fs.readFileSync(host.patch))
+    // 不再拷贝、播种或调用配置写接口。
+    const againA = await startHost({ profileName: nameA, grants: {}, dropEnv: ['SSH_AUTH_SOCK'], restart: true })
+    const againB = await startHost({ profileName: nameB, grants, restart: true })
+    for (const [index, host] of [againA, againB].entries()) {
+      await captureStartup(host)
+      await stopHost(host)
+      if (!fs.readFileSync(host.patch).equals(patches[index])) throw new Error(`${host.phase} 重启前后补丁字节不同`)
+      console.log(`[${host.phase}] 重启回读及补丁字节核对通过`)
     }
   }
+} catch (error) {
+  fail('脚本自身执行', error instanceof Error ? error.message : String(error))
+} finally {
+  await Promise.all(hosts.map(stopHost))
   for (const dir of profileDirs) {
     if (keep) {
       console.log(`\n[live-host-smoke] --keep：保留 ${dir}`)
@@ -537,7 +558,7 @@ if (failed > 0) {
   for (const host of hosts) {
     const text = host.log()
     console.log(`\n---- ${host.base} 宿主日志（${String(text.length)}B）尾部 ----`)
-    console.log(text.split('\n').slice(-30).join('\n'))
+    console.log(text.split('\n').filter((line) => !/token|cookie|authorization|password|api[_-]?key/i.test(line)).slice(-30).join('\n'))
   }
 }
 console.log(failed === 0
@@ -547,18 +568,61 @@ process.exit(failed === 0 ? 0 : 1)
 
 /* ------------------------------ 断言实现 ------------------------------ */
 
+/** 读宿主 Settings.describe 的 resolved value，而非从插件快照反推配置。 */
+async function readSettings(host) {
+  const rpcId = randomUUID()
+  const method = 'settings/describe'
+  const response = await request(host, `/api/${method}`, {
+    method: 'POST', body: { type: 'client-request', rpcId, method, payload: { args: {} } },
+  })
+  const result = response.json?.result
+  if (response.status !== 200 || response.json?.rpcId !== rpcId || !result?.ok || !Array.isArray(result.value?.namespaces)) {
+    throw new Error(`${host.phase} settings.describe 失败 HTTP ${response.status} (${result?.error?.code ?? '响应格式不符'})`)
+  }
+  const entries = result.value.namespaces
+  return checkLayer('settings', uniqueRow(entries, 'ns', 'docker').value, uniqueRow(entries, 'ns', 'tty').value, host.expected)
+}
+
+function dockerSummary(dc) {
+  return {
+    targets: dc.targets?.length, local: hasLocalTarget(dc, LIVE_TARGET),
+    allowMutationsConfigured: dc.allowMutationsConfigured, allowMutationsGranted: dc.allowMutationsGranted,
+    allowMutationsGrantSource: dc.allowMutationsGrantSource, allowMutations: dc.allowMutations,
+    allowExecConfigured: dc.allowExecConfigured, allowExecGranted: dc.allowExecGranted,
+    allowExecGrantSource: dc.allowExecGrantSource, allowExec: dc.allowExec,
+    tools: dc.toolsRegistered,
+  }
+}
+
+async function captureStartup(host) {
+  const { phase, granted, expected } = host
+  const docker = await request(host, '/api/dsh-docker/config')
+  const tty = await request(host, '/api/dsh-tty/config')
+  const dc = docker.json?.config ?? {}
+  const tc = tty.json?.config ?? {}
+  const tools = await waitForTools(host, (list) => toolsMatch(list, granted))
+  console.log(`[${phase}] HTTP ${docker.status}/${tty.status}`, JSON.stringify({ ...dockerSummary(dc),
+    allowProxyCommand: tc.allowProxyCommand, allowProxyCommandGranted: tc.allowProxyCommandGranted,
+    allowProxyCommandGrantSource: tc.allowProxyCommandGrantSource, startupTools: tools }))
+  console.log(`[${phase}] settings`, JSON.stringify(await readSettings(host)))
+  if (docker.status !== 200 || tty.status !== 200 || dc.enabled !== true || dc.dockerBin !== expected.dockerBin
+    || !hasLocalTarget(dc, LIVE_TARGET) || !dockerStateMatches(dc, granted, expected.mutations)
+    || tc.allowProxyCommand !== expected.proxy || tc.allowProxyCommandGranted !== granted
+    || tc.allowProxyCommandGrantSource !== (granted ? 'env' : null)
+    || !toolsMatch(tools, granted) || !toolsMatch(dc.toolsRegistered, granted)) {
+    throw new Error(`${phase}：运行时能力、目标、工具或授权来源不符，拒绝继续写配置`)
+  }
+  host.initial = { dc, tc, tools }
+}
+
 /** A：无授权。配置里写着 true，但一切都必须打不开、且文案要说清怎么授权。 */
 async function assertUngranted(host) {
-  const docker = await request(host, '/api/dsh-docker/config')
-  const dc = docker.json?.config ?? {}
+  const { dc, tc, tools } = host.initial
   check('A1 配置里 true 但无授权 → 有效值仍 false 且 *Granted=false',
-    dc.allowMutations === false && dc.allowMutationsGranted === false
-      && dc.allowExec === false && dc.allowExecGranted === false,
-    JSON.stringify({ allowMutations: dc.allowMutations, allowMutationsGranted: dc.allowMutationsGranted, allowExec: dc.allowExec, allowExecGranted: dc.allowExecGranted }))
+    dockerStateMatches(dc, false), JSON.stringify(dockerSummary(dc)))
 
   check('A1b 播种的本地目标出现在快照里（否则后面的门控断言会落到「未知目标」上）',
-    Array.isArray(dc.targets) && dc.targets.some((t) => t.name === LIVE_TARGET && t.kind === 'local'),
-    JSON.stringify(dc.targets?.map((t) => `${t.name}:${t.kind}`) ?? null))
+    hasLocalTarget(dc, LIVE_TARGET), JSON.stringify(dockerSummary(dc)))
 
   const postMutations = await request(host, '/api/dsh-docker/config', { method: 'POST', body: { allowMutations: true } })
   check('A2 无授权时 HTTP 提权 allowMutations → 400 且点名环境变量与「重启宿主」',
@@ -573,12 +637,15 @@ async function assertUngranted(host) {
     `${String(postExec.status)} ${String(postExec.json?.error).slice(0, 120)}`)
 
   const lower = await request(host, '/api/dsh-docker/config', { method: 'POST', body: { allowMutations: false } })
-  check('A4 降权不需要授权 → 200', lower.status === 200, `${String(lower.status)} ${String(lower.json?.error ?? '')}`)
+  const lowered = lower.json?.config ?? {}
+  console.log(`[A4] HTTP ${lower.status}`, JSON.stringify(dockerSummary(lowered)))
+  check('A4 降权不需要授权 → 200', lower.status === 200 && dockerStateMatches(lowered, false, false),
+    `${String(lower.status)} ${String(lower.json?.error ?? '')}`)
 
-  const tools = await waitForTools(host, (list) => list.length > 0)
-  check('A5 无授权时 docker 只注册只读工具（没有 docker_action / docker_exec）',
-    tools.length > 0 && !tools.includes('docker_action') && !tools.includes('docker_exec'),
+  check('A5 无授权时启动及降权后均为完整只读工具集',
+    toolsMatch(tools, false) && toolsMatch(lowered.toolsRegistered, false) && toolsMatch(registeredDockerTools(host), false),
     tools.join(', '))
+  if (lowered.dockerBin !== host.fixture.dockerBin || !hasLocalTarget(lowered, LIVE_TARGET)) throw new Error('A4 后执行目标不安全')
 
   /*
    * A5b/A5c：**行为**断言（不依赖日志）。日志只能说明「注册了什么」，而这里要证明的是
@@ -586,22 +653,21 @@ async function assertUngranted(host) {
    */
   const action = await request(host, '/api/dsh-docker/action', {
     method: 'POST',
-    body: { target: LIVE_TARGET, action: 'start', id: 'dsh-live-smoke-nonexistent' },
+    body: { target: LIVE_TARGET, action: 'start', id: CONTAINER },
   })
   check('A5b 无授权时直接打 /action → 403 且点名环境变量',
-    action.status === 403 && String(action.json?.error).includes('DSH_DOCKER_ALLOW_MUTATIONS'),
+    deniedBeforeExecution(action, 'DSH_DOCKER_ALLOW_MUTATIONS', host.fixture.calls()),
     `${String(action.status)} ${String(action.json?.error).slice(0, 120)}`)
 
   const exec = await request(host, '/api/dsh-docker/exec', {
     method: 'POST',
-    body: { target: LIVE_TARGET, id: 'dsh-live-smoke-nonexistent', command: 'true' },
+    body: { target: LIVE_TARGET, id: CONTAINER, command: 'true' },
   })
   check('A5c 无授权时直接打 /exec → 403 且点名 DSH_DOCKER_ALLOW_EXEC',
-    exec.status === 403 && String(exec.json?.error).includes('DSH_DOCKER_ALLOW_EXEC'),
+    deniedBeforeExecution(exec, 'DSH_DOCKER_ALLOW_EXEC', host.fixture.calls()),
     `${String(exec.status)} ${String(exec.json?.error).slice(0, 120)}`)
 
-  const tty = await request(host, '/api/dsh-tty/config')
-  const tc = tty.json?.config ?? {}
+  console.log(`[A5b/A5c] /action=${action.status} /exec=${exec.status} CLI=${host.fixture.calls().length}`)
   const postProxy = await request(host, '/api/dsh-tty/config', { method: 'POST', body: { allowProxyCommand: true } })
   check('A6 tty：无授权时 HTTP 提权 allowProxyCommand → 400 且点名 DSH_TTY_ALLOW_PROXY_COMMAND',
     tc.allowProxyCommandGranted === false && postProxy.status === 400
@@ -622,7 +688,8 @@ async function assertUngranted(host) {
   })
   const pr = probe.json?.result ?? {}
   check('A7 试连带代理命令 → 阶段 0 返回「未获宿主授权」（且 tcp 预检没跑）',
-    pr.proxy?.active === false && String(pr.proxy?.error).includes('未获宿主授权')
+    probe.status === 200 && pr.proxy?.active === false && String(pr.proxy?.error).includes('未获宿主授权')
+      && pr.tcp?.ok === false && pr.tcp.ms === 0 && pr.tcp.error === pr.proxy.error
       && String(pr.auth?.error).includes('未获宿主授权'),
     JSON.stringify({ status: probe.status, proxy: pr.proxy, auth: pr.auth, tcp: pr.tcp }))
 
@@ -639,45 +706,37 @@ async function assertUngranted(host) {
   })
   const pa = probeAgent.json?.result ?? {}
   check('A7b 缺省认证（agent）+ 本机无 ssh-agent → 仍报闸门，而不是「需要 SSH_AUTH_SOCK」',
-    String(pa.proxy?.error).includes('未获宿主授权') && !String(pa.auth?.error).includes('SSH_AUTH_SOCK'),
+    probeAgent.status === 200 && pa.proxy?.active === false && String(pa.proxy?.error).includes('未获宿主授权')
+      && pa.auth?.error === pa.proxy.error && !String(pa.auth?.error).includes('SSH_AUTH_SOCK'),
     JSON.stringify({ status: probeAgent.status, proxy: pa.proxy, auth: pa.auth, tcp: pa.tcp }))
 }
 
 /** B：带宿主侧授权。开关能开、工具会注册、真跑起来的命令失败时文案要带 stderr。 */
 async function assertGranted(host) {
-  const docker = await request(host, '/api/dsh-docker/config')
-  const dc = docker.json?.config ?? {}
-  /*
-   * 顺带证明「播种生效」：两个开关在**授权后都按配置的 true 生效**，这就反证了 A1 的前提——
-   * 那份配置里确实写着 true（否则 A1 的「配置里 true 却打不开」是个空断言）。
-   */
+  const { dc, tools } = host.initial
   check('B1 授权后 *Granted=true，且配置里的 allowMutations/allowExec:true 都按原样生效',
-    dc.allowMutationsGranted === true && dc.allowExecGranted === true
-      && dc.allowMutations === true && dc.allowExec === true,
-    JSON.stringify({ allowMutations: dc.allowMutations, allowMutationsGranted: dc.allowMutationsGranted, allowExec: dc.allowExec, allowExecGranted: dc.allowExecGranted }))
+    dockerStateMatches(dc, true) && hasLocalTarget(dc, LIVE_TARGET), JSON.stringify(dockerSummary(dc)))
 
   const postMutations = await request(host, '/api/dsh-docker/config', { method: 'POST', body: { allowMutations: true } })
+  const updated = postMutations.json?.config ?? {}
+  console.log(`[B2] HTTP ${postMutations.status}`, JSON.stringify(dockerSummary(updated)))
   check('B2 授权后 HTTP 打开 allowMutations → 200 且有效值 true',
-    postMutations.status === 200 && postMutations.json?.config?.allowMutations === true,
+    postMutations.status === 200 && dockerStateMatches(updated, true),
     `${String(postMutations.status)} ${JSON.stringify(postMutations.json?.config?.allowMutations)}`)
 
-  /*
-   * B3：**启动注册**里就该有变更工具（配置写着 true + 宿主授权 → 有效值 true）。
-   * 用日志而不是路由来断言「注册了哪些工具」是刻意的：工具清单就是 agent 看到的东西，
-   * 它由启动注册决定；而**热重注册**那条路径不打日志，拿它做断言会变成看运气。
-   */
-  const tools = await waitForTools(host, (list) => list.length > 0)
-  check('B3 授权后 docker 注册变更工具（docker_action / docker_exec / 镜像三件套都在）',
-    tools.includes('docker_action') && tools.includes('docker_exec') && tools.includes('docker_image_pull'),
+  check('B3 启动及 B2 写后均有完整工具集（含 docker_action / docker_exec / 镜像三件套）',
+    toolsMatch(tools, true) && toolsMatch(updated.toolsRegistered, true) && toolsMatch(registeredDockerTools(host), true),
     tools.join(', '))
 
-  // B3b：行为断言——同一个不存在的容器，这次不该再被门拦下（403），而应落到 docker 自身的错误上
+  if (updated.dockerBin !== host.fixture.dockerBin || !hasLocalTarget(updated, LIVE_TARGET)
+    || host.fixture.calls().length !== 0) throw new Error('B2 后目标、CLI 或调用记录异常，停止执行')
   const action = await request(host, '/api/dsh-docker/action', {
     method: 'POST',
-    body: { target: LIVE_TARGET, action: 'start', id: 'dsh-live-smoke-nonexistent' },
+    body: { target: LIVE_TARGET, action: 'start', id: CONTAINER },
   })
-  check('B3b 授权后 /action 过了门控（不再 403 缺口令文案）',
-    action.status !== 403,
+  console.log(`[B3b] HTTP ${action.status} CLI=${JSON.stringify(host.fixture.calls())}`)
+  check('B3b 授权后 /action → 200，CLI 精确执行一次且响应标记匹配',
+    executedAction(action, host.fixture.marker, host.fixture.calls()),
     `${String(action.status)} ${String(action.json?.error ?? '').slice(0, 120)}`)
 
   const postProxy = await request(host, '/api/dsh-tty/config', { method: 'POST', body: { allowProxyCommand: true } })

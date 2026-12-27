@@ -7,14 +7,16 @@
  *   a. 空 q：200 短路，四类结果均为空数组，且不触碰会话/工具服务
  *   b. 信任围栏：非 loopback 地址、跨站 host、跨站 origin、sec-fetch-site: cross-site 一律 403；
  *      非 GET 405；同源 origin / IPv4-mapped loopback 放行
- *   b2. 宿主 Connection 鉴权：非本机请求交给 connection.requestRejection（反代 /
+ *   b2. 旧宿主回退：非本机请求交给 connection.requestRejection（反代 /
  *       --trusted-host 凭会话放行，401 / 403 原样透传）；本机回环仍走旧围栏且不惊动宿主
- *   b3. 旧方法集：connection 上没有 requestRejection 时，非本机回落 loopback 围栏 403
- *   c. FTS 正常路径：header.id / bestMatch 映射、条数按 limit 截断、query/eventFilters/signal 透传
+ *   b2b. 新宿主 admit：WebServer 第三参 owner peer 放行、受限身份 403 且不调 admit；未传 peer 时
+ *       调 connection.admit，401 / 403 / 503 透传，返回 peer 再校验 owner，抛错 403
+ *   b3. 旧方法集：connection 上既没有 admit 也没有 requestRejection 时，非本机回落 loopback 围栏 403
+ *   c. FTS 正常路径：按候选回读当前面、条数按 limit 截断、query/eventFilters/signal 透传
  *   c2. FTS 先过滤再截断：向宿主多取，子代理与不可见会话不占用 limit 名额
  *   d. FTS 抛错（openAt: "never"）回退扫描：会话最近优先截断到 maxScanSessions、
  *      命中按时间倒序、maxScanSessions 可放宽（对照组证明空结果源于截断）
- *   e. 结果缓存：同 query 二次请求不再调用宿主 FTS，也不再重跑回退扫描
+ *   e. 相同查询也必须重新确认当前版本，索引与扫描均不得返回上一次的摘要
  *   f. 可见会话过滤：只保留 sessions.list() / sessionPersistence.list()（带 cwd）里的会话；
  *      可见集合为空时宁可不返回
  *   g. 设置面板：registry 未加载的卡片不出现、加载后出现、官方恒有条目恒可搜
@@ -24,7 +26,7 @@
  *   j. MCP 工具：只返回 mcp__ 前缀工具，name / description 均可命中
  *   k. /api/dsh-search/catalog：围栏与 405、条目形状、插件卡片跟随 registry、includePanels 关闭
  *
- * 隔离说明：插件在模块级持有结果缓存 / 会话文档缓存 / 可见集合缓存 / Prompt 解析缓存，
+ * 隔离说明：插件在模块级持有 Prompt 解析缓存，
  * 用例之间会互相残留。这里每个用例组用 `?smoke=N` 重新 import 一次 lib（Node 的 ESM
  * 缓存以含 query 的完整 URL 为 key），拿到全新模块状态 + 全新假 ctx/路由集。
  *
@@ -141,9 +143,9 @@ function makeRes() {
   }
 }
 
-async function callRoute(route, sub, options) {
+async function callRoute(route, sub, options, peer) {
   const res = makeRes()
-  await route.handler(makeReq(sub, options), res)
+  await route.handler(makeReq(sub, options), res, peer)
   return res
 }
 
@@ -174,8 +176,8 @@ async function mount(options = {}) {
     state,
     route,
     catalog,
-    call: (sub, request) => callRoute(route, sub, request),
-    callCatalog: (request = {}) => callRoute(catalog, '', { ...request, path: CATALOG_PATH }),
+    call: (sub, request, peer) => callRoute(route, sub, request, peer),
+    callCatalog: (request = {}, peer) => callRoute(catalog, '', { ...request, path: CATALOG_PATH }, peer),
   }
 }
 
@@ -263,7 +265,7 @@ await test('b. 信任围栏：非 loopback / 跨站来源 403，方法非 GET 40
  * b2. 宿主 Connection 鉴权（非本机请求）
  * ------------------------------------------------------------------ */
 
-await test('b2. 非本机请求交给宿主 requestRejection：放行 / 401 / 403 原样透传；本机仍是旧口径', async () => {
+await test('b2. 旧宿主回退 connection.requestRejection：放行 / 401 / 403 原样透传；本机仍是旧口径', async () => {
   const seen = []
   const connection = {
     requestRejection: (req) => {
@@ -299,10 +301,78 @@ await test('b2. 非本机请求交给宿主 requestRejection：放行 / 401 / 40
 })
 
 /* ------------------------------------------------------------------ *
- * b3. 宿主 connection 没有 requestRejection（旧方法集）→ 回落旧围栏
+ * b2b. 新宿主 connection.admit / WebServer handler 第三参 peer
  * ------------------------------------------------------------------ */
 
-await test('b3. connection 上缺 requestRejection：非本机回落 loopback 围栏 403，本机照旧 200', async () => {
+await test('b2b. 新宿主 admit：owner peer 放行 / 受限身份 403 / 401·403·503 透传；本机不调 admit', async () => {
+  const seen = []
+  let mode = 'ok'
+  const connection = {
+    admit: (req) => {
+      seen.push(req)
+      if (mode === 'throw') throw new Error('admit failed')
+      if (mode === 'unavailable') return { rejection: 503 }
+      if (req.headers.host !== 'dsh.example.com') return { rejection: 403 }
+      if (req.headers.cookie !== 'dsh-auth=ok') return { rejection: 401 }
+      return { peer: { principal: { kind: 'owner' } } }
+    },
+  }
+  const { call, callCatalog } = await mount({ services: { connection }, viaGet: ['connection'] })
+  const proxied = { remoteAddress: '172.25.0.9', headers: { host: 'dsh.example.com', origin: 'https://dsh.example.com' } }
+  const signedIn = { ...proxied, headers: { ...proxied.headers, cookie: 'dsh-auth=ok' } }
+
+  // 旧宿主 WebServer 不传 peer：kit 自己调 connection.admit
+  const admitted = await call(queryParam('abc'), signedIn)
+  assert.equal(admitted.status, 200)
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].headers.host, 'dsh.example.com')
+
+  // 新宿主 WebServer 已准入 owner peer：直接放行，且不重复调 admit
+  const viaOwner = await call(queryParam('abc'), proxied, { principal: { kind: 'owner' } })
+  assert.equal(viaOwner.status, 200)
+  assert.equal(seen.length, 1, '已传 owner peer 时不该再调 connection.admit')
+
+  // 受限身份 / 缺 principal / 空 peer：一律 403，同样不调 admit
+  for (const peer of [{ principal: { kind: 'remote-access' } }, { principal: {} }, {}]) {
+    const res = await call(queryParam('abc'), proxied, peer)
+    assert.equal(res.status, 403)
+    assert.deepEqual(res.body, { error: 'forbidden' })
+  }
+  assert.equal(seen.length, 1, '非 owner peer 不该调 connection.admit')
+
+  // 未传 peer：未登录 401 / Host 不可信 403 / 503 / 抛错 403，都不得放行
+  const noSession = await call(queryParam('abc'), proxied)
+  assert.equal(noSession.status, 401)
+  assert.deepEqual(noSession.body, { error: 'unauthorized' })
+  const hostile = await call(queryParam('abc'), { headers: { host: 'evil.example', cookie: 'dsh-auth=ok' } })
+  assert.equal(hostile.status, 403)
+  assert.deepEqual(hostile.body, { error: 'forbidden' })
+  mode = 'unavailable'
+  const unavailable = await call(queryParam('abc'), proxied)
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(unavailable.body, { error: 'unavailable' })
+  mode = 'throw'
+  const thrown = await call(queryParam('abc'), proxied)
+  assert.equal(thrown.status, 403)
+  assert.deepEqual(thrown.body, { error: 'forbidden' })
+  mode = 'ok'
+
+  // 两条路由同口径；catalog 也吃第三参 peer
+  assert.equal((await callCatalog(signedIn)).status, 200)
+  assert.equal((await callCatalog(proxied, { principal: { kind: 'owner' } })).status, 200)
+  assert.equal((await callCatalog(proxied)).status, 401)
+
+  // 本机回环不读 admit（保持真机脚本 / 裸 curl 的老口径）
+  const before = seen.length
+  assert.equal((await call(queryParam('abc'))).status, 200)
+  assert.equal(seen.length, before, '本机请求不该惊动宿主的 connection.admit')
+})
+
+/* ------------------------------------------------------------------ *
+ * b3. 宿主 connection 既没有 admit 也没有 requestRejection（残缺宿主）→ 回落旧围栏
+ * ------------------------------------------------------------------ */
+
+await test('b3. connection 上既无 admit 也无 requestRejection：非本机回落 loopback 围栏 403，本机照旧 200', async () => {
   const { call } = await mount({ services: { connection: {} }, viaGet: ['connection'] })
   const remote = await call(queryParam('abc'), {
     remoteAddress: '172.25.0.9',
@@ -316,6 +386,10 @@ await test('b3. connection 上缺 requestRejection：非本机回落 loopback �
 /* ------------------------------------------------------------------ *
  * c. FTS 正常路径
  * ------------------------------------------------------------------ */
+
+function surface(text, time = 1) {
+  return { events: [{ type: 'user/message', seq: 0, time, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } }] }
+}
 
 await test('c. FTS 正常路径：映射 / limit 截断 / query+eventFilters+signal 透传', async () => {
   const ids = Array.from({ length: 20 }, (_, index) => 'fts-' + String(index + 1).padStart(2, '0'))
@@ -332,6 +406,7 @@ await test('c. FTS 正常路径：映射 / limit 截断 / query+eventFilters+sig
             })),
           }
         },
+        readSurface: async id => surface('fts 命中 ' + id, 1_700_000_000_000 + ids.indexOf(id)),
       },
       sessions: { list: () => ids.map((id) => ({ id })) },
     },
@@ -350,12 +425,12 @@ await test('c. FTS 正常路径：映射 / limit 截断 / query+eventFilters+sig
     { kind: 'surface', values: ['current'] },
   ])
   assert.ok(calls[0].exec.signal instanceof AbortSignal, '应把请求 abort signal 透传给宿主 FTS')
-  // 20 条命中截断到 limit=8，字段按 header.id / bestMatch.{snippet,time} 映射
+  // 20 条命中截断到 limit=8，摘要必须来自当前面而不是扁平的 bestMatch。
   assert.equal(res.body.sessions.length, 8)
-  assert.deepEqual(res.body.sessions[0], { id: 'fts-01', snippet: '片段 fts-01', time: 1_700_000_000_000 })
-  assert.deepEqual(res.body.sessions[7], { id: 'fts-08', snippet: '片段 fts-08', time: 1_700_000_000_007 })
+  assert.deepEqual(res.body.sessions[0], { id: 'fts-01', snippet: 'fts 命中 fts-01', time: 1_700_000_000_000, seq: 0, field: 'prompt' })
+  assert.deepEqual(res.body.sessions[7], { id: 'fts-08', snippet: 'fts 命中 fts-08', time: 1_700_000_000_007, seq: 0, field: 'prompt' })
   for (const hit of res.body.sessions) {
-    assert.deepEqual(Object.keys(hit).sort(), ['id', 'snippet', 'time'])
+    assert.deepEqual(Object.keys(hit).sort(), ['field', 'id', 'seq', 'snippet', 'time'])
   }
   assert.deepEqual(res.body.prompts, [])
   assert.deepEqual(res.body.tools, [])
@@ -370,7 +445,7 @@ await test('c2. FTS 先过滤再截断：子代理 / 不可见会话不占用 li
   ]
   const { call } = await mount({
     services: {
-      sessionQuery: { searchSessions: async (request) => ({ items: items.slice(0, request.limit) }) },
+      sessionQuery: { searchSessions: async (request) => ({ items: items.slice(0, request.limit) }), readSurface: async () => surface('过滤 截断') },
       sessions: { list: () => [...Array.from({ length: 10 }, (_, index) => ({ id: 'main-' + index })), { id: 'sub-0' }] },
     },
     viaGet: ['sessionQuery'],
@@ -389,15 +464,13 @@ const SCAN_BASE_TIME = 1_700_000_000_000
 const scanRecords = Array.from({ length: SCAN_COUNT }, (_, index) => ({
   header: { id: 'scan-' + String(index).padStart(3, '0'), time: SCAN_BASE_TIME + index * 60_000 },
 }))
-const scanDoc = (text, index) => [{ text, time: scanRecords[index].header.time, type: 'user/message', surface: 'current' }]
-/** 关键词文档一次备齐：会话文档缓存跨查询复用，后续改写会读到旧文档。 */
+const scanDoc = (text, index) => surface(text, scanRecords[index].header.time)
 const scanDocs = new Map([
   ['scan-000', scanDoc('只有这个最旧会话写着「尾古老词」', 0)],
   ['scan-099', scanDoc('最新会话里的「新生词」', 99)],
   ['scan-090', scanDoc('两个命中会话都有「并列词」', 90)],
   ['scan-050', scanDoc('两个命中会话都有「并列词」', 50)],
 ])
-const scanFilterEventsCalls = { count: 0 }
 
 function scanMountOptions(extra = {}) {
   return {
@@ -407,10 +480,7 @@ function scanMountOptions(extra = {}) {
           throw new Error('session search disabled (openAt: "never")')
         },
         listSessions: async () => scanRecords,
-        filterEvents: async (sessionId) => {
-          scanFilterEventsCalls.count += 1
-          return scanDocs.get(sessionId) ?? [{ text: '与查询无关的普通内容', time: 0, type: 'user/message', surface: 'current' }]
-        },
+        readSurface: async sessionId => scanDocs.get(sessionId) ?? surface('与查询无关的普通内容'),
       },
       sessions: { list: () => scanRecords.map((record) => ({ id: record.header.id })) },
     },
@@ -437,7 +507,7 @@ await test('d. FTS 抛错回退扫描：最近优先截断 + 命中时间倒序'
   assert.deepEqual(foundOldest.body.sessions.map((item) => item.id), ['scan-000'])
   assert.match(foundOldest.body.sessions[0].snippet, /尾古老词/)
 
-  // 关键词在最新会话 → 搜得到（回退路径复用已缓存的会话文档）
+  // 关键词在最新会话 → 搜得到
   const newest = await fallback.call(queryParam('新生词'))
   assert.deepEqual(newest.body.sessions.map((item) => item.id), ['scan-099'])
   assert.match(newest.body.sessions[0].snippet, /新生词/)
@@ -449,10 +519,10 @@ await test('d. FTS 抛错回退扫描：最近优先截断 + 命中时间倒序'
 })
 
 /* ------------------------------------------------------------------ *
- * e. 结果缓存
+ * e. 内容新鲜度
  * ------------------------------------------------------------------ */
 
-await test('e. 结果缓存：同 query 二次请求不再打宿主服务', async () => {
+await test('e. 同词重查：FTS 与扫描都重新核对正文，不复用上一版摘要', async () => {
   // ① FTS 路径
   let searchCalls = 0
   const ftsHit = { id: 'cache-fts', snippet: '缓存片段', time: 1 }
@@ -463,6 +533,7 @@ await test('e. 结果缓存：同 query 二次请求不再打宿主服务', asyn
           searchCalls += 1
           return { items: [{ header: { id: ftsHit.id }, bestMatch: { snippet: ftsHit.snippet, time: ftsHit.time } }] }
         },
+        readSurface: async () => surface('cache-probe-fts ' + searchCalls),
       },
       sessions: { list: () => [{ id: ftsHit.id }] },
     },
@@ -471,10 +542,10 @@ await test('e. 结果缓存：同 query 二次请求不再打宿主服务', asyn
   const first = await ftsLoop.call(queryParam('cache-probe-fts'))
   const second = await ftsLoop.call(queryParam('cache-probe-fts'))
   assert.equal(first.body.sessions.length, 1)
-  assert.equal(searchCalls, 1, '二次相同 query 应命中结果缓存')
-  assert.deepEqual(second.body, first.body)
+  assert.equal(searchCalls, 2)
+  assert.equal(second.body.sessions[0].snippet, 'cache-probe-fts 2')
   await ftsLoop.call(queryParam('cache-probe-fts-2'))
-  assert.equal(searchCalls, 2, '不同 query 应重新查询')
+  assert.equal(searchCalls, 3, '不同 query 应重新查询')
 
   // ② 回退扫描路径
   let scanSearchCalls = 0
@@ -491,9 +562,9 @@ await test('e. 结果缓存：同 query 二次请求不再打宿主服务', asyn
           listCalls += 1
           return [{ header: { id: 'cache-scan', time: 1 } }]
         },
-        filterEvents: async () => {
+        readSurface: async () => {
           filterCalls += 1
-          return [{ text: '命中 cache-probe-scan 的内容', time: 1, type: 'user/message', surface: 'current' }]
+          return surface('命中 cache-probe-scan 的内容 ' + filterCalls)
         },
       },
       sessions: { list: () => [{ id: 'cache-scan' }] },
@@ -503,10 +574,11 @@ await test('e. 结果缓存：同 query 二次请求不再打宿主服务', asyn
   const cold = await scanLoop.call(queryParam('cache-probe-scan'))
   assert.equal(cold.body.sessions.length, 1)
   assert.equal(listCalls, 1)
-  await scanLoop.call(queryParam('cache-probe-scan'))
-  assert.equal(scanSearchCalls, 1, '二次请求应命中结果缓存（不再走 FTS 兜底）')
-  assert.equal(listCalls, 1, '二次请求不应再枚举会话')
-  assert.equal(filterCalls, 1, '二次请求不应再扫描会话文档')
+  const again = await scanLoop.call(queryParam('cache-probe-scan'))
+  assert.equal(again.body.sessions[0].snippet, '命中 cache-probe-scan 的内容 2')
+  assert.equal(scanSearchCalls, 2)
+  assert.equal(listCalls, 2)
+  assert.equal(filterCalls, 2)
 })
 
 /* ------------------------------------------------------------------ *
@@ -517,6 +589,7 @@ await test('f. 可见会话过滤：只保留 live / persistence 里的会话（
   const { call } = await mount({
     services: {
       sessionQuery: {
+        readSurface: async () => surface('visible-probe'),
         searchSessions: async () => ({
           items: [
             { header: { id: 'ghost-1' }, bestMatch: { snippet: 'g', time: 3 } },
@@ -549,6 +622,7 @@ await test('f. 可见会话过滤：只保留 live / persistence 里的会话（
   const blind = await mount({
     services: {
       sessionQuery: {
+        readSurface: async () => surface('visible-probe-2'),
         searchSessions: async () => ({ items: [{ header: { id: 'ghost-2' }, bestMatch: { snippet: '', time: 1 } }] }),
       },
       sessions: { list: () => [] },
@@ -573,7 +647,7 @@ await test('f2. 空结果不缓存：回退扫描结果为空后，重试必须�
           listCalls += 1
           return []
         },
-        filterEvents: async () => [],
+        readSurface: async () => ({ events: [] }),
       },
       sessions: { list: () => [{ id: 'live-1' }] },
       sessionPersistence: { list: async () => [{ header: { id: 'live-1', cwd: '/tmp' } }] },
@@ -594,6 +668,7 @@ await test('f3. subagent 会话排除：子代理会话打不开，FTS 与回退
   const fts = await mount({
     services: {
       sessionQuery: {
+        readSurface: async () => surface('subagent-fts-probe'),
         searchSessions: async () => ({
           items: [
             { header: { id: 'main-1' }, bestMatch: { snippet: '主会话', time: 2 } },
@@ -620,9 +695,9 @@ await test('f3. subagent 会话排除：子代理会话打不开，FTS 与回退
           { header: { id: 'scan-main', createdAt: 2, cwd: '/tmp' } },
           { header: { id: 'scan-sub', createdAt: 3, origin: 'subagent', delegationDepth: 1, cwd: '/tmp' } },
         ],
-        filterEvents: async (sessionId) => {
+        readSurface: async (sessionId) => {
           filterCalls.push(sessionId)
-          return [{ text: '命中 subagent-scan-probe 的内容', time: 1, type: 'user/message', surface: 'current' }]
+          return surface('命中 subagent-scan-probe 的内容')
         },
       },
       sessions: { list: () => [] },
@@ -774,7 +849,7 @@ await test('i. 单字 query：sessions 短路，panels / tools 照常', async ()
         listSessions: async () => {
           throw new Error('单字 query 不应触发回退扫描')
         },
-        filterEvents: async () => {
+        readSurface: async () => {
           throw new Error('单字 query 不应触发回退扫描')
         },
       },

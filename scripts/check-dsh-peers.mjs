@@ -607,8 +607,20 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  *    ④ `pnpm -r build` / `pnpm -r typecheck` 13/13 包全绿、`pnpm test` **4504/4504**；`dsh-peers:check`（静态 +
  *    官方判定器）/ `toolchain:check` / `kit-pins:check` 全绿。第十八档那条 4 个进程内脚本夹具债与宿主版本无关，
  *    这一档同样未修（明细见 ROADMAP 第十八档条目）。
+ *  - 0.4.0-alpha.2：修边界。所有 0.3 段都止于 <0.4.0-0，不能省略新段。Codegraph 改读
+ *    工作区默认环境的主目录，全局搜索优先使用 sessionSearch；旧宿主保留原读取路径。
+ *    实测与兼容边界见 packages/codegraph/ROADMAP.md 的同档条目。
+ *  - 0.4.0-rc.1（第 25 档，2026-12-27）：14 份清单 18 个 DSH peer 追加 ` || ^0.4.0-rc.1`，
+ *    本列表加 `0.4.0-rc.1`，CI / release 的 pin 与主题快照同步到 rc.1（453 token 仅 dshVersion /
+ *    generatedAt 变）。rc.1 升级指南最新条目仍是 alpha.3（只改 declare module 的 dsh-llm/types
+ *    子路径，本仓零命中）。宿主连接准入口在 0.3.0-rc.4 / rc.5 / 0.4.0-rc.1 已移除
+ *    requestRejection，改 `connection.admit` 返回 `{ peer } | { rejection }`，WebServer 把
+ *    PeerScope 作为 handler 第三参传入；kit 0.8.4 起 admitRoute(ctx, req, peer?) 只认 owner
+ *    Peer（未传时调 admit、旧宿主回退 requestRejection），search / codegraph / env / profile /
+ *    prompt / rss 六个消费者透传第三参，加固档四包不变。实测与兼容边界见
+ *    packages/codegraph/ROADMAP.md 的同档条目。
  */
-const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5']
+const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.2', '0.4.0-rc.1']
 /** 成熟下限：最低支持的 cohort，市场展示位与它一致，也是本仓历史文档里的基线。 */
 const DSH_COHORT = DSH_COHORTS[0]
 /**

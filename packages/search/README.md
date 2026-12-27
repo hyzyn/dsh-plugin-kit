@@ -24,7 +24,7 @@
 
 **输入关键词后**：本地候选（最近会话标题、快捷操作、设置目录）即时过滤重绘，同时异步请求 `/api/dsh-search/query` 补齐宿主全文命中：
 
-- **历史会话**：走 DSH 自带的 `sessionQuery` 全文索引，点击打开会话并自动定位到匹配文字位置（会话视图是底部锚定的虚拟列表，定位会逐屏向上加载更早消息，找不到时恢复原位置）；
+- **历史会话**：搜索你发送的消息和助手回复，不搜运行时注入的上下文、思考内容、工具参数或工具结果。打开后优先定位到命中事件；无法按事件定位时，逐屏向上查找，在同一条消息中匹配全部关键词（引号内按连续短语匹配），优先选择与摘要相符的消息。查找有时间限制，找不到时会尝试恢复滚动位置并提示。仅命中「最近」标题时只打开会话；
 - **Prompt**：读取 `~/.dsh/prompts.yml` 托管区块，点击跳到「Prompt 管理」设置卡片（跳不过去时退回复制片段）；
 - **MCP 工具**：`mcp__` 前缀工具，右侧显示所属 server；点击跳到「MCP 服务器配置」卡片；
 - **设置**：按标题 / 关键词 / 描述本地匹配（含插件卡片）。
@@ -70,9 +70,9 @@
 
 ## 路由
 
-本机回环请求维持 loopback + 同源围栏；**非本机**请求（反代 / `--trusted-host`）交给宿主自己的鉴权：经 `connection.requestRejection` 过 Host/Origin 围栏并要求已登录的浏览器会话（未登录 401、Host 不被信任 403）。宿主没有该服务（或没有这个方法）时，非本机请求仍是 loopback 围栏的 403：
+本机回环请求维持 loopback + 同源围栏（不读宿主鉴权）；**非本机**请求（反代 / `--trusted-host`）走 `kit.admitRoute`：只认宿主已准入的 **owner** 身份——插件路由 handler 第三参 `peer` 会被原样传入，宿主 `WebServer` 未传 `peer` 时由 kit 调 `connection.admit` 补鉴权（同一套 Host/Origin 围栏 + 浏览器会话），未登录 401、Host 不被信任 403、受限身份（如 remote-access 签发的会话）403、宿主鉴权暂不可用 503。更早宿主没有 `admit` 时回退 `connection.requestRejection`；两个口都没有（残缺宿主）则仍是 loopback 围栏的 403：
 
-- `GET /api/dsh-search/query?q=<关键词>` —— 返回 `{ sessions, prompts, tools, panels }`：历史会话、Prompt、MCP 工具与设置面板搜索结果
+- `GET /api/dsh-search/query?q=<关键词>` —— 返回 `{ sessions, prompts, tools, panels }`。历史检索启用时，非空查询另有 `sessionStatus`：`complete`（已查完）、`indexing`（索引构建中）、`partial`（未查全）、`failed`（检索失败）或 `unavailable`（服务不可用）。会话命中可包含事件序号 `seq`、正文类型 `field` 和摘要内的 UTF-16 高亮区间 `highlights`
 - `GET /api/dsh-search/catalog` —— 返回 `{ panels }`：当前可用的设置面板目录（含 `titles` / `keywords` / `description`），供浏览器半体做「打开即有内容」与即时筛选
 
 **新增插件卡片时记得改 `PANEL_DIRECTORY`**（`src/index.ts`）：那份目录是**硬编码**的，
@@ -132,7 +132,6 @@ pnpm --filter @hyzyn/dsh-search preview -- --list                # 列场景
 - 「新会话」优先调用 GUI 自己的 `uiWorkspace.startSession()`（复用当前工作区的空会话 → 创建 → 选中，一步到位）；拿不到该服务时退回点侧边栏「新建会话」按钮，最后才自己 `sessions.create()` + `sessions.open()`——只 create 不 open 会表现为「点了没反应」；
 - 「打开文件夹」按侧边栏「添加工作区」按钮的 aria-label 定位，目录选择器插件缺席时按钮不存在，该行自动隐藏；
 - 设置目录内置在宿主半体：官方恒有的面板（通用设置、模型、插件、Agent 预设、插件市场、终端、Agent 循环、网页搜索）始终可搜；插件卡片按宿主当前已加载的插件过滤；
-- 如果宿主未安装 `sessionQuery` 服务，会话搜索会返回空数组而不是报错；
-- 如果 `session-query` 全文索引被配置为 `openAt: "never"`，历史会话会自动退化为逐会话扫描原始事件，不会让整个搜索失败；回退扫描按会话最近优先截断（`maxScanSessions`），命中结果按时间倒序返回；
-- 会话文档 / 查询结果 / 可见会话集合 / Prompt 解析均有短 TTL 缓存，重复查询开销小；
-- 会话结果会过滤为当前 DSH 可见 / 可跳转的会话，避免出现“能搜到但点不开”的情况。
+- 在 0.4.0 线（自 `0.4.0-alpha.2` 起），Search 优先使用独立索引 `sessionSearch`。尚未查全时，面板显示可用结果并提示状态。只有宿主确认正在构建索引时才会有限次自动重试；刷新后仍在列表中的选中项会保持选中。换词或关窗会停止重试，次数耗尽后可重新输入关键词再试。历史检索不可用时，其他类别仍可搜索；
+- 独立索引不可用时回退至 `sessionQuery`。旧全文索引只提供候选，插件从 `readSurface` 返回的当前消息正文重新匹配和生成摘要，排除已被替换的消息。旧索引也不可用时（如 `openAt: "never"`），只扫描最近的可见会话（`maxScanSessions`），命中按时间倒序；无法核实结构化消息时不显示扁平摘要；
+- 每次查询重新确认可见范围，归档会话不占历史结果名额。插件不跨请求缓存会话正文、结果或可见列表，因此回退扫描时重复搜索也需要重新读取。Prompt 文件仍按文件指纹复用解析结果。

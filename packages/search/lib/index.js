@@ -3,14 +3,16 @@
  *
  * 能力：
  * - 在 GUI 侧边栏提供「全局搜索」入口，弹窗内搜索历史会话、Prompt、MCP 工具。
- * - 历史会话走 @deepseek-ai/dsh-session-query 的 full-text search；
+ * - 历史会话优先走 sessionSearch，旧宿主回退到 sessionQuery；
  *   Prompt 读取 ~/.dsh/prompts.yml 托管区块；MCP 工具从 ctx.tools.schemas()
  *   枚举 mcp__ 前缀工具。
  *
  * 浏览器半体（./client）通过 /api/dsh-search/query 查询。路由准入分两路：
- * 本机回环维持 loopback + 同源围栏；非本机（反代 / `--trusted-host`）交给宿主
- * 自己的 `connection.requestRejection`——同一套 Host/Origin 围栏加浏览器会话，
- * 所以反代后面的 GUI 不再 403，而未登录的远程请求是 401。
+ * 本机回环维持 loopback + 同源围栏；非本机（反代 / `--trusted-host`）走 kit 的
+ * `admitRoute`：只认宿主已准入的 owner Peer（WebServer handler 第三参；未传时查
+ * `connection.admit`，旧宿主回退 `connection.requestRejection`）——同一套 Host/Origin
+ * 围栏加浏览器会话，所以反代后面的 GUI 不再 403，而未登录的远程请求是 401、
+ * 受限身份（remote-access 签发的会话）是 403。
  */
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -163,70 +165,11 @@ function searchPrompts(rawQuery, limit) {
     return hits;
 }
 const MAX_SCAN_SESSIONS = 80;
-// 宿主 FTS 命中之后还要过滤（子代理会话、GUI 打不开的会话），所以向宿主多取几倍；
-// 只取 limit 条时这些命中会占满名额，可打开的会话反而进不了面板。
-// 上限 50，留在 session-query 默认 maxLimit（100）以内。
+// 旧 FTS 的部分命中实际来自工具参数，或指向不能打开的会话；多取后按原相关度核实。
 const FTS_OVERFETCH_FACTOR = 5;
 const FTS_MAX_FETCH = 50;
 const SESSION_SCAN_CONCURRENCY = 6;
-// 冷扫描（逐会话解压）单会话约 100-300ms，5s 只够覆盖 ~30 个会话，首个查询
-// 容易被截断成空结果；10s 配合文档缓存预热（超时后后台扫描继续填缓存）
-// 让重试很快收敛。
 const SCAN_TIMEOUT_MS = 10_000;
-const TEXT_CACHE_TTL_MS = 90_000;
-const TEXT_CACHE_MAX_BYTES = 192 * 1024 * 1024;
-const RESULT_CACHE_TTL_MS = 30_000;
-const RESULT_CACHE_MAX_ENTRIES = 64;
-let warnedSearchFallback = false;
-const sessionDocCache = new Map();
-let sessionDocBytes = 0;
-function getCachedDocs(sessionId) {
-    const entry = sessionDocCache.get(sessionId);
-    if (entry === undefined)
-        return undefined;
-    if (Date.now() - entry.at > TEXT_CACHE_TTL_MS) {
-        sessionDocCache.delete(sessionId);
-        sessionDocBytes -= entry.bytes;
-        return undefined;
-    }
-    return entry;
-}
-function setCachedDocs(sessionId, entry) {
-    const previous = sessionDocCache.get(sessionId);
-    if (previous !== undefined)
-        sessionDocBytes -= previous.bytes;
-    sessionDocCache.set(sessionId, entry);
-    sessionDocBytes += entry.bytes;
-    // LRU 淘汰：超出字节预算时从最旧条目起淘汰
-    while (sessionDocBytes > TEXT_CACHE_MAX_BYTES && sessionDocCache.size > 1) {
-        const oldestKey = sessionDocCache.keys().next().value;
-        if (oldestKey === undefined || oldestKey === sessionId)
-            break;
-        const oldest = sessionDocCache.get(oldestKey);
-        sessionDocCache.delete(oldestKey);
-        if (oldest !== undefined)
-            sessionDocBytes -= oldest.bytes;
-    }
-}
-const resultCache = new Map();
-function getCachedResult(key) {
-    const entry = resultCache.get(key);
-    if (entry === undefined)
-        return undefined;
-    if (Date.now() - entry.at > RESULT_CACHE_TTL_MS) {
-        resultCache.delete(key);
-        return undefined;
-    }
-    return entry.hits;
-}
-function setCachedResult(key, hits) {
-    if (resultCache.size >= RESULT_CACHE_MAX_ENTRIES) {
-        const oldestKey = resultCache.keys().next().value;
-        if (oldestKey !== undefined)
-            resultCache.delete(oldestKey);
-    }
-    resultCache.set(key, { hits, at: Date.now() });
-}
 /**
  * 生成本地扫描的文本过滤器，语义与宿主 compileSessionTextFilter 对齐：
  * 大小写不敏感、空白弹性、正则元字符转义。
@@ -235,67 +178,207 @@ export function compileLocalTextFilter(query) {
     const pattern = query.trim().split(/\s+/u).map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('\\s+');
     return new RegExp(pattern, 'iu');
 }
-async function searchSessions(ctx, rawQuery, limit, signal, maxScanSessions = MAX_SCAN_SESSIONS) {
-    const query = rawQuery.trim();
-    if (query === '')
-        return [];
-    // 1 字符查询（含 CJK 单字）命中面极小却要付出全量扫描成本，直接不搜会话
-    if ([...query].length < 2)
-        return [];
-    const sessionQuery = getService(ctx, 'sessionQuery');
-    if (sessionQuery === undefined)
-        return [];
-    const cacheKey = query + '|' + limit;
-    const cached = getCachedResult(cacheKey);
-    if (cached !== undefined)
-        return filterVisibleSessionHits(ctx, cached, signal);
-    let hits = [];
-    if (typeof sessionQuery.searchSessions === 'function') {
+/** 普通 search() 丢失构建进度。只有明确收到 indexing 才允许客户端自动重试。 */
+async function searchIndex(search, request, signal) {
+    const items = [];
+    let sessionStatus = 'failed';
+    if (search.stream) {
+        for await (const frame of search.stream(request, { signal })) {
+            signal.throwIfAborted();
+            if (frame.type === 'matches') {
+                items.push(...frame.items);
+                continue;
+            }
+            const state = frame.progress?.state;
+            sessionStatus = frame.complete ? 'complete' : state === 'indexing' || state === 'failed' ? state : 'partial';
+            break;
+        }
+    }
+    else {
+        const page = await search.search(request, { signal });
+        items.push(...page.items);
+        sessionStatus = page.complete ? 'complete' : 'partial';
+    }
+    const sessions = items.map(({ sessionId, match: { snippet, time, seq, field, highlights } }) => ({
+        id: sessionId, snippet, time, seq, field, highlights,
+    }));
+    return { sessions, sessionStatus };
+}
+async function getVisibleSessions(ctx, signal) {
+    const ids = new Set();
+    const live = getService(ctx, 'sessions');
+    const persistence = getService(ctx, 'sessionPersistence');
+    let read = false;
+    let partial = false;
+    if (live?.list) {
         try {
-            const page = await sessionQuery.searchSessions({
-                query,
+            for (const session of live.list())
+                ids.add(session.id);
+            read = true;
+        }
+        catch {
+            partial = true;
+        }
+    }
+    if (persistence?.list) {
+        try {
+            for (const meta of await persistence.list({ signal })) {
+                // 新快照的 id / cwd 在 header 中，兼容旧的扁平记录。
+                if (isSubagentHeader(meta.header) || isSubagentHeader(meta))
+                    continue;
+                const id = meta.id ?? meta.header?.id;
+                if (id && (meta.cwd ?? meta.header?.cwd) !== undefined)
+                    ids.add(id);
+            }
+            read = true;
+        }
+        catch {
+            partial = true;
+        }
+    }
+    return { ids, read, partial };
+}
+function archivedIds(ctx) {
+    const registry = getService(ctx, 'workspaceRegistry');
+    // 旧宿主可以没有归档服务；已有服务的 getter 抛错则不能假定「无人归档」。
+    return new Set(registry?.archivedSessionIds ?? []);
+}
+function bindings(ctx) {
+    // Cordis 为同一个服务创建多份跟踪代理。只用原对象比较绑定，不绕开代理调用方法。
+    function identity(name) {
+        const service = getService(ctx, name);
+        return service?.[Symbol.for('cordis.original')] ?? service;
+    }
+    const primary = identity('sessionSearch');
+    const legacy = identity('sessionQuery');
+    const persistence = identity('sessionPersistence');
+    const sessions = identity('sessions');
+    const registry = identity('workspaceRegistry');
+    return {
+        available: !!(primary || legacy),
+        current: () => primary === identity('sessionSearch') && legacy === identity('sessionQuery')
+            && persistence === identity('sessionPersistence') && sessions === identity('sessions') && registry === identity('workspaceRegistry'),
+    };
+}
+/**
+ * 新旧宿主没有贯穿索引、当前面与可见集的共同修订号。跨请求只复用宿主自己的索引，
+ * 不再用时间窗口猜测这三者是否仍一致。只记录尚在途的请求所遇到的变更。
+ */
+function createHistorySearch(ctx, limit, maxScanSessions) {
+    const active = new Set();
+    const events = ctx;
+    events.on?.('workspace/session-deleted', ({ sessionIds }) => {
+        for (const request of active)
+            for (const id of sessionIds)
+                request.deleted.add(id);
+    });
+    events.on?.('session-persistence/flush', ids => {
+        for (const request of active)
+            for (const id of ids)
+                request.changed.add(id);
+    });
+    events.on?.('session/event', (session, event) => {
+        if (typeof event.surfaceOp === 'object' && event.surfaceOp.op === 'replace') {
+            for (const request of active)
+                request.changed.add(session.id);
+        }
+    });
+    return async (query, signal) => {
+        if ([...query].length < 2)
+            return { sessions: [], sessionStatus: 'complete' };
+        const updates = { changed: new Set(), deleted: new Set() };
+        active.add(updates);
+        try {
+            // 等待服务时换源、归档或正文发生变化，按新范围补查一次；持续变化则不返回旧摘要。
+            for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
+                updates.changed.clear();
+                const before = bindings(ctx);
+                if (!before.available)
+                    return { sessions: [], sessionStatus: 'unavailable' };
+                const visible = await getVisibleSessions(ctx, signal);
+                signal.throwIfAborted();
+                if (!before.current())
+                    continue;
+                if (!visible.read)
+                    return { sessions: [], sessionStatus: visible.partial ? 'failed' : 'unavailable' };
+                const archived = archivedIds(ctx);
+                for (const id of archived)
+                    visible.ids.delete(id);
+                for (const id of updates.deleted)
+                    visible.ids.delete(id);
+                const page = await searchHistory(ctx, query, limit, signal, maxScanSessions, visible.ids, archived);
+                signal.throwIfAborted();
+                if (!before.current())
+                    continue;
+                const current = archivedIds(ctx);
+                if (current.size !== archived.size || [...current].some(id => !archived.has(id)))
+                    continue;
+                const sessions = page.sessions.filter(hit => visible.ids.has(hit.id)).slice(0, limit);
+                if (sessions.some(hit => updates.changed.has(hit.id) || updates.deleted.has(hit.id)))
+                    continue;
+                const sessionStatus = visible.partial && page.sessionStatus === 'complete' ? 'partial' : page.sessionStatus;
+                return { sessions, sessionStatus };
+            }
+            return { sessions: [], sessionStatus: 'partial' };
+        }
+        catch {
+            // 此通道的服务故障不影响 Prompt、工具或设置。
+            return { sessions: [], sessionStatus: 'failed' };
+        }
+        finally {
+            active.delete(updates);
+        }
+    };
+}
+async function searchHistory(ctx, query, limit, signal, maxScanSessions, visible, archived) {
+    const fetchLimit = Math.min(limit * FTS_OVERFETCH_FACTOR, FTS_MAX_FETCH);
+    const search = getService(ctx, 'sessionSearch');
+    let failed = false;
+    if (search) {
+        try {
+            const caps = search.capabilities();
+            if (caps.enabled) {
+                return await searchIndex(search, {
+                    query, fields: ['prompt', 'response'], origins: [null, 'rewind'], requireCwd: true,
+                    includeSessionIds: [...visible], limit: Math.min(fetchLimit, caps.maxLimit),
+                    ...(archived.size ? { excludeSessionIds: [...archived] } : {}),
+                }, signal);
+            }
+        }
+        catch {
+            signal.throwIfAborted();
+            failed = true;
+        }
+    }
+    const legacy = getService(ctx, 'sessionQuery');
+    if (!legacy?.readSurface)
+        return { sessions: [], sessionStatus: failed ? 'failed' : 'unavailable' };
+    if (legacy.searchSessions) {
+        try {
+            // 旧 FTS 的 bestMatch.snippet 混有工具参数，只取候选 id 和首选事件序号。
+            const page = await legacy.searchSessions({
+                query, limit: fetchLimit,
+                sessionFilters: [{ kind: 'id', values: [...visible] }],
                 eventFilters: [
                     { kind: 'type', values: ['user/message', 'assistant/message'] },
                     { kind: 'surface', values: ['current'] },
                 ],
-                limit: Math.max(limit, Math.min(limit * FTS_OVERFETCH_FACTOR, FTS_MAX_FETCH)),
             }, { signal });
-            hits = (page.items ?? []).flatMap((hit) => {
-                const id = hit.header?.id;
-                if (!id)
-                    return [];
-                if (isSubagentHeader(hit.header))
-                    return [];
-                return [{
-                        id,
-                        snippet: hit.bestMatch?.snippet ?? '',
-                        time: hit.bestMatch?.time ?? 0,
-                    }];
-            });
-            const visible = (await filterVisibleSessionHits(ctx, hits, signal)).slice(0, limit);
-            // 空结果不写缓存：回退扫描被超时截断时可能暂时为空，
-            // 缓存会让 30s 内的重试一直为空（后台扫描仍在填充文档缓存）。
-            if (visible.length > 0)
-                setCachedResult(cacheKey, visible);
-            return visible;
+            const candidates = (page.items ?? []).flatMap(({ header, bestMatch }) => header?.id && visible.has(header.id) && !isSubagentHeader(header) ? [{ id: header.id, seq: bestMatch?.seq }] : []);
+            const { hits, truncated } = await readCandidates(legacy, candidates, query, limit, signal);
+            const partial = truncated || (hits.length < limit && page.nextCursor !== undefined);
+            return { sessions: hits, sessionStatus: partial ? 'partial' : 'complete' };
         }
-        catch (error) {
-            // openAt: "never" 等场景会禁用全文索引；退化为逐会话扫描原始事件。
-            // 这样即使 session search 被禁用，Prompt / MCP 搜索也不会被拖垮。
-            if (!warnedSearchFallback) {
-                warnedSearchFallback = true;
-                console.info('[dsh-global-search] session full-text search is disabled (openAt: "never"); falling back to per-session scan.');
-            }
+        catch {
+            signal.throwIfAborted();
+            // openAt: 'never' 等旧索引不可用的场景按最近会话扫描。
+            failed = true;
         }
     }
-    const scanned = await searchSessionsByScan(sessionQuery, query, limit, signal, maxScanSessions);
-    const visible = await filterVisibleSessionHits(ctx, scanned.hits, signal);
-    // 空结果不写缓存（超时截断的空结果会被 30s 固化）——同理，**被切走的非空部分结果**
-    // 也不写：它只是「还没扫完」，缓存会让立刻重试拿到同一份不完整清单（后台扫描仍在
-    // 补文档缓存，不缓存时重试很快就能拿全）。
-    if (!scanned.truncated && visible.length > 0)
-        setCachedResult(cacheKey, visible);
-    return visible;
+    if (!legacy.listSessions)
+        return { sessions: [], sessionStatus: failed ? 'failed' : 'unavailable' };
+    const scan = await scanSessions(legacy, query, limit, signal, maxScanSessions, visible);
+    return { sessions: scan.hits, sessionStatus: scan.truncated ? 'partial' : 'complete' };
 }
 /**
  * 防御式读取会话记录时间（ms）：依次尝试 header 与记录顶层上的
@@ -347,155 +430,94 @@ export function sortRecordsByTimeDesc(records) {
     })
         .map((entry) => entry.record);
 }
-/**
- * 回退扫描（宿主 FTS 不可用时逐会话扫描原始事件）：
- * 会话按最近优先截断到 maxScanSessions；命中结果按时间倒序返回。
- */
+/** 直接扫描入口只读当前面，没有结构化事件的旧服务不降级到扁平文本。 */
 export async function searchSessionsByScan(sessionQuery, query, limit, signal, maxScanSessions = MAX_SCAN_SESSIONS) {
-    if (typeof sessionQuery.listSessions !== 'function' || typeof sessionQuery.filterEvents !== 'function')
-        return { hits: [], truncated: false };
-    let records = [];
+    return scanSessions(sessionQuery, query, limit, signal, maxScanSessions);
+}
+async function scanSessions(service, query, limit, signal, maxScanSessions, visible) {
+    if (!service.listSessions || !service.readSurface || signal?.aborted)
+        return { hits: [], truncated: true };
     try {
-        records = await sessionQuery.listSessions(signal);
+        const records = await service.listSessions(signal);
+        const eligible = records.filter(({ header }) => !isSubagentHeader(header) && (!visible || visible.has(header.id)));
+        const candidates = sortRecordsByTimeDesc(eligible).slice(0, maxScanSessions).map(({ header }) => ({ id: header.id }));
+        const page = await readCandidates(service, candidates, query, limit, signal);
+        page.hits.sort((a, b) => b.time - a.time);
+        return { hits: page.hits, truncated: page.truncated || eligible.length > maxScanSessions };
     }
-    catch (error) {
-        console.warn('[dsh-global-search] session list unavailable for fallback scan:', error instanceof Error ? error.message : String(error));
-        // 会话清单都拿不到：这是「没扫成」，不是「扫完没有命中」——同样按 truncated 处理，
-        // 免得这个空结果被缓存 30s
+    catch {
         return { hits: [], truncated: true };
     }
+}
+/** FTS 校验和回退扫描共用一个出口：只匹配当前面、人工输入或模型回复的 text 块。 */
+function matchSurface(id, events, filter, preferredSeq) {
+    let first;
+    for (const { type, data, time, seq } of events) {
+        const prompt = type === 'user/message';
+        if (!prompt && type !== 'assistant/message')
+            continue;
+        const message = prompt ? data : data?.message;
+        if (!message || message.source?.kind !== (prompt ? 'user' : 'model') || !Array.isArray(message.content))
+            continue;
+        const text = message.content.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('\n');
+        const match = filter.exec(text);
+        if (!match)
+            continue;
+        const start = Math.max(0, match.index - 40);
+        const end = Math.min(text.length, match.index + match[0].length + 40, start + 240);
+        const snippet = (start ? '…' : '') + text.slice(start, end).replace(/\s+/gu, ' ').trim() + (end < text.length ? '…' : '');
+        const hit = { id, snippet, time, seq, field: prompt ? 'prompt' : 'response' };
+        if (preferredSeq === undefined || seq === preferredSeq)
+            return hit;
+        first ??= hit;
+    }
+    return first;
+}
+async function readCandidates(service, candidates, query, limit, signal) {
     const filter = compileLocalTextFilter(query);
-    // subagent 会话排除在扫描之外（打不开，也不占结果名额）；
-    // 最近优先：先按记录时间降序，再截断到 maxScanSessions。
-    const sessions = sortRecordsByTimeDesc(records.filter((record) => !isSubagentHeader(record?.header))).slice(0, maxScanSessions);
-    const collected = [];
-    const scanPromise = (async () => {
-        let next = 0;
-        const workers = Array.from({ length: Math.min(SESSION_SCAN_CONCURRENCY, sessions.length) }, async () => {
-            while (next < sessions.length && collected.length < limit) {
-                if (signal?.aborted)
+    const matches = [];
+    let found = 0;
+    let next = 0;
+    let truncated = false;
+    let stopped = false;
+    let timer;
+    // 一个慢会话不能拖住其余读取。按候选下标写入，迟到的高排名命中仍排在前面。
+    const worker = async () => {
+        while (!stopped && !signal?.aborted && next < candidates.length && found < limit) {
+            const index = next++;
+            const { id, seq } = candidates[index];
+            try {
+                const snapshot = await service.readSurface(id);
+                if (stopped || signal?.aborted)
                     return;
-                const index = next;
-                next += 1;
-                const hit = await scanOneSession(sessionQuery, sessions[index].header.id, filter, query);
-                if (hit !== undefined)
-                    collected.push(hit);
+                const hit = matchSurface(id, snapshot.events, filter, seq);
+                if (hit) {
+                    matches[index] = hit;
+                    found++;
+                }
             }
-        });
-        await Promise.all(workers);
-    })();
-    // 整体超时：返回已收集的部分结果，避免最坏情况长时间无响应；
-    // 即使被切走，后台任务仍在为下一个查询填充会话缓存。
-    let scanTimeout;
-    // 注意：计时器在竞态构造时就已创建，所以 `scanTimeout !== undefined` 不能用来判断
-    // 「是否被超时切走」——必须由回调自己置标志位
-    let timedOut = false;
-    await Promise.race([
-        scanPromise,
-        new Promise((resolve) => {
-            scanTimeout = setTimeout(() => {
-                timedOut = true;
-                resolve();
-            }, SCAN_TIMEOUT_MS);
-        }),
-    ]);
-    // 扫描先结束时清掉超时定时器：后台扫描不受影响，但不留 ref 计时器拖住进程退出。
-    if (scanTimeout !== undefined)
-        clearTimeout(scanTimeout);
-    // 命中按时间倒序返回（同一时间保持收集顺序稳定）；只影响回退扫描路径，
-    // 宿主 FTS 正常返回时仍保持其相关度排序。
-    collected.sort((a, b) => b.time - a.time);
-    // truncated：这次是**被超时切走的**部分结果，不是扫完了的全部命中。
-    // 调用方据此决定不写缓存——部分结果一旦缓存，立刻重试也拿不到更全的清单。
-    return { hits: collected.slice(0, limit), truncated: timedOut };
-}
-/** 单会话扫描：优先使用缓存文档；未缓存则一次拉取全部文档并缓存（消除重复解压）。 */
-async function scanOneSession(sessionQuery, sessionId, filter, query) {
-    try {
-        if (typeof sessionQuery.filterEvents !== 'function')
-            return undefined;
-        let cached = getCachedDocs(sessionId);
-        if (cached === undefined) {
-            const docs = await sessionQuery.filterEvents(sessionId, []);
-            let bytes = 0;
-            const docsOut = docs.map((doc) => {
-                if (typeof doc.text === 'string')
-                    bytes += doc.text.length;
-                return {
-                    text: doc.text,
-                    time: doc.time,
-                    ...(doc.type !== undefined ? { type: doc.type } : {}),
-                    ...(doc.surface !== undefined ? { surface: doc.surface } : {}),
-                };
-            });
-            cached = { docs: docsOut, bytes, at: Date.now() };
-            setCachedDocs(sessionId, cached);
-        }
-        const doc = cached.docs.find((item) => filter.test(item.text) && item.surface === 'current' && (item.type === 'user/message' || item.type === 'assistant/message')) ?? cached.docs.find((item) => filter.test(item.text));
-        if (doc === undefined)
-            return undefined;
-        return {
-            id: sessionId,
-            snippet: makeSnippet(doc.text, query),
-            time: doc.time,
-        };
-    }
-    catch {
-        // 单个会话读取失败不阻塞其它会话
-        return undefined;
-    }
-}
-/* ------------------------------------------------------------------ *
- * 可见会话集合短缓存（P1 优化：5s 内复用 persistence.list 结果，
- * 结果缓存命中路径 filterVisibleSessionHits 同样受益）
- * ------------------------------------------------------------------ */
-const VISIBLE_CACHE_TTL_MS = 5_000;
-/** 缓存的可见会话集合（只读）；空集合不写缓存。 */
-let visibleSessionIdsCache;
-async function getVisibleSessionIds(ctx, signal) {
-    const cached = visibleSessionIdsCache;
-    if (cached !== undefined && Date.now() - cached.at <= VISIBLE_CACHE_TTL_MS)
-        return cached.ids;
-    const ids = new Set();
-    const sessions = getService(ctx, 'sessions');
-    try {
-        for (const session of sessions?.list?.() ?? [])
-            ids.add(session.id);
-    }
-    catch {
-        /* 忽略 live 列表读取失败 */
-    }
-    const persistence = getService(ctx, 'sessionPersistence');
-    if (persistence?.list !== undefined) {
-        try {
-            const cold = await persistence.list(signal);
-            for (const meta of cold) {
-                // 宿主实际返回快照形状 { header: { id, cwd }, revision, ... }；
-                // 兼容旧的扁平 { id, cwd } 形状。cwd 缺失视为不可跳转，跳过。
-                const header = meta.header;
-                if (isSubagentHeader(header) || isSubagentHeader(meta))
-                    continue;
-                const id = meta.id ?? header?.id;
-                const cwd = meta.cwd ?? header?.cwd;
-                if (id !== undefined && cwd !== undefined)
-                    ids.add(id);
+            catch {
+                truncated = true;
             }
         }
-        catch {
-            /* 忽略持久化列表读取失败 */
-        }
+    };
+    let stop;
+    const interrupted = new Promise(resolve => {
+        stop = () => { stopped = true; truncated = true; resolve(); };
+    });
+    try {
+        timer = setTimeout(stop, SCAN_TIMEOUT_MS);
+        signal?.addEventListener('abort', stop, { once: true });
+        const workers = Array.from({ length: Math.min(SESSION_SCAN_CONCURRENCY, candidates.length) }, worker);
+        await Promise.race([Promise.all(workers), interrupted]);
+        const hits = matches.filter(hit => hit !== undefined).slice(0, limit);
+        return { hits: signal?.aborted ? [] : hits, truncated: truncated || !!signal?.aborted };
     }
-    // 空集合不写缓存（下次查询重算），避免新会话上线后被空集缓存挡住。
-    if (ids.size > 0)
-        visibleSessionIdsCache = { ids, at: Date.now() };
-    return ids;
-}
-async function filterVisibleSessionHits(ctx, hits, signal) {
-    const visible = await getVisibleSessionIds(ctx, signal);
-    // 拿不到可见会话列表时不再返回可能无法跳转的会话，避免“能搜到但点不开”。
-    if (visible.size === 0)
-        return [];
-    return hits.filter((hit) => visible.has(hit.id));
+    finally {
+        stopped = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', stop);
+    }
 }
 function searchMcpTools(ctx, rawQuery, limit) {
     const query = normalizeQuery(rawQuery);
@@ -711,7 +733,8 @@ function getService(ctx, name) {
     const withGet = ctx;
     if (typeof withGet.get === 'function') {
         const value = withGet.get(name);
-        if (value !== undefined)
+        // 可选服务缺席时不能再穿过 Cordis 代理读取未注入的属性；仅兼容直接挂属性的上下文。
+        if (value !== undefined || !Object.hasOwn(ctx, name))
             return value;
     }
     return ctx[name];
@@ -723,12 +746,13 @@ function writeJson(res, status, body) {
 function makeRoutes(ctx, config) {
     const maxResults = Math.max(1, Math.min(50, config.maxResults ?? 8));
     const maxScanSessions = Math.max(1, Math.min(500, config.maxScanSessions ?? MAX_SCAN_SESSIONS));
+    const search = config.includeSessions !== false ? createHistorySearch(ctx, maxResults, maxScanSessions) : undefined;
     return [
         {
             kind: 'exact',
             path: '/api/dsh-search/catalog',
-            handler: async (req, res) => {
-                const rejection = admitRoute(ctx, req);
+            handler: async (req, res, peer) => {
+                const rejection = admitRoute(ctx, req, peer);
                 if (rejection !== undefined) {
                     writeJson(res, rejection.status, { error: rejection.error });
                     return;
@@ -744,8 +768,8 @@ function makeRoutes(ctx, config) {
         {
             kind: 'exact',
             path: '/api/dsh-search/query',
-            handler: async (req, res) => {
-                const rejection = admitRoute(ctx, req);
+            handler: async (req, res, peer) => {
+                const rejection = admitRoute(ctx, req, peer);
                 if (rejection !== undefined) {
                     writeJson(res, rejection.status, { error: rejection.error });
                     return;
@@ -772,13 +796,13 @@ function makeRoutes(ctx, config) {
                 const onClose = () => controller.abort();
                 reqEvents.once('close', onClose);
                 try {
-                    const [sessions, prompts, tools, panels] = await Promise.all([
-                        config.includeSessions !== false ? searchSessions(ctx, q, maxResults, controller.signal, maxScanSessions) : Promise.resolve([]),
+                    const [history, prompts, tools, panels] = await Promise.all([
+                        search?.(q, controller.signal) ?? { sessions: [] },
                         config.includePrompts !== false ? Promise.resolve(searchPrompts(q, maxResults)) : Promise.resolve([]),
                         config.includeMcpTools !== false ? Promise.resolve(searchMcpTools(ctx, q, maxResults)) : Promise.resolve([]),
                         config.includePanels !== false ? Promise.resolve(searchPanels(ctx, q, maxResults)) : Promise.resolve([]),
                     ]);
-                    writeJson(res, 200, { ok: true, query: q, sessions, prompts, tools, panels });
+                    writeJson(res, 200, { ok: true, query: q, ...history, prompts, tools, panels });
                 }
                 catch (error) {
                     writeJson(res, 500, { error: '搜索失败: ' + (error instanceof Error ? error.message : String(error)) });

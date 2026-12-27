@@ -84,16 +84,30 @@ export interface RouteRejection {
     error: string;
 }
 /**
- * 数据路由的准入 = **本机回环围栏** ∪ **非本机宿主 Connection 鉴权**。
+ * 宿主 WebServer 准入后交给路由处理器的 `Peer` 最小形状（结构兼容
+ * `dsh-host-webserver` 的 `PeerScope`）。判定只看 `principal.kind`：`'owner'` 是宿主
+ * 机主身份；受限身份（如 remote access 会话）的 kind 不是它，一律不放行。
+ */
+export interface RoutePeer {
+    principal?: {
+        kind?: string;
+    };
+}
+/**
+ * 数据路由的准入 = **本机回环围栏** ∪ **非本机宿主已准入的 owner Peer**。
  *
  * 走这两档而不是一刀切的原因（判据见 docs/architecture.md § 7 的档位表）：
  *   - **本机回环**：维持同步档的老口径。本机任意进程本来就能读这些结果，收紧它是全仓
  *     信任模型的活（ROADMAP 第 5 项），而且仓库的真机脚本（`scripts/verify-*.mjs`、
  *     `scripts/windows/verify-plugins.mjs`）与裸 `curl` 都依赖「本机不带会话也能用」。
- *   - **非本机**：交给宿主自己的 `connection.requestRejection`——反代 / `--trusted-host`
- *     部署下浏览器带的是宿主会话，与宿主 `/api` 同一套判据；此前这些路由一律 403，
- *     反代后面的面板整块用不了（ROADMAP 第 13 项）。
- *   - **旧宿主**（没有 `connection`，或服务上没有 `requestRejection`）：非本机请求退回
+ *   - **非本机 + 已准入 peer**：WebServer 把准入结果作为 handler 第三参传进来
+ *     （`WebRoute.handler(req, res, peer?)`）；只放行 `peer.principal.kind === 'owner'`，
+ *     受限身份 403。反代 / `--trusted-host` 下浏览器带的是宿主会话，与宿主 `/api`
+ *     同一套判据；此前这些路由一律 403，反代后面的面板整块用不了（ROADMAP 第 13 项）。
+ *   - **非本机 + 没有 peer**：调用 `connection.admit(request)`（rc.5 / 0.4.0 的准入口，
+ *     返回 `{ peer }` 或 `{ rejection: 401|403|503 }`），结果同样要求 owner peer。
+ *   - **旧宿主**（没有 `connection`，或服务上没有 `admit`）：回退到
+ *     `connection.requestRejection`（放行 / 401 / 其它）；两个口都没有时非本机请求退回
  *     同步档的 403，与改动前逐字一致。
  *
  * `getService` 会把「未 inject 的服务属性访问抛错」吞成 undefined（kit D17 / loglens D11），
@@ -101,9 +115,10 @@ export interface RouteRejection {
  *
  * @param ctx - 插件 Context（按请求读取宿主服务；端口就绪后才有值）。
  * @param request - 宿主路由请求（node:http 的 IncomingMessage 结构上兼容）。
+ * @param peer - WebServer 准入后传入的 peer（可缺省；缺省时回落 `connection.admit`）。
  * @returns 拒绝时的状态与错误码；放行时 undefined。
  */
-export declare function admitRoute(ctx: Context, request: ReqLike): RouteRejection | undefined;
+export declare function admitRoute(ctx: Context, request: ReqLike, peer?: RoutePeer): RouteRejection | undefined;
 /**
  * JSON 响应基线：content-type / referrer-policy 是各包公共基线，cache-control
  * no-store 与 x-content-type-options nosniff 取自 env 的收紧版本（含配置与密钥

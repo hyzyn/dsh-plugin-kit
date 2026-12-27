@@ -492,8 +492,8 @@ async function readJsonBody(req) {
     }
 }
 function makeRoutes(ctx, applyOnSave, store) {
-    const guard = (req, res, method) => {
-        const rejection = admitRoute(ctx, req);
+    const guard = (req, res, method, peer) => {
+        const rejection = admitRoute(ctx, req, peer);
         if (rejection !== undefined) {
             writeJson(res, rejection.status, { error: rejection.error });
             return false;
@@ -508,8 +508,8 @@ function makeRoutes(ctx, applyOnSave, store) {
         {
             kind: 'exact',
             path: '/api/dsh-env/list',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const managed = readManagedEntries();
                 writeJson(res, 200, {
@@ -524,8 +524,8 @@ function makeRoutes(ctx, applyOnSave, store) {
         {
             kind: 'exact',
             path: '/api/dsh-env/save',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {

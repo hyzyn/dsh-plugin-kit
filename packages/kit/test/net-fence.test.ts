@@ -172,10 +172,24 @@ describe('体积与超时上限', () => {
 
   it('超时 → timeout 码（不是笼统的 transport）', async () => {
     const fake = await startFake(() => ({ body: 'late' }))
-    // 用极短超时 + 慢响应；服务器端不 sleep 会太快，所以这里直接给 1ms
-    const error = await requestJson({ fetchImpl: globalThis.fetch, label: '[t]', url: fake.url, timeoutMs: 1 }).catch((caught: unknown) => caught)
+    // 不让超时与真实回环请求赛跑（负载下 1ms 可能先收到 200）：
+    // fetch 实现必须收到 signal，并在 signal 中止时以 AbortError 拒绝，结果才是确定的。
+    const hangingFetch = ((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal
+      if (signal === undefined || signal === null) {
+        reject(new Error('requestJson 没把超时 signal 传给 fetch'))
+        return
+      }
+      signal.addEventListener('abort', () => {
+        const error = new Error('The operation was aborted.')
+        error.name = 'AbortError'
+        reject(error)
+      }, { once: true })
+    })) as unknown as typeof fetch
+    const error = await requestJson({ fetchImpl: hangingFetch, label: '[t]', url: fake.url, timeoutMs: 1 }).catch((caught: unknown) => caught)
     expect(error).toBeInstanceOf(FenceError)
-    expect(['timeout', 'transport']).toContain((error as FenceError).code)
+    expect((error as FenceError).code).toBe('timeout')
+    expect(fake.hits()).toBe(0)
   })
 })
 

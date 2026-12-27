@@ -158,10 +158,20 @@ window.__ModuleLoader__.load({
       'list.daysAgo': '{count} 天前',
       'list.active': '启用中',
       'list.searching': '搜索会话全文…',
+      'list.indexing': '历史索引仍在构建，结果可能不完整。将自动重试几次。',
+      'list.indexingEmpty': '历史索引仍在构建，暂时没有找到结果。将自动重试几次。',
+      'list.indexingExhausted': '历史索引仍在构建，结果可能不完整。可再次输入关键词重试。',
+      'list.indexingExhaustedEmpty': '历史索引仍在构建，暂时没有找到结果。可再次输入关键词重试。',
+      'list.partial': '搜索尚未覆盖全部历史会话，结果可能不完整。',
+      'list.partialEmpty': '搜索尚未覆盖全部历史会话，暂时没有找到结果。',
+      'list.failed': '历史会话搜索暂时失败，其他搜索结果仍可用。',
+      'list.failedEmpty': '历史会话搜索暂时失败，请稍后重试。',
+      'list.unavailable': '当前宿主没有历史会话搜索服务。',
       'list.hintEmpty': '输入关键词，搜索历史会话、Prompt、MCP 工具和设置面板。',
       'list.hintKeys': '↑↓ 选择，↵ 打开，esc 关闭。',
       'list.empty': '没有找到匹配结果。',
       'msg.copied': '已复制',
+      'msg.matchNotLocated': '未能定位到匹配的消息。',
       'msg.openedCard': '已打开「{name}」设置卡片',
       'msg.openedSection': '已打开「{name}」设置分区',
       'msg.sidebarEntryHidden': '已隐藏侧栏入口，⌘/Ctrl + K 仍可搜索',
@@ -210,10 +220,20 @@ window.__ModuleLoader__.load({
       'list.daysAgo': '{count} days ago',
       'list.active': 'Active',
       'list.searching': 'Searching session contents…',
+      'list.indexing': 'The history index is still building. Search will retry a few times as more results become available.',
+      'list.indexingEmpty': 'The history index is still building. No matches yet. Search will retry a few times.',
+      'list.indexingExhausted': 'The history index is still building, so results may be incomplete. Re-enter the query to retry.',
+      'list.indexingExhaustedEmpty': 'The history index is still building. No matches yet. Re-enter the query to retry.',
+      'list.partial': 'Search could not check every session. Results may be incomplete.',
+      'list.partialEmpty': 'Search could not check every session. No matches so far.',
+      'list.failed': 'History search failed temporarily. Other results are still available.',
+      'list.failedEmpty': 'History search failed temporarily. Try again in a moment.',
+      'list.unavailable': 'This host has no history-search service.',
       'list.hintEmpty': 'Type to search past sessions, prompts, MCP tools and settings panels.',
       'list.hintKeys': '↑↓ to select, ↵ to open, esc to close.',
       'list.empty': 'No matching results.',
       'msg.copied': 'Copied',
+      'msg.matchNotLocated': 'Could not locate the matching message.',
       'msg.openedCard': 'Opened the “{name}” settings card',
       'msg.openedSection': 'Opened the “{name}” settings section',
       'msg.sidebarEntryHidden': 'Sidebar entry hidden — ⌘/Ctrl + K still searches',
@@ -321,43 +341,125 @@ window.__ModuleLoader__.load({
       return date.toLocaleDateString()
     }
 
+    // 浏览器没有完整 Unicode case fold。这里只做兼容折叠及常见的大小写特例；
+    // 定位优先用事件键，摘要高亮优先用宿主提供的原文区间。
+    function foldSearchText(value) {
+      return String(value == null ? '' : value)
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/ß/gu, 'ss')
+        .replace(/ς/gu, 'σ')
+        .replace(/[\s\0]+/gu, ' ')
+    }
+
+    /** Split the host query language into quoted phrases and ordinary terms. */
+    function searchTerms(query) {
+      const source = String(query == null ? '' : query)
+      const terms = []
+      // 与独立索引一样，未闭合的引号延续到查询末尾。
+      for (const match of source.matchAll(/"([^"]*)"?|(\S+)/gu)) {
+        const term = foldSearchText(match[1] ?? match[0]).trim()
+        if (term !== '' && !terms.includes(term)) terms.push(term)
+      }
+      return terms
+    }
+
     /**
-     * 按空白拆词后逐词高亮（与服务端把空格编译成 \s+ 的弹性匹配对齐）。
-     * 词组为空时原样转义返回；单词时与旧的整串匹配等价。
+     * Build a folded string while retaining UTF-16 offsets into the original.
+     * NFKC and sharp-s folding can change code-unit length, so offset arithmetic
+     * on the folded text itself is not safe for DOM or server-provided ranges.
      */
-    function highlightText(text, query) {
+    function foldedTextWithMap(value) {
+      const source = String(value == null ? '' : value)
+      let text = ''
+      const starts = []
+      const ends = []
+      for (const match of source.matchAll(/[\s\0]+|.\p{M}*/gu)) {
+        const piece = foldSearchText(match[0])
+        text += piece
+        for (let i = 0; i < piece.length; i++) {
+          starts.push(match.index)
+          ends.push(match.index + match[0].length)
+        }
+      }
+      return { text, starts, ends }
+    }
+
+    /** Return all term spans in original UTF-16 coordinates; terms may be in any order. */
+    function searchTextRanges(text, query) {
+      const terms = searchTerms(query)
+      if (terms.length === 0) return []
+      const mapped = foldedTextWithMap(text)
+      const ranges = []
+      for (const term of terms) {
+        let at = mapped.text.indexOf(term)
+        if (at < 0) return []
+        const endIndex = at + term.length - 1
+        if (mapped.starts[at] === undefined || mapped.ends[endIndex] === undefined) return []
+        ranges.push({ start: mapped.starts[at], end: mapped.ends[endIndex] })
+      }
+      ranges.sort((a, b) => a.start - b.start || a.end - b.end)
+      const merged = []
+      for (const range of ranges) {
+        const previous = merged[merged.length - 1]
+        if (previous !== undefined && range.start <= previous.end) previous.end = Math.max(previous.end, range.end)
+        else merged.push({ start: range.start, end: range.end })
+      }
+      return merged
+    }
+
+    function validHighlightRanges(value, ranges) {
+      if (!Array.isArray(ranges)) return []
+      const max = String(value == null ? '' : value).length
+      return ranges
+        .filter((range) => range && Number.isFinite(range.start) && Number.isFinite(range.end))
+        .map((range) => ({
+          start: Math.max(0, Math.min(max, Math.trunc(range.start))),
+          end: Math.max(0, Math.min(max, Math.trunc(range.end))),
+        }))
+        .filter((range) => range.start < range.end)
+        .sort((a, b) => a.start - b.start || a.end - b.end)
+    }
+
+    function highlightedHtml(value, ranges) {
+      const source = String(value == null ? '' : value)
+      const safe = validHighlightRanges(source, ranges)
+      if (safe.length === 0) return esc(source)
+      const parts = []
+      let cursor = 0
+      for (const range of safe) {
+        if (range.start < cursor) continue
+        parts.push(esc(source.slice(cursor, range.start)))
+        parts.push('<mark class="gs_highlight">' + esc(source.slice(range.start, range.end)) + '</mark>')
+        cursor = range.end
+      }
+      parts.push(esc(source.slice(cursor)))
+      return parts.join('')
+    }
+
+    /**
+     * Prefer the server's UTF-16 excerpt spans.  Legacy services omit them, so
+     * the same folded matcher is used for the summary fallback (not a DOM regex).
+     */
+    function highlightHistory(text, query, providedRanges) {
       const value = String(text == null ? '' : text)
-      const words = String(query == null ? '' : query)
-        .trim()
-        .split(/\s+/)
-        .filter((word) => word !== '')
-      if (words.length === 0) return esc(value)
-      // 正则元字符转义后用 | 连接，一次全局扫描逐段拼接
-      const pattern = words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
-      let regex
+      const serverRanges = validHighlightRanges(value, providedRanges)
+      return highlightedHtml(value, serverRanges.length > 0 ? serverRanges : searchTextRanges(value, query))
+    }
+
+    // 最近标题、Prompt、工具和设置仍逐词标出所有出现位置，不套用历史索引的整组语义。
+    function highlightText(text, query) {
+      const value = String(text ?? '')
+      const words = String(query ?? '').match(/\S+/gu)
+      if (!words) return esc(value)
       try {
-        regex = new RegExp(pattern, 'giu')
+        const pattern = words.map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+        return highlightedHtml(value, Array.from(value.matchAll(new RegExp(pattern, 'giu')), match => ({
+          start: match.index, end: match.index + match[0].length,
+        })))
       } catch {
         return esc(value)
       }
-      const parts = []
-      let lastIndex = 0
-      let match = regex.exec(value)
-      while (match !== null) {
-        if (match[0] === '') {
-          // 空匹配兜底：只推进扫描位置，避免死循环
-          regex.lastIndex = match.index + 1
-          match = regex.exec(value)
-          continue
-        }
-        parts.push(esc(value.slice(lastIndex, match.index)))
-        parts.push('<mark class="gs_highlight">' + esc(match[0]) + '</mark>')
-        lastIndex = match.index + match[0].length
-        regex.lastIndex = lastIndex
-        match = regex.exec(value)
-      }
-      parts.push(esc(value.slice(lastIndex)))
-      return parts.join('')
     }
 
     async function api(path, signal) {
@@ -420,6 +522,8 @@ window.__ModuleLoader__.load({
       error: '',
       /** 宿主 /query 的三类异步命中 */
       server: { sessions: [], prompts: [], tools: [], panels: [] },
+      /** 新服务的完整性；旧服务缺省（undefined）保持旧行为。 */
+      sessionStatus: undefined,
       /** 设置目录（打开即用；加载失败时退回服务端 panels） */
       catalog: { ready: false, panels: [] },
     }
@@ -439,6 +543,14 @@ window.__ModuleLoader__.load({
     let globalKeyHandler = null
     let sessionUnsubscribe = null
     let sessionRenderTimer = null
+    let indexRetryTimer = null
+    let indexRetryAttempt = 0
+    let indexRetryExhausted = false
+    let jumpCtl = null
+
+    const SESSION_STATUSES = new Set(['complete', 'indexing', 'partial', 'failed', 'unavailable'])
+    const INDEX_RETRY_DELAYS = [350, 700, 1400, 2800, 5600]
+    const normalizeSessionStatus = (value) => SESSION_STATUSES.has(value) ? value : undefined
 
     /** 宿主布局服务（面板选中 / 退回会话）；老宿主或单测里可能没有。 */
     function layoutService() {
@@ -473,6 +585,7 @@ window.__ModuleLoader__.load({
       if (toastEl === null || !toastEl.isConnected) {
         toastEl = document.createElement('div')
         toastEl.className = 'gs_toast'
+        toastEl.setAttribute('role', 'status')
         document.body.appendChild(toastEl)
       }
       toastEl.textContent = message
@@ -1342,10 +1455,37 @@ window.__ModuleLoader__.load({
      */
     const RECENT_SESSION_LIMIT = 8
 
-    /**
-     * 组装分组。空查询 = 「打开即有内容」的落地页（最近会话 + 快捷操作 + 设置）；
-     * 有查询 = 本地即时候选在前，宿主全文命中在后。
-     */
+    /** 只有历史正文命中携带摘要、事件坐标；最近标题没有这些定位信息。 */
+    function historyEntry(item, query) {
+      const value = item || {}
+      return {
+        kind: 'session',
+        icon: 'chat',
+        title: highlightHistory(value.snippet || value.id, query, value.highlights),
+        meta: relativeTime(value.time),
+        payload: {
+          id: value.id,
+          snippet: value.snippet || value.id,
+          ...(Object.hasOwn(value, 'seq') ? { seq: value.seq } : {}),
+          ...(value.field === 'prompt' || value.field === 'response' ? { field: value.field } : {}),
+          ...(Array.isArray(value.highlights) ? { highlights: value.highlights } : {}),
+        },
+      }
+    }
+
+    function entryIdentity(entry) {
+      if (!entry || !entry.kind) return ''
+      const payload = entry.payload || {}
+      // 宿主按会话聚合，最近标题也按同一 id 去重；重试后最佳事件可能已换。
+      if (entry.kind === 'session') return 'session:' + payload.id
+      if (entry.kind === 'action') return 'action:' + String(payload.actionId ?? '')
+      if (entry.kind === 'tool') return 'tool:' + String(payload.name ?? '')
+      if (entry.kind === 'prompt') return 'prompt:' + payload.id
+      if (entry.kind === 'panel') return 'panel:' + String(payload.index ?? '') + ':' + String((payload.titles || []).join('|'))
+      return entry.kind
+    }
+
+    /** 空查询展示最近会话、快捷操作和设置；有查询时再补全文命中。 */
     function buildGroups() {
       const searching = state.query.trim() !== ''
       const query = state.query.trim().toLowerCase()
@@ -1374,13 +1514,7 @@ window.__ModuleLoader__.load({
       if (searching && state.server.sessions.length > 0) {
         groups.push({
           label: t('panel.historySessions'),
-          entries: state.server.sessions.map((item) => ({
-            kind: 'session',
-            icon: 'chat',
-            title: highlightText(item.snippet || item.id, state.query),
-            meta: relativeTime(item.time),
-            payload: { id: item.id },
-          })),
+          entries: state.server.sessions.map((item) => historyEntry(item, state.query)),
         })
       }
 
@@ -1392,7 +1526,7 @@ window.__ModuleLoader__.load({
             icon: 'file',
             title: highlightText(item.name, state.query) + (item.active ? '<span class="gs_badge">' + t('list.active') + '</span>' : ''),
             subtitle: highlightText(item.snippet || item.description || '', state.query),
-            payload: { copy: item.snippet || item.description || '' },
+            payload: { id: item.id ?? item.name, copy: item.snippet || item.description || '' },
           })),
         })
       }
@@ -1437,6 +1571,19 @@ window.__ModuleLoader__.load({
       return groups
     }
 
+    /** Status copy is deliberately separate from the generic empty state. */
+    function sessionStatusMessage(empty) {
+      const status = state.sessionStatus
+      if (status === 'indexing') {
+        if (indexRetryExhausted) return t(empty ? 'list.indexingExhaustedEmpty' : 'list.indexingExhausted')
+        return t(empty ? 'list.indexingEmpty' : 'list.indexing')
+      }
+      if (status === 'partial') return t(empty ? 'list.partialEmpty' : 'list.partial')
+      if (status === 'failed') return t(empty ? 'list.failedEmpty' : 'list.failed')
+      if (status === 'unavailable') return t('list.unavailable')
+      return ''
+    }
+
     /* ================================ 渲染 ================================ */
 
     function rowHtml(entry, index) {
@@ -1455,19 +1602,26 @@ window.__ModuleLoader__.load({
       if (paletteEl === null) return
       const list = listEl
       if (list === null) return
+      const previousActiveIdentity = activeItemIndex >= 0 ? entryIdentity(currentEntries[activeItemIndex]) : ''
+      const previousListScrollTop = list.scrollTop
+      const previousRow = list.querySelector?.('[data-active]')?.getBoundingClientRect()
+      const viewport = list.getBoundingClientRect?.()
       const renderQuery = state.query.trim()
       const groups = buildGroups()
       currentEntries = []
 
-      // 重渲染会替换 DOM，旧的高亮引用失效：先清掉选中索引
-      activeItemIndex = -1
-
       if (state.error !== '') {
         list.innerHTML = '<div class="gs_error">' + esc(state.error) + '</div>'
+        inputEl?.removeAttribute('aria-activedescendant')
+        activeItemIndex = -1
         return
       }
 
       const parts = []
+      const statusHint = renderQuery === '' ? '' : sessionStatusMessage(false)
+      if (statusHint !== '') {
+        parts.push('<div class="gs_hint" role="status" aria-live="polite">' + esc(statusHint) + '</div>')
+      }
       let index = 0
       for (const group of groups) {
         parts.push('<div class="gs_group">')
@@ -1485,9 +1639,12 @@ window.__ModuleLoader__.load({
       }
 
       if (currentEntries.length === 0 && !state.loading) {
-        list.innerHTML = '<div class="gs_hint">' + (renderQuery === ''
-          ? t('list.hintEmpty') + '<br />' + t('list.hintKeys')
-          : t('list.empty')) + '</div>'
+        const status = renderQuery === '' ? '' : sessionStatusMessage(true)
+        list.innerHTML = '<div class="gs_hint"' + (status ? ' role="status" aria-live="polite"' : '') + '>' + esc(status || (renderQuery === ''
+          ? t('list.hintEmpty') + '\n' + t('list.hintKeys')
+          : t('list.empty'))).replace(/\n/gu, '<br />') + '</div>'
+        inputEl?.removeAttribute('aria-activedescendant')
+        activeItemIndex = -1
         return
       }
 
@@ -1499,11 +1656,24 @@ window.__ModuleLoader__.load({
           if (activeItemIndex !== itemIndex) setActiveItem(itemIndex)
         })
       })
-      // 默认选中首项：回车即打开（命令面板的通用手感）
-      if (currentEntries.length > 0) setActiveItem(0)
+      const restoredIndex = previousActiveIdentity === ''
+        ? -1
+        : currentEntries.findIndex((entry) => entryIdentity(entry) === previousActiveIdentity)
+      const nextIndex = restoredIndex >= 0 ? restoredIndex : (currentEntries.length > 0 ? 0 : -1)
+      if (nextIndex >= 0) setActiveItem(nextIndex, false)
+      else {
+        activeItemIndex = -1
+        inputEl?.removeAttribute('aria-activedescendant')
+      }
+      // 重试可能在选中项上方插入一整组。原行可见时保持它的位置，用户已滚开时不抢滚动。
+      list.scrollTop = restoredIndex < 0 ? 0 : previousListScrollTop
+      if (restoredIndex >= 0 && previousRow && viewport && previousRow.bottom > viewport.top && previousRow.top < viewport.bottom) {
+        const row = list.querySelector('[data-active]')
+        if (row) list.scrollTop += row.getBoundingClientRect().top - previousRow.top
+      }
     }
 
-    function setActiveItem(index) {
+    function setActiveItem(index, scroll = true) {
       if (listEl === null) return
       const rows = listEl.querySelectorAll('.gs_row[data-index]')
       rows.forEach((row) => {
@@ -1520,6 +1690,7 @@ window.__ModuleLoader__.load({
       const active = rows[index]
       if (active === undefined) return
       if (inputEl !== null) inputEl.setAttribute('aria-activedescendant', 'gs_opt_' + String(index))
+      if (!scroll) return
       try {
         active.scrollIntoView({ block: 'nearest' })
       } catch {
@@ -1545,7 +1716,7 @@ window.__ModuleLoader__.load({
      * 全部走「当前环境无法直接打开会话」那条 toast，点会话没反应且看不出为什么。
      * 新宿主用 `uiWorkspace.openSession(target)`；老宿主（≤0.1.5）仍只有 `sessions.open`。
      */
-    function openSession(id) {
+    function openSession(id, hit) {
       const query = state.query
       const uiWorkspace = uiWorkspaceService()
       const sessions = activeCtx && activeCtx.sessions
@@ -1559,7 +1730,15 @@ window.__ModuleLoader__.load({
         if (canOpenViaWorkspace) uiWorkspace.openSession(id)
         else sessions.open(id)
         closePalette()
-        jumpToSessionText(query)
+        // 最近项只承诺打开会话，标题不一定在正文中。
+        if (!hit || !Object.hasOwn(hit, 'snippet')) return
+        const controller = new AbortController()
+        jumpCtl = controller
+        jumpToSessionText(query, hit, controller.signal).catch(() => false).then((located) => {
+          if (jumpCtl !== controller) return
+          jumpCtl = null
+          if (!located && !controller.signal.aborted) toast(t('msg.matchNotLocated'))
+        })
       } catch (error) {
         toast(error && error.message ? error.message : t('error.openSession'), 'error')
       }
@@ -1568,7 +1747,7 @@ window.__ModuleLoader__.load({
     async function activateEntry(entry) {
       if (!entry) return
       if (entry.kind === 'session') {
-        openSession(entry.payload.id)
+        openSession(entry.payload.id, entry.payload)
         return
       }
       if (entry.kind === 'action') {
@@ -1636,11 +1815,40 @@ window.__ModuleLoader__.load({
 
     /* ================================ 查询 ================================ */
 
-    async function runSearch() {
+    function cancelIndexRetry(resetAttempt = true) {
+      if (indexRetryTimer !== null) {
+        clearTimeout(indexRetryTimer)
+        indexRetryTimer = null
+      }
+      if (resetAttempt) {
+        indexRetryAttempt = 0
+        indexRetryExhausted = false
+      }
+    }
+
+    function scheduleIndexRetry(query, seq) {
+      cancelIndexRetry(false)
+      if (state.sessionStatus !== 'indexing' || paletteEl === null || !paletteEl.isConnected) return
+      const delay = INDEX_RETRY_DELAYS[indexRetryAttempt]
+      if (delay === undefined) {
+        indexRetryExhausted = true
+        return
+      }
+      indexRetryAttempt += 1
+      indexRetryTimer = setTimeout(() => {
+        indexRetryTimer = null
+        if (seq !== searchSeq || state.query.trim() !== query || paletteEl === null || !paletteEl.isConnected) return
+        runSearch(true)
+      }, delay)
+    }
+
+    async function runSearch(isIndexRetry = false) {
       const query = state.query.trim()
       const seq = ++searchSeq
+      if (!isIndexRetry) cancelIndexRetry()
       if (query === '') {
         state.server = { sessions: [], prompts: [], tools: [], panels: [] }
+        state.sessionStatus = undefined
         state.error = ''
         state.loading = false
         render()
@@ -1653,14 +1861,17 @@ window.__ModuleLoader__.load({
       // 最少 2 个字符才发起查询（按码点计，CJK 单字不触发全量扫描）
       if ([...query].length < 2) {
         state.server = { sessions: [], prompts: [], tools: [], panels: [] }
+        state.sessionStatus = undefined
         state.error = ''
         state.loading = false
         render()
         return
       }
-      state.loading = true
-      state.error = ''
-      render()
+      if (!isIndexRetry) {
+        state.loading = true
+        state.error = ''
+        render()
+      }
       try {
         const data = await api('/api/dsh-search/query?q=' + encodeURIComponent(query), controller.signal)
         if (seq !== searchSeq) return
@@ -1670,11 +1881,16 @@ window.__ModuleLoader__.load({
           tools: data.tools || [],
           panels: data.panels || [],
         }
+        state.sessionStatus = normalizeSessionStatus(data.sessionStatus)
+        if (state.sessionStatus === 'indexing') scheduleIndexRetry(query, seq)
+        else cancelIndexRetry()
       } catch (error) {
         if (seq !== searchSeq) return
         if (error && error.name === 'AbortError') return
         state.error = error.message || String(error)
         state.server = { sessions: [], prompts: [], tools: [], panels: [] }
+        state.sessionStatus = undefined
+        cancelIndexRetry()
       } finally {
         if (seq === searchSeq) {
           state.loading = false
@@ -1730,8 +1946,15 @@ window.__ModuleLoader__.load({
 
     /** 一次搜索会话的初始状态（打开浮层前清一遍，避免上一轮的命中串进来）。 */
     function resetSearchSession() {
+      cancelIndexRetry()
+      if (jumpCtl !== null) {
+        jumpCtl.abort()
+        jumpCtl = null
+      }
+      activeCtl?.abort()
       state.query = ''
       state.server = { sessions: [], prompts: [], tools: [], panels: [] }
+      state.sessionStatus = undefined
       state.error = ''
       state.loading = false
       activeItemIndex = -1
@@ -1767,6 +1990,20 @@ window.__ModuleLoader__.load({
       const list = panel.querySelector('.gs_list')
       input.addEventListener('input', () => {
         state.query = input.value
+        // A new query invalidates both the in-flight request and any indexing
+        // retry immediately; waiting for the debounce would let old results
+        // write back into the newly typed query.
+        searchSeq += 1
+        activeCtl?.abort()
+        cancelIndexRetry()
+        state.server = { sessions: [], prompts: [], tools: [], panels: [] }
+        state.sessionStatus = undefined
+        // 防抖期间也不能先显示“没有找到”，否则冷查询会闪现假空态。
+        state.loading = [...state.query.trim()].length >= 2
+        state.error = ''
+        activeItemIndex = -1
+        list.scrollTop = 0
+        inputEl?.removeAttribute('aria-activedescendant')
         // 本地候选零延迟重绘；宿主全文命中防抖后补齐
         render()
         clearTimeout(searchTimer)
@@ -1825,10 +2062,16 @@ window.__ModuleLoader__.load({
     }
 
     function closePalette() {
-      if (paletteEl === null) return
+      cancelIndexRetry()
+      if (jumpCtl !== null) {
+        jumpCtl.abort()
+        jumpCtl = null
+      }
+      searchSeq += 1
       activeCtl?.abort()
       activeCtl = null
       clearTimeout(searchTimer)
+      if (paletteEl === null) return
       unsubscribeSessionStore()
       paletteEl.remove()
       paletteEl = null
@@ -1877,7 +2120,7 @@ window.__ModuleLoader__.load({
       const digit = /^Digit([1-9])$/.exec(event.code || '')
       if (digit !== null) {
         const entry = currentEntries[Number(digit[1]) - 1]
-        if (entry !== undefined) {
+        if (entry?.kind === 'session' && entry.chip === ALT_LABEL + digit[1]) {
           event.preventDefault()
           activateEntry(entry)
         }
@@ -1896,10 +2139,24 @@ window.__ModuleLoader__.load({
 
     /* ================================ 跳转到设置 ================================ */
 
-    function waitFor(predicate, timeout = 4000) {
+    function waitFor(predicate, timeout = 4000, signal) {
       return new Promise((resolve) => {
         const startedAt = Date.now()
-        const timer = setInterval(() => {
+        let timer = null
+        let settled = false
+        const finish = (value) => {
+          if (settled) return
+          settled = true
+          if (timer !== null) clearInterval(timer)
+          signal?.removeEventListener('abort', onAbort)
+          resolve(value)
+        }
+        const onAbort = () => finish(null)
+        if (signal?.aborted) {
+          finish(null)
+          return
+        }
+        timer = setInterval(() => {
           let value
           try {
             value = predicate()
@@ -1907,15 +2164,14 @@ window.__ModuleLoader__.load({
             value = null
           }
           if (value) {
-            clearInterval(timer)
-            resolve(value)
+            finish(value)
             return
           }
           if (Date.now() - startedAt > timeout) {
-            clearInterval(timer)
-            resolve(null)
+            finish(null)
           }
         }, 60)
+        signal?.addEventListener('abort', onAbort, { once: true })
       })
     }
 
@@ -2242,26 +2498,245 @@ window.__ModuleLoader__.load({
 
     /* ================================ 跳转到会话内文字 ================================ */
 
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const sleep = (ms, signal) => new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve()
+        return
+      }
+      let timer = setTimeout(done, ms)
+      const onAbort = () => done()
+      function done() {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
 
     /**
      * 在会话滚动容器内查找包含关键词的消息块。
      * 严格以 scroller 为根：绝不在 body / 侧边栏范围里找——侧边栏会话标题
      * 常含相同关键词，宽泛匹配会把用户带离会话内容。
      */
-    function findTextInScroller(scroller, lowerQuery) {
-      const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT)
+    function messageAncestor(node) {
+      const parent = node?.parentElement
+      // 不使用整个 turn、chat 或滚动容器拼接相邻消息。
+      return parent?.closest?.('[data-chat-flow-kind], [data-message-id], [class*="flowItem"], [class*="messageBody"]') || parent
+    }
+
+    const SKIP_TEXT = '[hidden], [aria-hidden="true"], [data-turn-process-hidden], [data-chat-empty], ' +
+      '[data-chat-group-part="reasoning"], [data-variant="think"], textarea, input, [contenteditable="true"], [data-composer]'
+
+    function rowMatchesField(row, field) {
+      if (!row || row.matches?.(SKIP_TEXT) || row.closest?.(SKIP_TEXT)) return false
+      if (row.getAttribute?.('data-chat-group-part') === 'reasoning') return false
+      const kind = row.getAttribute?.('data-chat-flow-kind')
+      if (!kind) return true
+      if (field === 'prompt') return kind === 'user' || kind === 'steering'
+      if (field === 'response') return kind === 'assistant-step'
+      return kind === 'user' || kind === 'steering' || kind === 'assistant-step'
+    }
+
+    function visibleTextParts(row) {
+      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT)
+      const parts = []
       while (walker.nextNode()) {
         const node = walker.currentNode
-        if (!(node.nodeValue || '').toLowerCase().includes(lowerQuery)) continue
-        let el = node.parentElement
-        for (let i = 0; i < 8 && el; i += 1) {
-          if (el.matches && el.matches('[class*="flowItem"], [class*="message"], [class*="node"], [class*="turn"], [class*="chat"], [class*="content"]')) return el
-          el = el.parentElement
+        if (node.parentElement?.closest?.(SKIP_TEXT)) continue
+        parts.push(node.nodeValue || '')
+      }
+      return parts
+    }
+
+    function *messageRows(scroller, field) {
+      const keyed = scroller.querySelectorAll('[data-chat-node-key]')
+      if (keyed.length) {
+        for (const row of keyed) {
+          if (rowMatchesField(row, field)) yield [row, visibleTextParts(row)]
         }
-        return node.parentElement
+        return // 有键但全被过滤时，不降级为整屏文本搜索。
+      }
+      const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT)
+      const rows = new Map()
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        if (node.parentElement?.closest?.(SKIP_TEXT)) continue
+        const row = messageAncestor(node)
+        if (row === scroller || !rowMatchesField(row, field)) continue
+        const existing = rows.get(row)
+        if (existing === undefined) rows.set(row, [node.nodeValue || ''])
+        else existing.push(node.nodeValue || '')
+      }
+      yield* rows
+    }
+
+    /** 先满足整组词和引号，再用原样摘录消歧；摘要高亮不是独立的查询词。 */
+    function findTextInScroller(scroller, query, hit) {
+      const terms = searchTerms(query)
+      if (!terms.length || !scroller) return null
+      const excerpt = foldSearchText(String(hit?.snippet ?? '').replace(/^…|…$/gu, '')).trim()
+      let candidate = null
+      for (const [row, parts] of messageRows(scroller, hit?.field)) {
+        // Markdown 行内标签可能拆开单词，不同段落也可能缺少空白节点。
+        for (const separator of parts.length > 1 ? ['', ' '] : ['']) {
+          const text = foldSearchText(parts.join(separator))
+          if (!terms.every(term => text.includes(term))) continue
+          if (!excerpt || text.includes(excerpt)) return { row, exact: true }
+          candidate ??= { row, exact: false }
+        }
+      }
+      return candidate
+    }
+
+    /**
+     * Host event → the stable Chat row key. Both supported host generations
+     * expose `sessions.binding().session.loadThrough(seq)`; user messages use
+     * their message id while assistant rows use the turn/step identity.
+     */
+    function eventChatKey(event) {
+      if (!event || typeof event !== 'object') return null
+      const data = event.data && typeof event.data === 'object' ? event.data : {}
+      if (event.type === 'user/message' && data.id != null) return 'input-message'.length + ':input-message' + String(data.id)
+      if (event.type === 'assistant/message' && data.turn != null && data.step != null) return 'assistant-step'.length + ':assistant-step' + String(data.turn) + ':' + String(data.step)
+      return null
+    }
+
+    function findEventInScroller(scroller, event) {
+      const wanted = eventChatKey(event)
+      if (wanted === null || scroller === null) return null
+      const field = event.type === 'user/message' ? 'prompt' : event.type === 'assistant/message' ? 'response' : undefined
+      for (const row of scroller.querySelectorAll('[data-chat-node-key]')) {
+        if (row.getAttribute('data-chat-node-key') === wanted && rowMatchesField(row, field)
+          && visibleTextParts(row).some(part => part.trim())) return row
       }
       return null
+    }
+
+    // loadThrough 不接收 AbortSignal。只限制等待，迟到的宿主结果不能继续操作页面。
+    function settleWithSignal(work, signal, timeout) {
+      return new Promise((resolve) => {
+        let settled = false
+        const timer = setTimeout(finish, timeout)
+        const onAbort = () => finish()
+        function finish(value = null) {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          resolve(value)
+        }
+        if (signal?.aborted) {
+          finish()
+          return
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        Promise.resolve().then(work).then(finish, () => finish())
+      })
+    }
+
+    async function loadSessionEvent(hit, signal, deadline) {
+      // A negative sequence is a malformed synthetic/legacy hit, not a usable
+      // locator.  Do not let it trigger a destructive virtual-list scan.
+      if (!hit || signal?.aborted) return { event: null, suppressTextFallback: false }
+      if (!Number.isSafeInteger(hit.seq) || hit.seq < 0) {
+        return { event: null, suppressTextFallback: Number.isSafeInteger(hit.seq) && hit.seq < 0 }
+      }
+      const sessions = activeCtx && activeCtx.sessions
+      if (!sessions || typeof sessions.binding !== 'function') return { event: null, suppressTextFallback: false }
+      // 两版在尚未打开或有普通翻页占用时都可能直接 resolve，不会排队。
+      const binding = await waitFor(() => {
+        const current = sessions.binding(hit.id)
+        const state = current?.session?.getSnapshot?.()
+        if (state?.removed || state?.openState === 'error') return { session: null }
+        if (state && (state.openState !== 'open' || state.loadingOlder)) return null
+        return current
+      }, Math.min(3000, deadline - Date.now()), signal)
+      if (!binding?.session || signal?.aborted || Date.now() >= deadline) return { event: null, suppressTextFallback: false }
+      try {
+        const session = binding.session
+        let loaded = typeof session.loadThrough !== 'function'
+        if (typeof session.loadThrough === 'function') {
+          await settleWithSignal(async () => {
+            await session.loadThrough(hit.seq)
+            loaded = true
+          }, signal, Math.min(4500, deadline - Date.now()))
+        }
+        if (signal?.aborted) return { event: null, suppressTextFallback: false }
+        const state = session.getSnapshot?.()
+        if (state && (state.removed || state.openState !== 'open')) return { event: null, suppressTextFallback: false }
+        const snapshot = binding.eventSource?.getSnapshot?.()
+        const entry = snapshot?.entries?.find((candidate) => candidate && candidate.type === 'event' && candidate.event?.seq === hit.seq)
+        const event = entry?.event
+        // A failed or timed-out load leaves the event source potentially stale;
+        // do not use that stale event to suppress the legacy text fallback.
+        if (!loaded) return { event: null, suppressTextFallback: false }
+        // A completed load with a structured event window but no requested seq
+        // means the index hit is stale/malformed.  Scanning visible text here
+        // can trigger alpha.2's host-owned history anchor and move the user's
+        // viewport even though there is no event to locate.  Keep fallback for
+        // hosts without an event window and for explicit load failures.
+        if (loaded && snapshot && !event && state?.historyLoadStatus !== 'error') {
+          return { event: null, suppressTextFallback: true }
+        }
+        // A contradictory field is an invalid index hit.  Scanning the DOM in
+        // this state can collide with alpha.2's host-owned history anchor and
+        // is more likely to select unrelated text than recover a real target.
+        if (loaded && event && hit.field === 'prompt' && event.type !== 'user/message') {
+          return { event: null, suppressTextFallback: true }
+        }
+        if (loaded && event && hit.field === 'response' && event.type !== 'assistant/message') {
+          return { event: null, suppressTextFallback: true }
+        }
+        return { event: eventChatKey(event) === null ? null : event, suppressTextFallback: false }
+      } catch {
+        return { event: null, suppressTextFallback: false }
+      }
+    }
+
+    function revealSessionTarget(target, scroller = null) {
+      if (target === null) return false
+      if (target.isConnected === false) return false
+      try {
+        target.scrollIntoView({ block: 'center', behavior: 'auto' })
+        // Legacy hosts may keep the matched row mounted while their scroll
+        // container owns a different viewport.  scrollIntoView() then returns
+        // without making the row visible; correct that one level explicitly.
+        const box = scroller || target.closest?.('[data-conversation-scroll]') || null
+        let visible = true
+        if (box && typeof box.getBoundingClientRect === 'function' && typeof box.scrollTop === 'number') {
+          const viewport = box.getBoundingClientRect()
+          const row = target.getBoundingClientRect?.()
+          const height = Number.isFinite(viewport.height) ? viewport.height : viewport.bottom - viewport.top
+          if (row && Number.isFinite(height) && height > 0
+            && (row.top < viewport.top || row.bottom > viewport.bottom)) {
+            const delta = row.top - viewport.top - Math.max(0, (height - row.height) / 2)
+            if (Number.isFinite(delta) && delta !== 0) box.scrollTop += delta
+          }
+          // A legacy/virtual host may accept both writes while leaving the row
+          // detached or outside the actual viewport.  Do not report a false
+          // success (and suppress the failure toast) in that case.  Test
+          // doubles without geometry retain the historical best-effort path.
+          const settledViewport = box.getBoundingClientRect?.()
+          const settledRow = target.getBoundingClientRect?.()
+          const settledHeight = settledViewport && (Number.isFinite(settledViewport.height)
+            ? settledViewport.height
+            : settledViewport.bottom - settledViewport.top)
+          if (settledViewport && settledRow && Number.isFinite(settledHeight) && settledHeight > 0
+            && Number.isFinite(settledViewport.top) && Number.isFinite(settledViewport.bottom)
+            && Number.isFinite(settledRow.top) && Number.isFinite(settledRow.bottom)) {
+            visible = settledRow.bottom > settledViewport.top && settledRow.top < settledViewport.bottom
+          }
+        }
+        if (!visible) return false
+        target.style.outline = '2px solid var(--dsw-alias-state-warn-primary)'
+        setTimeout(() => {
+          if (target.isConnected !== false) target.style.outline = ''
+        }, 3000)
+        return true
+      } catch {
+        /* 滚动失败不阻塞 */
+        return false
+      }
     }
 
     /**
@@ -2270,78 +2745,133 @@ window.__ModuleLoader__.load({
      * DOM 里：逐屏向上滚动触发加载更早消息，直到命中、到顶不再增长或总超时。
      * 没找到时恢复原滚动位置，不打扰用户当前视图。
      */
-    async function jumpToSessionText(query) {
+    async function jumpToSessionText(query, hit, signal) {
       const q = String(query || '').trim()
-      if (q === '') return
-      const lowerQuery = q.toLowerCase()
-      const startedAt = Date.now()
+      if (q === '' || signal.aborted) return false
+      const deadline = Date.now() + 15000
       // 注意：sessions.open 会触发会话视图重挂载，滚动容器节点会被替换——
       // 每一轮都必须重新 query，绝不能缓存节点引用（detached 节点上写 scrollTop 无效）。
-      const getScroller = () => document.querySelector('[data-conversation-scroll]')
-      let scroller = null
-      while (Date.now() - startedAt < 8000) {
-        scroller = getScroller()
-        if (scroller !== null) break
-        await sleep(200)
+      let scoped = false
+      const getScroller = () => {
+        const roots = [...document.querySelectorAll('[data-conversation-session]')]
+        if (roots.length > 0) scoped = true
+        if (scoped) {
+          const root = roots.find((candidate) => candidate.getAttribute('data-conversation-session') === String(hit.id)
+            && !candidate.closest?.('[hidden], [aria-hidden="true"]'))
+          return root?.querySelector('[data-conversation-scroll]') || null
+        }
+        return document.querySelector('[data-conversation-scroll]')
       }
-      if (scroller === null) return
-      // 切换会话时旧内容可能还挂在容器里：等一次内容签名变化再开始找
-      //（同会话跳转时内容不变，很快放行）
-      const signatureOf = (el) => el.innerHTML.length + ':' + el.scrollHeight
-      const signature = signatureOf(scroller)
-      for (let i = 0; i < 6; i += 1) {
-        await sleep(200)
+      const initial = await waitFor(getScroller, 8000, signal)
+      if (!initial || signal.aborted) return false
+      const position = box => ({ top: box.scrollTop, height: box.scrollHeight })
+      const restore = (box, saved) => {
+        // 更早消息从顶部插入；按底部距离还原，不沿用已失效的节点引用。
+        box.scrollTop = Math.max(0, saved.top + box.scrollHeight - saved.height)
+      }
+      // 结构化命中失配时也要恢复 loadThrough 期间宿主可能改写的视口。
+      // 普通旧宿主仍在 sleep(400) 后取 start，避免把旧会话的过渡节点当成基线。
+      const beforeEventLoad = position(initial)
+      // 加载与正文降级共用时限，慢宿主要给后者留出时间。
+      const eventResult = await loadSessionEvent(hit, signal, deadline - 3000)
+      const event = eventResult?.event ?? null
+      if (signal.aborted) return false
+      if (eventResult?.suppressTextFallback) {
         const current = getScroller()
-        if (current !== null && signatureOf(current) !== signature) break
+        if (current) restore(current, beforeEventLoad)
+        return false
       }
-      const initialScroll = getScroller()?.scrollTop ?? null
-      let lastHeight = scroller.scrollHeight
-      while (Date.now() - startedAt < 15000) {
-        const box = getScroller()
-        if (box === null) {
-          await sleep(250)
-          continue
-        }
-        const target = findTextInScroller(box, lowerQuery)
-        if (target !== null) {
-          try {
-            // behavior 用 auto（瞬时）：smooth 的动画过程会被会话视图的
-            // 吸底滚动逻辑逐帧弹回底部，导致定位无效。
-            target.scrollIntoView({ block: 'center', behavior: 'auto' })
-            target.style.outline = '2px solid var(--dsw-alias-state-warn-primary)'
-            target.style.borderRadius = '8px'
-            setTimeout(() => {
-              target.style.outline = ''
-              target.style.borderRadius = ''
-            }, 3000)
-          } catch {
-            /* 滚动失败不阻塞 */
+      if (!scoped) await sleep(400, signal) // 老宿主可能尚未换下上个会话
+      const start = position(getScroller() || initial)
+      let lastHeight = start.height
+      let stable = 0
+      let fallback = null
+      let located = false
+      const reveal = target => {
+        located = !signal.aborted && revealSessionTarget(target, getScroller())
+        return located
+      }
+      let snapbackStreak = 0
+      try {
+        while (!signal.aborted && Date.now() < deadline) {
+          const box = getScroller()
+          if (box) {
+            const target = findEventInScroller(box, event)
+            if (target && reveal(target)) return true
+            if (!fallback?.exact) {
+              const match = findTextInScroller(box, q, hit)
+              if (match && (!fallback || match.exact)) {
+                if (!event && match.exact && reveal(match.row)) return true
+                fallback = { ...position(box), exact: match.exact }
+              }
+            }
+            const atTop = box.scrollTop <= 4
+            stable = atTop && box.scrollHeight === lastHeight ? stable + 1 : 0
+            lastHeight = box.scrollHeight
+            // 等顶部异步补页；空壳还没渲染完，不能当作已经找遍。
+            if (stable >= 3 && (box.scrollHeight > box.clientHeight || box.querySelectorAll('[data-chat-node-key]').length)) break
+            let requestedTop = null
+            let previousTop = null
+            if (!atTop) {
+              previousTop = box.scrollTop
+              requestedTop = Math.max(0, box.scrollTop - Math.max(1, box.clientHeight * 0.85))
+              box.scrollTop = requestedTop
+            }
+            await sleep(320, signal)
+            if (requestedTop !== null && !signal.aborted) {
+              const current = getScroller()
+              const currentTop = current?.scrollTop
+              if (current && Number.isFinite(currentTop)
+                && Math.abs(currentTop - requestedTop) > 4
+                && Math.abs(currentTop - previousTop) <= 4) snapbackStreak++
+              else snapbackStreak = 0
+              // A host-owned history anchor has taken back the same scroll
+              // window twice.  Continuing to write against it only creates a
+              // ping-pong and prevents the final restore from landing.
+              if (snapbackStreak >= 2) break
+            }
+            continue
           }
-          return
+          await sleep(320, signal)
         }
-        const atTop = box.scrollTop <= 4
-        const grew = box.scrollHeight !== lastHeight
-        lastHeight = box.scrollHeight
-        // 到顶且内容不再增长才判定穷尽；冷打开的会话内容是逐步渲染的，
-        // 空容器 / 短容器上「到顶且未增长」只是还没加载完，必须继续等。
-        const rendered = box.scrollHeight > box.clientHeight * 1.2
-        if (atTop && !grew && rendered) break
-        if (!atTop) {
-          box.scrollTop = Math.max(0, box.scrollTop - Math.max(240, box.clientHeight * 0.85))
-        }
-        await sleep(320)
-      }
-      const endBox = getScroller()
-      if (endBox !== null && initialScroll !== null) {
-        try {
-          endBox.scrollTop = initialScroll
-        } catch {
-          /* 恢复失败不阻塞 */
+        const box = getScroller()
+        if (!fallback || signal.aborted || !box) return false
+        // 优先事件的逐屏查找结束后，回到最佳文字候选所在窗口，等虚拟列表重新挂载。
+        restore(box, fallback)
+        const target = await waitFor(() => {
+          const current = getScroller()
+          const exactEvent = findEventInScroller(current, event)
+          if (exactEvent) return exactEvent
+          const match = findTextInScroller(current, q, hit)
+          return match && (!fallback.exact || match.exact) ? match.row : null
+        }, 800, signal)
+        return reveal(target)
+      } finally {
+        const box = !located && !signal.aborted && getScroller()
+        if (box) {
+          // Let one pending host preserve pass finish before restoring.  This
+          // is only reached after the snapback guard above and never runs on
+          // cancellation, so user scrolling remains authoritative.
+          if (snapbackStreak > 0) await sleep(500, signal)
+          const settled = !signal.aborted && getScroller()
+          if (settled) restore(settled, start)
         }
       }
     }
 
     /* ================================ 插件入口 ================================ */
+
+    // Non-enumerable hooks keep the browser half's public surface unchanged
+    // while giving Vitest a direct, executable boundary for client contracts.
+    Object.defineProperty(exports, '__testing', {
+      enumerable: false,
+      value: {
+        searchTextRanges,
+          historyEntry,
+          findTextInScroller,
+          revealSessionTarget,
+        },
+    })
 
     exports.inject = ['sessions']
 
@@ -2382,7 +2912,9 @@ window.__ModuleLoader__.load({
           styleEl?.remove()
           styleEl = undefined
           toastEl?.remove()
-          toastEl = undefined
+          clearTimeout(toastTimer)
+          toastTimer = null
+          toastEl = null
           activeCtx = null
         }
       })

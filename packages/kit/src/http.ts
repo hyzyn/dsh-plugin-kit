@@ -27,12 +27,17 @@
  *     模型一起定（同文件第 5 项），单包先做只会造出不一致的安全假设。同步档的包若
  *     要支持反代 / `--trusted-host`，在它之上叠下一段的 `admitRoute`（不是把档位升上去）。
  *
- * **准入层 `admitRoute`（2026-11-13，项目级 ROADMAP 第 13 项）**：同步档之上再叠一层
- * **宿主自己的鉴权**——非本机请求（反代 / `--trusted-host`）交给
- * `connection.requestRejection`：同一套 Host/Origin 围栏（回环、绑定地址、trusted hosts）
- * 加浏览器会话或 API peer，未登录 401、Host 不被信任 403。本机回环**维持同步档口径**
+ * **准入层 `admitRoute`（2026-11-13，项目级 ROADMAP 第 13 项；2026-12-27 改走 `admit`）**：
+ * 同步档之上再叠一层**宿主自己的鉴权**——非本机请求（反代 / `--trusted-host`）要用宿主
+ * 已准入的 `Peer`：WebServer 会把准入后的 peer 作为 handler 的第三个参数传进来
+ * （`dsh-host-webserver` 的 `WebRoute.handler(req, res, peer?)`），插件自有数据 / 管理
+ * 路由只认 `peer.principal.kind === 'owner'`——受限身份（remote access 的非 owner 会话）
+ * 一律 403，因为这些路由暴露的是全仓会话、设置、环境，不能用单个会话的可见性来放行。
+ * 宿主没递 peer 时（老版本 `WebRoute` 或匿名策略）改调 `connection.admit(request)`，
+ * 这是 DSH 0.3.0-rc.4 / rc.5 与 0.4.0 线的准入口（官方迁移指南：`requestRejection` 已移除）；
+ * 更老的宿主仍回退到 `connection.requestRejection`。本机回环**维持同步档口径**
  * （本机任意进程本来就能读，收紧是全仓信任模型的活，且仓库真机脚本与裸 curl 依赖它）；
- * 旧宿主没有这个服务、或服务上没有这个方法时，非本机请求退回同步档的 403。
+ * 没有 `connection` 服务、或服务上两个准入口都没有时，非本机请求退回同步档的 403。
  * 谁在用：`search` / `codegraph` / `env` / `profile` / `prompt` / `rss` 的数据路由——
  * 它们此前在反代 / 另一台机器访问下整块 403（ROADMAP 第 13 项）。
  */
@@ -260,16 +265,34 @@ export interface RouteRejection {
 }
 
 /**
- * 数据路由的准入 = **本机回环围栏** ∪ **非本机宿主 Connection 鉴权**。
+ * 宿主 WebServer 准入后交给路由处理器的 `Peer` 最小形状（结构兼容
+ * `dsh-host-webserver` 的 `PeerScope`）。判定只看 `principal.kind`：`'owner'` 是宿主
+ * 机主身份；受限身份（如 remote access 会话）的 kind 不是它，一律不放行。
+ */
+export interface RoutePeer {
+  principal?: { kind?: string }
+}
+
+/** `connection.admit` / `requestRejection` 的拒绝状态 → 响应里的错误码。 */
+function rejectionFor(status: number): RouteRejection {
+  return { status, error: status === 401 ? 'unauthorized' : status === 503 ? 'unavailable' : 'forbidden' }
+}
+
+/**
+ * 数据路由的准入 = **本机回环围栏** ∪ **非本机宿主已准入的 owner Peer**。
  *
  * 走这两档而不是一刀切的原因（判据见 docs/architecture.md § 7 的档位表）：
  *   - **本机回环**：维持同步档的老口径。本机任意进程本来就能读这些结果，收紧它是全仓
  *     信任模型的活（ROADMAP 第 5 项），而且仓库的真机脚本（`scripts/verify-*.mjs`、
  *     `scripts/windows/verify-plugins.mjs`）与裸 `curl` 都依赖「本机不带会话也能用」。
- *   - **非本机**：交给宿主自己的 `connection.requestRejection`——反代 / `--trusted-host`
- *     部署下浏览器带的是宿主会话，与宿主 `/api` 同一套判据；此前这些路由一律 403，
- *     反代后面的面板整块用不了（ROADMAP 第 13 项）。
- *   - **旧宿主**（没有 `connection`，或服务上没有 `requestRejection`）：非本机请求退回
+ *   - **非本机 + 已准入 peer**：WebServer 把准入结果作为 handler 第三参传进来
+ *     （`WebRoute.handler(req, res, peer?)`）；只放行 `peer.principal.kind === 'owner'`，
+ *     受限身份 403。反代 / `--trusted-host` 下浏览器带的是宿主会话，与宿主 `/api`
+ *     同一套判据；此前这些路由一律 403，反代后面的面板整块用不了（ROADMAP 第 13 项）。
+ *   - **非本机 + 没有 peer**：调用 `connection.admit(request)`（rc.5 / 0.4.0 的准入口，
+ *     返回 `{ peer }` 或 `{ rejection: 401|403|503 }`），结果同样要求 owner peer。
+ *   - **旧宿主**（没有 `connection`，或服务上没有 `admit`）：回退到
+ *     `connection.requestRejection`（放行 / 401 / 其它）；两个口都没有时非本机请求退回
  *     同步档的 403，与改动前逐字一致。
  *
  * `getService` 会把「未 inject 的服务属性访问抛错」吞成 undefined（kit D17 / loglens D11），
@@ -277,16 +300,33 @@ export interface RouteRejection {
  *
  * @param ctx - 插件 Context（按请求读取宿主服务；端口就绪后才有值）。
  * @param request - 宿主路由请求（node:http 的 IncomingMessage 结构上兼容）。
+ * @param peer - WebServer 准入后传入的 peer（可缺省；缺省时回落 `connection.admit`）。
  * @returns 拒绝时的状态与错误码；放行时 undefined。
  */
-export function admitRoute(ctx: Context, request: ReqLike): RouteRejection | undefined {
+export function admitRoute(ctx: Context, request: ReqLike, peer?: RoutePeer): RouteRejection | undefined {
   if (isLoopbackRequest(request)) return undefined
+  if (peer !== undefined) {
+    return peer.principal?.kind === 'owner' ? undefined : { status: 403, error: 'forbidden' }
+  }
   const connection = getService(ctx, 'connection') as
-    | { requestRejection?: (request: ReqLike) => number | undefined }
+    | {
+        admit?: (request: ReqLike) => { peer?: RoutePeer; rejection?: number }
+        requestRejection?: (request: ReqLike) => number | undefined
+      }
     | undefined
+  if (typeof connection?.admit === 'function') {
+    let admission: { peer?: RoutePeer; rejection?: number }
+    try {
+      admission = connection.admit(request)
+    } catch {
+      return { status: 403, error: 'forbidden' }
+    }
+    if (typeof admission?.rejection === 'number') return rejectionFor(admission.rejection)
+    return admission?.peer?.principal?.kind === 'owner' ? undefined : { status: 403, error: 'forbidden' }
+  }
   if (typeof connection?.requestRejection === 'function') {
     const status = connection.requestRejection(request)
-    return status === undefined ? undefined : { status, error: status === 401 ? 'unauthorized' : 'forbidden' }
+    return status === undefined ? undefined : rejectionFor(status)
   }
   return { status: 403, error: 'forbidden: loopback-only' }
 }

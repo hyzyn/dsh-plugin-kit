@@ -31,6 +31,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { admitRoute, dshHome, registerLiteralSection, spliceManagedBlock } from '@hyzyn/dsh-kit'
+import type { RoutePeer } from '@hyzyn/dsh-kit'
 import type { Context } from '@deepseek-ai/cordis'
 import yaml from 'js-yaml'
 
@@ -563,11 +564,11 @@ async function readJsonBody(req: ReqLike & AsyncIterable<Uint8Array>): Promise<R
   }
 }
 
-type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike) => Promise<void>
+type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike, peer?: RoutePeer) => Promise<void>
 
 function makeRoutes(ctx: Context, applyOnSave: boolean, store: SeamHolder): Array<{ kind: 'exact'; path: string; handler: RouteHandler }> {
-  const guard = (req: ReqLike, res: ResLike, method: string): boolean => {
-    const rejection = admitRoute(ctx, req)
+  const guard = (req: ReqLike, res: ResLike, method: string, peer?: RoutePeer): boolean => {
+    const rejection = admitRoute(ctx, req, peer)
     if (rejection !== undefined) {
       writeJson(res, rejection.status, { error: rejection.error })
       return false
@@ -582,8 +583,8 @@ function makeRoutes(ctx: Context, applyOnSave: boolean, store: SeamHolder): Arra
     {
       kind: 'exact',
       path: '/api/dsh-env/list',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         const managed = readManagedEntries()
         writeJson(res, 200, {
           ok: true,
@@ -597,8 +598,8 @@ function makeRoutes(ctx: Context, applyOnSave: boolean, store: SeamHolder): Arra
     {
       kind: 'exact',
       path: '/api/dsh-env/save',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })

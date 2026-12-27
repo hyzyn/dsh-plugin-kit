@@ -456,8 +456,8 @@ async function readJsonBody(req) {
 }
 /** 导出仅为测试：生产路径只有 apply 里这一处调用。 */
 export function makeRoutes(ctx, onChanged) {
-    const guard = (req, res, method) => {
-        const rejection = admitRoute(ctx, req);
+    const guard = (req, res, method, peer) => {
+        const rejection = admitRoute(ctx, req, peer);
         if (rejection !== undefined) {
             writeJson(res, rejection.status, { error: rejection.error });
             return false;
@@ -477,8 +477,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/list',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const managed = readManagedStore();
                 writeJson(res, 200, {
@@ -491,8 +491,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/save',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -540,8 +540,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/activate',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -599,8 +599,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/abtest',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -658,8 +658,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/delete',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -691,8 +691,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/active',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const managed = readManagedStore();
                 const active = resolveActiveText(managed.store);
@@ -702,8 +702,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/export',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const managed = readManagedStore();
                 const url = req.url ?? '';
@@ -752,8 +752,8 @@ export function makeRoutes(ctx, onChanged) {
         {
             kind: 'exact',
             path: '/api/dsh-prompt/import',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {

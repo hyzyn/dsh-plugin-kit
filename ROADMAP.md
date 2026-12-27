@@ -216,7 +216,8 @@ renderer）：token 让盲发失效。若要做，先书面定三件事：① �
 #### 5.4 反代 / 另一台机器访问下的加固档：评估（2026-11-13，已决：维持回环专属）
 
 第 13 项把 `search` / `codegraph` / `env` / `profile` / `prompt` / `rss` 六个同步档包的数据
-路由改成「本机回环 ∪ 非本机宿主鉴权」（`kit.admitRoute`）。**加固档四包没有跟着改**：
+路由改成「本机回环 ∪ 非本机宿主鉴权」（`kit.admitRoute`；2026-12-27 起非本机只认宿主已准入的
+owner Peer，见第 13 项的 2026-12-27 补注）。**加固档四包没有跟着改**：
 `docker` / `tty` / `dsh-mcp` / `loglens` 的全部路由仍走 `isLoopbackRequestStrict`（变更端点
 再加同源证明），非本机请求一律 403——保留公网 Host 的反代、或直接用 LAN 地址访问时，这四块
 面板整块打不开（宿主自己的 `/api` 反倒能用）。
@@ -408,6 +409,21 @@ docker 与 tty 两个消费包的调用点与测试要同步；kit 版本一动�
 
 **为什么是 L0**：横跨 6 个包 + kit 共享件；单包先做会让「哪些部署能用哪些面板」在不同插件
 之间不一致（与第 1 项同一条理由）。
+
+**2026-12-27 补注（适配 DSH 0.4.0-rc.1）**：宿主接口已变——`dsh-client-connection` 在
+0.3.0-rc.4 / rc.5 / 0.4.0-rc.1 里**没有 `connection.requestRejection`**，只有
+`connection.admit(request)`（返回 `{ peer } | { rejection: 401 | 403 | 503 }`）；WebServer
+把已准入的 `PeerScope` 作为路由 `handler(req, res, peer?)` 的**第三参**传入，身份是否为 owner
+看 `peer.principal.kind === 'owner'`（受限会话如 remote-access 不是 owner）。kit 0.8.4 起
+`admitRoute(ctx, req, peer?)`：本机回环照旧放行且不读宿主；已传 peer 时只认 owner，其余 403
+且不再调 admit；未传 peer 时调 `connection.admit`（401/403/503 原样映射，抛错/异形 403）；
+旧宿主回退 `connection.requestRejection`；两者都没有才 403 `forbidden: loopback-only`。六个
+消费者（`search` / `codegraph` / `env` / `profile` / `prompt` / `rss`）的 handler 接第三参
+`peer?: RoutePeer` 并原样传入；L0 守卫 `scripts/test/route-admission.test.ts` 的判据随之改为
+必须 `admitRoute(ctx, req, peer)`（两参旧形状判违规），加固档四包仍不许出现任何 `admitRoute(`。
+详见 [architecture.md § 7](./docs/architecture.md#7-一条请求经过什么)、
+[packages/kit/README.md](./packages/kit/README.md) 与
+[packages/codegraph/ROADMAP.md 第 25 档](./packages/codegraph/ROADMAP.md#host-cohort-逐档实测证据dsh-017-rc1--040-rc1)。
 
 ## 已完成（落点 + 门槛）
 
@@ -936,6 +952,29 @@ build / i18n（11/11 客户端半体）/ doc-links（644 条）/ 公网 IP 闸�
 
 **未做**：加固档四包（`docker` / `tty` / `dsh-mcp` / `loglens`）的变更端点仍只认回环 —— 它们
 的闸门是安全假设的一部分，扩到反代需要连能力开关的信任模型一起定（第 5 项），不在本项范围。
+
+**2026-12-27 补注（适配 DSH 0.4.0-rc.1，kit 0.8.4）**：上面「落点」写的是 2026-11-13 的实现事实，
+不改写；宿主在 0.3.0-rc.4 / rc.5 / 0.4.0-rc.1 已移除 `connection.requestRejection`，改用
+`connection.admit(request)`（`{ peer } | { rejection: 401 | 403 | 503 }`），并由 WebServer 把已
+准入的 `PeerScope` 作为 `handler(req, res, peer?)` 第三参传入。本轮改动：
+- 落点：`packages/kit/src/http.ts` 的 `admitRoute(ctx, request, peer?: RoutePeer)`——本机回环
+  照旧（不读宿主）；传入 peer 时只有 `principal.kind === 'owner'` 放行，其余 403，且不重复调
+  `admit`；未传 peer 时调 `connection.admit`（401 → `unauthorized`、503 → `unavailable`、其余
+  → `forbidden`；抛错/异形 403）；旧宿主回退 `connection.requestRejection`；两者皆无则 403
+  `forbidden: loopback-only`。新增导出 `interface RoutePeer { principal?: { kind?: string } }`。
+- 六个消费者：`search` / `codegraph` / `env` / `profile` / `prompt` / `rss` 的 `RouteHandler` 与
+  各自 `guard` 增加 `peer?: RoutePeer`，handler 接第三参并透传 `admitRoute(ctx, req, peer)`。
+- 门槛：`packages/kit/test/http.test.ts` 与 `packages/search/test/route-admission.test.ts` 增加
+  admit / owner / 受限身份 / 401·403·503 / 抛错 / 本机不调 admit 用例；`packages/search/scripts/route-smoke.mjs`
+  增加 b2b（旧宿主 b2 保留，残缺宿主 b3 保留）。结构守卫
+  `scripts/test/route-admission.test.ts`：六包必须 `admitRoute(ctx, req, peer)` 且源码含
+  `peer?: RoutePeer`（两参旧形状配反例判违规）；加固档四包用「任何 `admitRoute(` 调用都不许」
+  的判据，新增 `admitRoute(ctx, req, peer)` 反例。
+- 版本：kit 0.8.3 → 0.8.4；11 个消费者 manifest、`templates/hello` 与 `pnpm-lock.yaml` 的 kit
+  钉子同步，`pnpm kit-pins:check` 通过。
+- 文档：`docs/architecture.md § 7`（流程图、部署后果、2026-12-27 标注）、`packages/kit/README.md`、
+  `env` / `profile` / `prompt` / `search` 中英 README 的准入段、`packages/search/src/index.ts` 头注释。
+更细的实测见 [packages/codegraph/ROADMAP.md 第 25 档](./packages/codegraph/ROADMAP.md#host-cohort-逐档实测证据dsh-017-rc1--040-rc1)。
 
 ### 2026-10-25：MCP 工具面按需加载（`agentToolLoading`）
 

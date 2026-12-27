@@ -126,12 +126,16 @@ const listed = listRegisteredTools(ctx.tools)
     转发链会删掉前两个头，见 `docker D139`）；
   - `originProofHint(req): string` —— 403 的成因摘要（只报三个头的有无，**不落 Cookie 值**）；
   - `isLoopbackAddress(address): boolean` —— 地址判定本身（127/8 全段 + IPv6 等价形式）。
-- `admitRoute(ctx, req): { status, error } | undefined` —— **数据路由准入**（2026-11-13，
-  ROADMAP 第 13 项）：`isLoopbackRequest` 放行本机；**其余请求**交给宿主
-  `connection.requestRejection`（同一套 Host/Origin 围栏 + 浏览器会话 / API peer）——
-  未登录 401、Host 不被信任 403；旧宿主没有该服务、或服务上没有该方法时退回同步档的 403。
-  本机回环**不带会话也放行**（本机进程 / 仓库真机脚本 / 裸 `curl` 依赖它）。在用：
-  `search` · `codegraph` · `env` · `profile` · `prompt` · `rss` 六包的数据路由。
+  - `admitRoute(ctx, req, peer?): { status, error } | undefined` —— **数据路由准入**（2026-11-13，
+  ROADMAP 第 13 项；2026-12-27 适配 DSH 0.4.0-rc.1 的 `admit` / 已准入 Peer）：`isLoopbackRequest`
+  放行本机（带着本机进程 / 真机脚本 / 裸 `curl` 的历史口径，不读服务）；**非本机**只认宿主 WebServer
+  路由 handler 第三参传入的已准入 **owner** Peer（`peer.principal.kind === 'owner'`），受限身份与
+  缺 principal 的 peer 一律 403。调用方未传 `peer` 时调宿主 `connection.admit(req)`（同一套
+  Host/Origin 围栏 + 浏览器会话 / API peer），返回的 `rejection` 原样映射 401/403/503，返回 `peer`
+  再校验 owner，抛错或异形返回一律 403；更早宿主没有 `admit` 时回退 `connection.requestRejection`，
+  两个口都没有（残缺宿主）才退回同步档的 403。`RoutePeer` 是导出的结构化类型
+  （`{ principal?: { kind?: string } }`）。在用：`search` · `codegraph` · `env` · `profile` · `prompt` ·
+  `rss` 六包的数据路由，handler 签名为 `async (req, res, peer) => …` 并把 `peer` 原样传入。
 - `writeJson(res, status, body, headers?)` —— JSON 响应基线（content-type /
   referrer-policy / cache-control: no-store / x-content-type-options: nosniff），
   `headers` 可覆盖单条。
@@ -145,9 +149,13 @@ if (body === undefined) return writeJson(res, 400, { error: 'invalid json body' 
 ```
 
 ```ts
-// 数据路由：本机回环 ∪ 宿主鉴权（反代 / --trusted-host 走后者）
-const rejection = admitRoute(ctx, req)
-if (rejection !== undefined) return writeJson(res, rejection.status, { error: rejection.error })
+// WebServer 路由 handler 的第三参 peer：本机回环 ∪ 宿主已准入的 owner Peer
+// （反代 / --trusted-host 走后者；未传 peer 时 kit 自己查 connection.admit）
+async function handler(req: ReqLike, res: ResLike, peer?: RoutePeer): Promise<void> {
+  const rejection = admitRoute(ctx, req, peer)
+  if (rejection !== undefined) return writeJson(res, rejection.status, { error: rejection.error })
+  // …
+}
 ```
 
 ```ts

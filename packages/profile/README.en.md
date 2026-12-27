@@ -27,13 +27,13 @@ Each profile is a standalone directory under `$DSH_HOME/profiles` (default `~/.d
 
 | File | Description |
 | --- | --- |
-| `src/index.ts` | Host half: profile directory read/write, validation, create / copy / rename / delete, `/api/dsh-profile/*` routes (admission = loopback or a host session for non-loopback requests) |
+| `src/index.ts` | Host half: profile directory read/write, validation, create / copy / rename / delete, `/api/dsh-profile/*` routes (admission = loopback or an owner host session for non-loopback requests) |
 | `client.js` | Browser half: registers the `settings.plugin.item` card (React shell + plain-DOM management panel, `window.__ModuleLoader__.load` format) |
 | `cordis.patch.yml` | Bundle patch: inserts the plugin line into the profile roster |
 
 Routes:
 
-Loopback requests keep the local loopback + same-origin fence. Every other request (behind a reverse proxy, or a `--trusted-host` name) goes through the host's own auth: `connection.requestRejection` applies the Host/Origin fence and requires a signed-in browser session (401 without one, 403 for an untrusted Host). On hosts without that service or method such requests still get the loopback fence's 403:
+Loopback requests keep the local loopback + same-origin fence (the host auth check is not consulted). Every other request (behind a reverse proxy, or a `--trusted-host` name) goes through `kit.admitRoute`: only an **owner** identity admitted by the host is accepted — the plugin route handler receives the host's admitted `peer` as its third argument, and when no `peer` is passed, kit asks `connection.admit` (the same Host/Origin fence plus browser session). Missing sign-in gets 401, an untrusted Host 403, a restricted identity (for example a session issued by the remote-access plugin) 403, and an unavailable host authentication service 503. Older hosts without `admit` fall back to `connection.requestRejection`; when neither exists (a stripped-down host) the loopback fence's 403 still applies:
 
 - `GET /api/dsh-profile/list` — list all profiles and their status
 - `POST /api/dsh-profile/create` — create (`name` + optional `template` / `port`)

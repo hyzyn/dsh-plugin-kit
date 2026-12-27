@@ -25,7 +25,10 @@
  */
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { isMap, isScalar, isSeq, parseDocument, stringify } from 'yaml'
 
 /** 初始化用的自带模板名（对应 dsh 的 `PROFILE_TEMPLATES` 里的 `web`）。 */
 export const BOOTSTRAP_TEMPLATE = 'web'
@@ -54,24 +57,141 @@ export function bootstrapProfileName(pid = process.pid) {
  * @param options.target - 播种进去的**本机** docker 目标名（验收只碰本机）。
  * @returns 写进 profile `cordis.patch.yml` 的 YAML 文本。
  */
-export function bootstrapPatchYaml({ target }) {
+export function bootstrapPatchYaml(options) {
+  return stringify(smokeDefaults(options))
+}
+
+function smokeDefaults({ target, dockerBin }) {
   return [
-    '# live-host-smoke 的一次性模板 profile：本文件由脚本生成，profile 跑完即删。',
-    '# docker 的两个开关故意写 true —— 验收要证的是「配置里写着 true，宿主没授权时有效值仍是 false」。',
-    '- id: docker',
-    '  config:',
-    '    enabled: true',
-    '    allowMutations: true',
-    '    allowExec: true',
-    '    targets:',
-    `      - name: ${target}`,
-    '        kind: local',
-    '- id: tty',
-    '  config:',
-    '    enabled: true',
-    '    allowProxyCommand: false',
-    '',
-  ].join('\n')
+    { id: 'docker', config: {
+      enabled: true, allowMutations: true, allowExec: true,
+      targets: [{ name: target, kind: 'local' }],
+      ...(dockerBin === undefined ? {} : { dockerBin }),
+    } },
+    { id: 'tty', config: { enabled: true, allowProxyCommand: false } },
+  ]
+}
+
+/** 从选定 CLI 的入口解析，不能拿另一版全局宿主或仓内的 parser 代验。 */
+export function smokeParsers(dsh) {
+  const entry = fs.realpathSync(dsh.argv0[0] ?? dsh.binary)
+  const boot = createRequire(entry).resolve('@deepseek-ai/dsh-app-boot')
+  const require = createRequire(boot)
+  const { loadOptionalPatches } = require(boot)
+  const { parseEntryYaml } = require('@deepseek-ai/cordis-plugin-include')
+  return { loadPatches: (file) => loadOptionalPatches('live-smoke', file), parseEntryYaml }
+}
+
+/** 只改拷贝中两行的直接 config。!!js 保持带标签的标量，绝不求值或按普通字符串覆盖。 */
+function seedDocument(text, defaults, target) {
+  const doc = parseDocument(text, {
+    schema: 'core',
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (source) => source }],
+  })
+  if (doc.errors.length || doc.warnings.length || !isSeq(doc.contents) || !doc.contents.items.every(isMap)) {
+    throw new Error('烟测补丁必须是无歧义的 YAML 映射数组')
+  }
+  const root = doc.contents
+  if (!root.items.length) root.flow = false
+  let changed = false
+  function ensure(map, key, fallback) {
+    if (!map.has(key)) {
+      map.set(key, doc.createNode(fallback))
+      changed = true
+    }
+    return map.get(key, true)
+  }
+  // bootstrap 与已有 profile 使用同一份默认值；模板没有的字段在这里补建。
+  for (const { id, config } of defaults) {
+    const rows = root.items.filter((item) => item.get('id') === id)
+    if (rows.length > 1) throw new Error(`烟测补丁有重复的 ${id} entry`)
+    const row = rows[0] ?? doc.createNode({ id })
+    if (!rows.length) {
+      root.add(row)
+      changed = true
+    }
+    if (row.get('id', true).tag || row.anchor) throw new Error(`${id} entry 不允许动态 id 或锚点`)
+    const section = ensure(row, 'config', {})
+    if (!isMap(section) || section.anchor) throw new Error(`${id}.config 必须是独立映射`)
+    for (const [key, value] of Object.entries(config)) {
+      const node = ensure(section, key, value)
+      if (key === 'targets') {
+        if (!isSeq(node) || node.anchor) throw new Error('docker.targets 必须是独立数组')
+        const names = new Set()
+        for (const item of node.items) {
+          const name = isMap(item) && item.get('name')
+          const kind = isMap(item) && item.get('kind')
+          if (typeof name !== 'string' || !name.trim() || name !== name.trim() || names.has(name)
+            || item.get('name', true).tag || item.get('kind', true)?.tag || !['ssh', 'local'].includes(kind)
+            || (name === target && kind !== 'local')) throw new Error('docker.targets 名称冲突、歧义或类型异常')
+          names.add(name)
+        }
+        if (!names.has(target)) {
+          node.add(doc.createNode(value[0]))
+          changed = true
+        }
+      } else {
+        if (!isScalar(node) || node.tag || node.anchor || typeof node.value !== typeof value) {
+          throw new Error(`${id}.${key} 类型异常或不能安全替换`)
+        }
+        if (node.value !== value) {
+          node.value = value
+          changed = true
+        }
+      }
+    }
+  }
+  return changed ? doc.toString({ lineWidth: 0 }) : text
+}
+
+/**
+ * 仅用于尚未启动的临时 profile。前后均用宿主解析，校验整层（含未管理的表达式和其他插件）。
+ * @param {string} file
+ * @param {{target: string, dockerBin?: string, loadPatches: (file: string) => any[]}} options
+ * @param {{lstatSync(path: string): {isFile(): boolean, nlink: number}, readFileSync(path: string): Buffer,
+ *   writeFileSync(path: string, value: string | Buffer): void}} io 测试只需替换这三个操作。
+ */
+export function seedSmokePatch(file, { target, dockerBin, loadPatches }, io = fs) {
+  const stat = io.lstatSync(file)
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error('拒绝播种非独立补丁文件')
+  const before = io.readFileSync(file)
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(before)
+  const defaults = smokeDefaults({ target, dockerBin })
+  const expected = loadPatches(file)
+  const next = seedDocument(text, defaults, target)
+  for (const { id, config } of defaults) {
+    let row = expected.find((item) => item.id === id)
+    if (!row) {
+      row = { id }
+      expected.push(row)
+    }
+    row.config ??= {}
+    if (id === 'docker') {
+      const existing = row.config.targets ?? []
+      if (!existing.some((t) => t.name === target)) existing.push(config.targets[0])
+      config.targets = existing
+    }
+    Object.assign(row.config, config)
+  }
+  const changed = next !== text
+  if (!io.readFileSync(file).equals(before)) throw new Error('烟测补丁已被并发修改，拒绝覆盖')
+  try {
+    if (changed) io.writeFileSync(file, next)
+    const actual = loadPatches(file)
+    if (!isDeepStrictEqual(actual, expected) || !io.readFileSync(file).equals(Buffer.from(next))) {
+      throw new Error('补丁字节或宿主解析值不符')
+    }
+    return { changed, rows: actual }
+  } catch (cause) {
+    if (!changed) throw new Error('烟测补丁回读失败（未写入）', { cause })
+    try {
+      io.writeFileSync(file, before)
+      if (!io.readFileSync(file).equals(before)) throw new Error('恢复字节不符')
+    } catch (restore) {
+      throw new AggregateError([cause, restore], '烟测补丁写入或回读失败，且无法恢复，禁止启动')
+    }
+    throw new Error('烟测补丁写入或回读失败，已恢复原始字节，禁止启动', { cause })
+  }
 }
 
 /**
@@ -81,13 +201,19 @@ export function bootstrapPatchYaml({ target }) {
  * `node …/@deepseek-ai/dsh/lib/bin.js`（npm 的 dsh shim 是无扩展名的 shell 脚本 + `.cmd`，
  * 两者直接 spawn 都有坑）——把入口解析出来是调用方 `findDsh()` 的职责。
  */
-function runDsh(dsh, args, cwd) {
-  const result = spawnSync(dsh.binary, [...dsh.argv0, ...args], { cwd, encoding: 'utf8', timeout: 120_000 })
+function runDsh(dsh, args, cwd, env = process.env) {
+  const result = spawnSync(dsh.binary, [...dsh.argv0, ...args], { cwd, env, encoding: 'utf8', timeout: 120_000 })
   return {
     status: result.status ?? 1,
     stdout: result.stdout ?? '',
     stderr: (result.stderr ?? '') + (result.error === undefined ? '' : String(result.error)),
   }
+}
+
+export function dumpSmokeProfile(dsh, profile, cwd, env) {
+  const dump = runDsh(dsh, ['--profile', profile, '--dump-config'], cwd, env)
+  if (dump.status !== 0) throw new Error(`${profile} --dump-config 失败（exit ${dump.status}）`)
+  return smokeParsers(dsh).parseEntryYaml(dump.stdout)
 }
 
 /**
@@ -174,7 +300,7 @@ export function bootstrapLinkProfile(options) {
   }
 
   // ③ 写 patch 层（让「配置里写着 true」成立）
-  fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), bootstrapPatchYaml({ target }))
+  seedSmokePatch(path.join(dir, 'cordis.patch.yml'), { target, ...smokeParsers(dsh) })
 
   // ④ 自证：组合结果里必须有本仓的插件行——没有就是被兼容性闸门整批跳过了
   const dump = runDsh(dsh, ['--profile', name, '--dump-config'], repoRoot)

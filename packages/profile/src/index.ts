@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { admitRoute, dshHome, registerLiteralSection, spawnPortable } from '@hyzyn/dsh-kit'
+import type { RoutePeer } from '@hyzyn/dsh-kit'
 
 export const name = 'profile-manager'
 export const inject: string[] = []
@@ -358,11 +359,11 @@ async function readJsonBody(req: ReqLike & AsyncIterable<Uint8Array>): Promise<R
   }
 }
 
-type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike) => Promise<void>
+type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike, peer?: RoutePeer) => Promise<void>
 
 function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler: RouteHandler }> {
-  const guard = (req: ReqLike, res: ResLike, method: string): boolean => {
-    const rejection = admitRoute(ctx, req)
+  const guard = (req: ReqLike, res: ResLike, method: string, peer?: RoutePeer): boolean => {
+    const rejection = admitRoute(ctx, req, peer)
     if (rejection !== undefined) {
       writeJson(res, rejection.status, { error: rejection.error })
       return false
@@ -377,8 +378,8 @@ function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler:
     {
       kind: 'exact',
       path: '/api/dsh-profile/list',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         writeJson(res, 200, {
           ok: true,
           home: dshHome(),
@@ -390,8 +391,8 @@ function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler:
     {
       kind: 'exact',
       path: '/api/dsh-profile/create',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -421,8 +422,8 @@ function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler:
     {
       kind: 'exact',
       path: '/api/dsh-profile/duplicate',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -473,8 +474,8 @@ function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler:
     {
       kind: 'exact',
       path: '/api/dsh-profile/rename',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -502,8 +503,8 @@ function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler:
     {
       kind: 'exact',
       path: '/api/dsh-profile/port',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -537,8 +538,8 @@ function makeRoutes(ctx: Context): Array<{ kind: 'exact'; path: string; handler:
     {
       kind: 'exact',
       path: '/api/dsh-profile/delete',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })

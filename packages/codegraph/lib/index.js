@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
  *  把宿主里其它定时器（探测超时、测试超时）的节奏全打乱。 */
 const execFileAsync = promisify(execFile);
 import { cpus, freemem, homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import yaml from 'js-yaml';
 import { DEFAULT_MCP_SCOPE, MCP_SCOPE_MODES, createAgentMounter, defaultMaxMcpProcesses, normalizeMcpScope, recommendMaxMcpProcesses, resolveScopeMode, } from './scope.js';
 import { whenEnvReady } from './env-gate.js';
@@ -2041,16 +2041,13 @@ function projectsStorePath() {
  */
 const SAVE_DEBOUNCE_MS = 500;
 /**
- * 项目登记表：内存态 + 落盘（每实例一份）。
- *
- * 边界处理：写满 {@link REGISTRY_LIMIT} 之后**淘汰最久未见的**。
- *
- * CG56：注释此前写「但**永不淘汰当前默认项目 / 当前会话项目**」——这条**本结构实现不了**：
- * `note(path, via)` 只拿到一个路径，既不知道默认项目也不知道会话目录，无从判断该保护谁。
- * 该性质目前靠**调用方约定**维持：`/projects` 每次 list 之前都会把默认项目 / 会话路径 /
- * 生效路径重新 note 一遍（时间戳刷新 → 它们永远不是「最久未见」）。所以那条承诺属于
- * `/projects` 路由，不属于这里——改调用方时别把那次重新 note 删掉。
+ * CG56：保护当前路径仍是调用方的契约。两条列表路由都由 syncProjects 把当前路径放在
+ * 同一批候选的最前面，不靠逐条 note 的时间戳决定取舍（同一毫秒可能登记几百条）。
  */
+function projectKey(path) {
+    const absolute = resolve(path);
+    return resolveIndexedRoot(absolute) ?? absolute;
+}
 /**
  * 解析落盘里的一条 AI 描述。形状不符（旧版本没有它 / 手改坏了）一律返回 undefined——
  * 描述是锦上添花的数据，不能让一份坏记录连累整个注册表加载。
@@ -2315,40 +2312,95 @@ async function killMcpProcessesForRoots(roots, log) {
     }
     return killed;
 }
+/** DSH 0.4 的工作区可以有多个目录。与宿主侧栏一致，取默认环境的主目录，不自行解释资源顺序。 */
+function workspaceDirectories(registry) {
+    const paths = [];
+    for (const workspace of registry.list?.() ?? []) {
+        try {
+            const id = workspace?.defaultEnvironmentId;
+            const path = typeof id === 'string' && registry.environments?.mainDirectory
+                ? registry.environments.mainDirectory(id)
+                : workspace?.path;
+            if (typeof path === 'string' && path.trim() !== '')
+                paths.push(path);
+        }
+        catch {
+            // 环境已删除时 mainDirectory 会抛错；不要让一个失效条目中断整张项目列表。
+        }
+    }
+    return paths;
+}
+/** 建索引后几个旧目录可能合为一根。优先保留根上的设置，子目录的人工描述优于自动描述。 */
+function mergePreferences(root, other) {
+    return {
+        hidden: root.hidden || other?.hidden === true,
+        displayName: root.displayName ?? other?.displayName,
+        summary: other?.summary?.source === 'manual' && root.summary?.source !== 'manual'
+            ? other.summary : root.summary ?? other?.summary,
+    };
+}
+/** 只有明确设置的偏好能超出候选容量，不能把所有观察过的路径或 AI 缓存永久留下。 */
+function userPreferences(info) {
+    const summary = info.summary?.source === 'manual' ? info.summary : undefined;
+    if (!info.hidden && !info.displayName && !summary)
+        return undefined;
+    return { hidden: info.hidden, displayName: info.displayName, summary };
+}
 function createProjectRegistry(storePath = projectsStorePath()) {
-    const seen = new Map();
+    // Map 顺序即列表顺序。表内沿用 v1 的内联字段，表外只存被挤出的用户偏好，两边不重复。
+    let seen = new Map();
+    const saved = new Map();
+    const retain = (key, info) => {
+        const preferences = userPreferences(mergePreferences(info, saved.get(key)));
+        if (preferences)
+            saved.set(key, preferences);
+    };
     // 载入：文件不存在 / JSON 损坏 / 形状不符一律当空表，**不抛错**——注册表是展示用的
     // 辅助数据，一份坏文件不该让整个插件起不来（那会把用户锁在「插件加载失败」里）。
     if (storePath !== undefined) {
         try {
             if (existsSync(storePath)) {
                 const raw = JSON.parse(readFileSync(storePath, 'utf8'));
-                const rows = Array.isArray(raw?.projects)
-                    ? (raw.projects)
-                    : [];
-                for (const row of rows) {
-                    if (typeof row !== 'object' || row === null)
-                        continue;
-                    const entry = row;
-                    if (typeof entry.path !== 'string' || entry.path.trim() === '')
-                        continue;
-                    const at = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt)
-                        ? entry.lastSeenAt
-                        : Date.now();
-                    seen.set(entry.path, {
-                        at,
-                        firstVia: typeof entry.via === 'string' && entry.via !== '' ? entry.via : '历史记录',
-                        hidden: entry.hidden === true,
-                        summary: parseProjectSummary(entry.summary),
-                        ...(typeof entry.displayName === 'string' && entry.displayName.trim() !== ''
-                            ? { displayName: entry.displayName.trim() }
-                            : {}),
-                    });
+                const load = (rows, active) => {
+                    if (!Array.isArray(rows))
+                        return;
+                    for (const row of rows) {
+                        if (typeof row !== 'object' || row === null)
+                            continue;
+                        const entry = row;
+                        if (typeof entry.path !== 'string' || !entry.path.trim())
+                            continue;
+                        const key = projectKey(entry.path.trim());
+                        const info = {
+                            hidden: entry.hidden === true,
+                            summary: parseProjectSummary(entry.summary),
+                            displayName: typeof entry.displayName === 'string' ? entry.displayName.trim() || undefined : undefined,
+                        };
+                        if (!active) {
+                            retain(key, info);
+                            continue;
+                        }
+                        const prior = seen.get(key) ?? saved.get(key);
+                        seen.set(key, {
+                            at: typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt) ? entry.lastSeenAt : Date.now(),
+                            firstVia: typeof entry.via === 'string' && entry.via !== '' ? entry.via : '历史记录',
+                            ...mergePreferences(info, prior),
+                        });
+                        saved.delete(key);
+                    }
+                };
+                load(raw?.preferences, false);
+                load(raw?.projects, true);
+                const history = [...seen].sort((a, b) => b[1].at - a[1].at);
+                seen = new Map(history.slice(0, REGISTRY_LIMIT));
+                for (const [key, info] of history.slice(REGISTRY_LIMIT)) {
+                    retain(key, info);
                 }
             }
         }
         catch {
             seen.clear();
+            saved.clear();
         }
     }
     let timer;
@@ -2357,20 +2409,30 @@ function createProjectRegistry(storePath = projectsStorePath()) {
             return;
         try {
             mkdirSync(dirname(storePath), { recursive: true });
-            const projects = [...seen.entries()]
-                .sort((a, b) => b[1].at - a[1].at)
-                .map(([path, info]) => ({
-                path,
-                via: info.firstVia,
-                lastSeenAt: info.at,
-                hidden: info.hidden,
-                ...(info.summary === undefined ? {} : { summary: info.summary }),
-                ...(info.displayName === undefined ? {} : { displayName: info.displayName }),
-            }));
-            writeFileAtomic(storePath, JSON.stringify({ version: 1, projects }, null, 2));
+            const projects = [...seen].map(([path, { firstVia, at, ...info }]) => ({ path, via: firstVia, lastSeenAt: at, ...info }));
+            const preferences = saved.size ? [...saved].map(([path, info]) => ({ path, ...info })) : undefined;
+            const data = JSON.stringify({ version: 1, projects, preferences }, null, 2);
+            const before = existsSync(storePath) ? readFileSync(storePath, 'utf8') : undefined;
+            if (before === data)
+                return;
+            writeFileAtomic(storePath, data);
+            let written;
+            try {
+                written = readFileSync(storePath, 'utf8');
+                if (!Array.isArray(JSON.parse(written)?.projects))
+                    throw new Error('项目登记表写后校验失败');
+            }
+            catch (error) {
+                writeFileAtomic(storePath, before ?? '{"version":1,"projects":[]}');
+                throw error;
+            }
+            // 同 home 的其他实例可能刚写入一份有效登记表，不用旧快照覆盖它。
+            if (written !== data)
+                throw new Error('项目登记表写后内容已改变');
         }
-        catch {
-            // 落盘失败不影响内存态：下一次 note 会再试
+        catch (error) {
+            // 落盘失败不影响内存态：下一次 note 会再试。
+            console.warn('[dsh-codegraph] 项目登记表保存失败：', error);
         }
     };
     const scheduleSave = () => {
@@ -2382,38 +2444,54 @@ function createProjectRegistry(storePath = projectsStorePath()) {
         }, SAVE_DEBOUNCE_MS);
         timer.unref?.();
     };
-    const note = (path, via) => {
-        if (typeof path !== 'string')
-            return;
-        const trimmed = path.trim();
-        if (trimmed === '')
-            return;
-        // 只登记已索引的**根**：会话 cwd 可能是 monorepo 子目录，归到根才与切换语义一致；
-        // 未索引目录也记（用户会想知道「这个项目还没索引」），但键用原路径。
-        const key = resolveIndexedRoot(trimmed) ?? trimmed;
-        // `at` 每次都刷新（「最近见过」要的是最新时间），但 `via` **只记第一次**：
-        // 同一条路径会被多个路由反复 note（/projects 自己每次都会补登记默认项目与生效路径），
-        // 若每次都覆盖 via，用户看到的来源就会变成「生效路径」这种没有信息量的值——
-        // 实测正是如此（/follow 上报的项目显示成「生效路径」）。第一次的来源才是
-        // 「它是怎么进列表的」，那也正是排障时要问的。
-        const existing = seen.get(key);
-        // `hidden` / `summary` 是用户与 AI 的既有结果，note() 绝不能重置——否则用户隐藏过的
-        // 项目会自己冒出来、已经写好的描述会在下次状态刷新时被抹掉。
-        seen.set(key, {
-            at: Date.now(),
-            firstVia: existing?.firstVia ?? via,
-            hidden: existing?.hidden === true,
-            ...(existing?.summary === undefined ? {} : { summary: existing.summary }),
-            ...(existing?.displayName === undefined ? {} : { displayName: existing.displayName }),
-        });
-        if (seen.size > REGISTRY_LIMIT) {
-            // 淘汰最久未见的；至少保留一个，避免集合被清空
-            const oldest = [...seen.entries()].sort((a, b) => a[1].at - b[1].at)[0];
-            if (oldest !== undefined)
-                seen.delete(oldest[0]);
+    const refresh = (sources, recheckHistory = true) => {
+        const next = new Map();
+        const at = Date.now();
+        for (const [path, via] of sources) {
+            if (typeof path !== 'string' || !path.trim())
+                continue;
+            const absolute = resolve(path.trim());
+            const key = resolveIndexedRoot(absolute) ?? absolute;
+            // 表外期间也可能新建索引；原目录再次出现时，把其偏好带到根。
+            const moved = key !== absolute ? saved.get(absolute) : undefined;
+            if (moved)
+                saved.delete(absolute);
+            const selected = next.get(key);
+            if (selected) {
+                if (moved)
+                    Object.assign(selected, mergePreferences(selected, moved));
+                continue;
+            }
+            // 一批取完再淘汰，保留首次来源（不能把 /follow 等覆盖成「生效路径」）。
+            const existing = seen.get(key);
+            const info = existing ?? saved.get(key) ?? { hidden: false };
+            next.set(key, { at, firstVia: existing?.firstVia ?? via, ...mergePreferences(info, moved) });
+            saved.delete(key);
+            if (next.size === REGISTRY_LIMIT)
+                break;
         }
+        if (!next.size)
+            return;
+        for (const [oldKey, info] of seen) {
+            if (next.has(oldKey))
+                continue;
+            // 只在整批刷新时复核历史目录：/status 等单笔登记不应每次扫描整个历史。
+            const key = recheckHistory ? projectKey(oldKey) : oldKey;
+            const selected = next.get(key);
+            if (selected)
+                Object.assign(selected, mergePreferences(selected, info));
+            else if (next.size < REGISTRY_LIMIT) {
+                const root = seen.get(key) ?? saved.get(key) ?? info;
+                next.set(key, { ...info, ...mergePreferences(root, info) });
+                saved.delete(key);
+            }
+            else
+                retain(key, info);
+        }
+        seen = next;
         scheduleSave();
     };
+    const note = (path, via) => refresh([[path, via]], false);
     const list = () => {
         const now = Date.now();
         return [...seen.entries()]
@@ -2427,8 +2505,7 @@ function createProjectRegistry(storePath = projectsStorePath()) {
             via: info.firstVia,
             hidden: info.hidden,
             summary: info.summary,
-        }))
-            .sort((a, b) => a.seenAgoMs - b.seenAgoMs);
+        }));
     };
     const flush = () => {
         if (timer !== undefined) {
@@ -2437,53 +2514,22 @@ function createProjectRegistry(storePath = projectsStorePath()) {
         }
         write();
     };
-    const setHidden = (path, hidden) => {
-        if (typeof path !== 'string')
+    const update = (path, patch) => {
+        if (typeof path !== 'string' || !path.trim())
             return false;
-        const trimmed = path.trim();
-        if (trimmed === '')
-            return false;
-        // 与 note() 同一套键归一化：前端拿到的可能是会话 cwd（monorepo 子目录），
-        // 而注册表按索引根存。
-        const key = resolveIndexedRoot(trimmed) ?? trimmed;
-        const existing = seen.get(key);
+        const existing = seen.get(projectKey(path.trim()));
         if (existing === undefined)
             return false;
-        if (existing.hidden === hidden)
-            return true;
-        seen.set(key, { ...existing, hidden });
+        Object.assign(existing, patch);
         scheduleSave();
         return true;
     };
-    const setSummary = (path, summary) => {
-        if (typeof path !== 'string')
-            return false;
-        const trimmed = path.trim();
-        if (trimmed === '')
-            return false;
-        const key = resolveIndexedRoot(trimmed) ?? trimmed;
-        const existing = seen.get(key);
-        if (existing === undefined)
-            return false;
-        seen.set(key, { ...existing, summary });
-        scheduleSave();
-        return true;
+    return {
+        note, refresh, list, flush,
+        setHidden: (path, hidden) => update(path, { hidden }),
+        setSummary: (path, summary) => update(path, { summary }),
+        setDisplayName: (path, displayName) => update(path, { displayName }),
     };
-    const setDisplayName = (path, displayName) => {
-        if (typeof path !== 'string')
-            return false;
-        const trimmed = path.trim();
-        if (trimmed === '')
-            return false;
-        const key = resolveIndexedRoot(trimmed) ?? trimmed;
-        const existing = seen.get(key);
-        if (existing === undefined)
-            return false;
-        seen.set(key, { ...existing, displayName });
-        scheduleSave();
-        return true;
-    };
-    return { note, list, flush, setHidden, setSummary, setDisplayName };
 }
 /**
  * 创建采纳率收集器：订阅会话事件、按键归并。
@@ -2604,12 +2650,6 @@ metrics,
 /** 已索引项目登记表（P2 项目列表）：路由上报候选，`/projects` 读它。 */
 projects, 
 /**
- * 把宿主的「工作区」并进项目登记表：每个工作区都是用户**已经加过**的目录，
- * 项目列表不该再让他加第二次。路由每次打开时调一次（服务是内存缓存，
- * 新加的工作区不用重启就能看到）。
- */
-syncWorkspaces, 
-/**
  * P0：per-agent 挂载状态访问口（`/agents` 读它）。与 runtime / metrics 同理走闭包：
  * 挂载器在 apply 里创建，而路由注册可能早于/晚于它。
  */
@@ -2626,8 +2666,8 @@ mcpPatchFile,
  * 能力要等真正被调用时才去读宿主当前模型。
  */
 generateSummary) {
-    const guard = (req, res, method) => {
-        const rejection = admitRoute(ctx, req);
+    const guard = (req, res, method, peer) => {
+        const rejection = admitRoute(ctx, req, peer);
         if (rejection !== undefined) {
             writeJson(res, rejection.status, { error: rejection.error });
             return false;
@@ -2756,8 +2796,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/status',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -2782,8 +2822,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/query',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -2829,8 +2869,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/callers',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -2868,8 +2908,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/callees',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -2905,8 +2945,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/impact',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -2939,8 +2979,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/node',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -2978,8 +3018,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/sync',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3004,8 +3044,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/index',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3029,12 +3069,12 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/unlock',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 清陈旧锁（`codegraph unlock`）：一次被强杀的 index 会留下 `codegraph.lock`，
                 // 之后**所有**索引操作都被它挡住，而卡片此前没有任何入口——用户只能去终端。
                 // CLI 语义是幂等的（没锁时 exit 0 + "No stale lock files found"），所以这个
                 // 按钮可以随便点。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3057,10 +3097,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/files',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 索引里的文件结构（P2）。只读；三个过滤旋钮（filter/pattern/max-depth）都是
                 // CLI 自带的，透传不替用户取舍。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -3091,10 +3131,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/explore',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 旗舰子命令（P2）：与 MCP 的 codegraph_explore 同输出。模型走 MCP，
                 // 人在卡片上此前够不着同一个能力。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -3126,10 +3166,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/context',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 为一个**任务**组装上下文（P2）：与 explore 的区别是面向任务而非区域。
                 // CLI 默认 markdown 输出，卡片直接渲染文本。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const cwd = resolvePath(params);
@@ -3160,14 +3200,14 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/uninit',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 删除 `.codegraph/`（P2）：与 init 反向，是本插件第二个**往用户项目里写**的动作。
                 // 纪律与 init 同级：loopback + POST + 目标必须真是目录 + 目标必须真的有索引
                 // （对没有索引的目录做 uninit 是无意义且容易误伤的）。
                 //
                 // CLI 侧一律 `-f`：实测不带 `-f` 时它会问 `Continue? (y/N)`，运行器没有 TTY、
                 // 读到 EOF 就**中止且不删除**——确认这一步由卡片负责（两步确认），不能指望 CLI 问。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3219,10 +3259,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/init',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 这是本插件**唯一往用户项目里写东西**的入口（建 `.codegraph/`），所以：
                 // loopback + POST 之外，还要先确认目标真是个目录——不能凭一个字符串就开工。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3264,8 +3304,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/default-path',
-            handler: async (req, res) => {
-                const rejection = admitRoute(ctx, req);
+            handler: async (req, res, peer) => {
+                const rejection = admitRoute(ctx, req, peer);
                 if (rejection !== undefined) {
                     writeJson(res, rejection.status, { error: rejection.error });
                     return;
@@ -3437,8 +3477,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/follow',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3490,8 +3530,8 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/settings',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3583,7 +3623,7 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/cancel',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 取消正在跑的 CLI 调用（CG05）：卡片在 sync / index / init 进行中提供「取消」
                 // 按钮；关标签页的断连由 res close 兜底，这是显式入口。`{}` = 全部取消。
                 //
@@ -3591,7 +3631,7 @@ generateSummary) {
                 // 同一道门禁。此前它用裸 readBody 并把「body 没读出来」当成「没指定路径」——
                 // 于是一个被截断的 `{path:"x"}` 会**升级**成「取消全部」，把别的项目正在跑的
                 // 索引一起杀掉。CG01 立的规矩（畸形 body ≠ 没指定路径）在这里漏了一条。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3616,11 +3656,11 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/diagnose',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 只读诊断包（ROADMAP P1-b）。刻意只认 GET：它读 daemon 日志、必要时补一次
                 // `<command> --version` 探测，语义就是「看当前状态」——与 /reprobe 那种
                 // 显式副作用入口分开。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const rt = runtime();
@@ -3721,10 +3761,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/metrics',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 采纳率仪表（ROADMAP P1）。只读：统计由 session/event 订阅在内存里累积，
                 // 这条路由只把当下的表拍成 JSON——刻意不做持久化（见 collector 的注释）。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const collector = metrics();
@@ -3752,7 +3792,7 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/telemetry',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 只读地转达 CLI 自己的遥测状态（P2）。`init` / `index` 会触发上游的匿名用量统计，
                 // 而卡片此前既不提示也不给开关——用户点了几十次重建索引，未必知道自己开了什么。
                 //
@@ -3760,7 +3800,7 @@ generateSummary) {
                 // `~/.codegraph/telemetry.json`），由 CLI 自己的 `telemetry on|off` 管；插件替用户
                 // 翻这个开关等于越权改别人的全局设置。这里只把「当前是什么」如实显示出来，
                 // 再告诉用户去哪儿关。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 try {
                     const { output } = await run(['telemetry', 'status'], process.cwd(), cli.cliTimeoutMs);
@@ -3781,23 +3821,12 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/projects',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 项目列表（P2）：候选来自宿主工作区、活跃会话与插件自己观察到的 cwd，
                 // 每条现算索引态。只读；列出的都是「用户真的在这里工作过」的目录，不做全盘扫描。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
-                // 宿主侧栏的工作区是用户已经加过的目录：每次取列表时并进来，不再要求重复添加
-                syncWorkspaces();
-                const rt = runtime();
-                // 当前生效/默认/会话路径每次都补登记一次：它们必须始终在列表里，
-                // 否则「一键切换」的目标列表会缺掉用户此刻正在用的那个。
-                const current = rt?.current;
-                if (current !== undefined)
-                    projects.note(current.defaultPath, '默认项目');
-                if (rt?.sessionPath !== undefined)
-                    projects.note(rt.sessionPath, '活动会话');
-                const effective = effectiveProjectPath(rt);
-                projects.note(effective, '生效路径');
+                const effective = projects.syncProjects();
                 const items = projects.list();
                 writeJson(res, 200, {
                     ok: true,
@@ -3810,43 +3839,32 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/list',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // PS1「项目汇总」：左栏候选清单。与 /projects 共用同一份注册表，差别有两点——
                 //  ① 纯只读、**不触发任何探测**：列表页每次挂载都会调它，不能顺带跑 CLI；
                 //  ② 每条带 `name`（目录名），左栏直接当显示名，省掉前端再切一次路径。
                 // 三个大数字（文件 / 定义 / 关系）等用户选中项目后由 /status 拉——那是详情页的事。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
-                // 宿主工作区优先并入：它们不该出现在「加项目」的候选之外
-                syncWorkspaces();
-                const rt = runtime();
-                const current = rt?.current;
-                // 与 /projects 同一条约定：当前生效 / 默认 / 会话路径每次都补登记，
-                // 否则用户正用着的那个项目可能不在列表里（列表按「最近见过」排序，它必须在内）。
-                if (current !== undefined)
-                    projects.note(current.defaultPath, '默认项目');
-                if (rt?.sessionPath !== undefined)
-                    projects.note(rt.sessionPath, '活动会话');
-                const effective = effectiveProjectPath(rt);
-                projects.note(effective, '生效路径');
+                const effective = projects.syncProjects();
                 const items = projects.list();
                 writeJson(res, 200, {
                     ok: true,
                     projects: items,
                     indexedCount: items.filter((item) => item.indexed).length,
                     effectivePath: effective,
-                    defaultPath: current?.defaultPath ?? null,
+                    defaultPath: runtime()?.current.defaultPath ?? null,
                 });
             },
         },
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/visibility',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // PS1 列表项级「显示 / 隐藏」：只改可见性，不动注册记录与索引，所以随时可逆。
                 // 隐藏过的项目仍会出现在 summary/list 里（带 hidden:true）——否则全局设置页
                 // 就没有恢复入口了。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3870,9 +3888,9 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/rename',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 项目显示名。空字符串 = 恢复目录名；只影响**显示**，注册表的键始终是路径。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3897,10 +3915,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/describe',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 手动写「这个项目在做什么」。空字符串 = 清除，交回自动校准。
                 // 手写的标记成 `source: 'manual'`，后台校准会跳过它——否则刚写的会被覆盖。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3934,10 +3952,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/generate',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 手动重新生成一个项目的 AI 描述（概览页的「重新生成」按钮）。
                 // force：跳过「正在开发」与 24 小时间隔两道闸——用户点了就是明确要现在生成。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -3958,10 +3976,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/processes',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 「这个项目现在有几个 MCP 子进程」——纯只读，数据来自 per-agent 挂载台账。
                 // `path` 省略时统计全部（管理页用）；给了就只数 root 匹配的那些。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const params = queryString(req.url);
                 const target = params.get('path')?.trim() ?? '';
@@ -3982,12 +4000,12 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/summary/processes/close',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // 手动关闭一个项目的常驻进程。
                 //
                 // 只 detach、**不删注册记录**：下次会话打开时 attach 会按当时的规则重新挂
                 // ——这正是「开启还是按当前规则」，所以不需要额外的「已启用/已停用」状态。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readPostBody(req, res);
                 if (body === undefined)
@@ -4016,10 +4034,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/agents',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // P0：per-agent MCP 挂载台账（只读）。回答的是「每个 agent 到底挂上了没、挂在哪个
                 // 目录、为什么没挂」——没这个界面时，per-agent 出问题只能靠翻宿主日志。
-                if (!guard(req, res, 'GET'))
+                if (!guard(req, res, 'GET', peer))
                     return;
                 const rt = runtime();
                 const decision = agentScope()?.decision;
@@ -4041,10 +4059,10 @@ generateSummary) {
         {
             kind: 'exact',
             path: '/api/dsh-codegraph/reprobe',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 // guard 已经把住 loopback + POST；重探会真的起一个子进程（<command> --version），
                 // 所以这里刻意只认 POST，不让 GET 顺带触发副作用。
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const result = await cliProbe.reprobe();
                 writeJson(res, 200, {
@@ -4264,33 +4282,41 @@ const plugin = definePlugin({
          * 再让他到 codegraph 里选一次纯属重复劳动。服务是内存缓存（`list()` 同步返回），
          * 所以路由每次打开时重新同步一次即可——新加的工作区不用重启。
          */
-        let workspacePaths = () => [];
-        const syncWorkspaces = () => {
-            for (const path of workspacePaths())
-                projectRegistry.note(path, '宿主工作区');
-        };
-        ctx.inject(['workspaceRegistry'], (wsCtx) => {
+        let workspaceRegistry;
+        const syncProjects = (sessions = []) => {
+            const rt = getRuntime();
+            const defaultPath = rt?.current.defaultPath ?? (config.defaultPath?.trim() || process.cwd());
+            const effective = rt ? effectiveProjectPath(rt) : defaultPath;
+            const sources = [
+                [effective, effective === defaultPath ? '默认项目' : '生效路径'],
+                [defaultPath, '默认项目'],
+                [rt?.sessionPath, '活动会话'],
+            ];
             try {
-                const registry = wsCtx.workspaceRegistry;
-                workspacePaths = () => (registry?.list?.() ?? [])
-                    .map((workspace) => workspace?.path)
-                    .filter((path) => typeof path === 'string' && path.trim() !== '');
-                syncWorkspaces();
+                if (workspaceRegistry) {
+                    for (const path of workspaceDirectories(workspaceRegistry))
+                        sources.push([path, '宿主工作区']);
+                }
             }
             catch (error) {
                 // 服务形状随版本可能变：拿不到就少几个候选，不影响其余功能
                 console.warn('[dsh-codegraph] 读取宿主工作区失败（项目列表仍会随会话增长）：'
                     + (error instanceof Error ? error.message : String(error)));
             }
+            for (const session of sessions)
+                sources.push([session?.header?.cwd, '活跃会话']);
+            projectRegistry.refresh(sources);
+            return effective;
+        };
+        ctx.inject(['workspaceRegistry'], (wsCtx) => {
+            workspaceRegistry = wsCtx.workspaceRegistry;
+            syncProjects();
+            return () => { workspaceRegistry = undefined; };
         });
         ctx.inject(['sessions'], (sessionCtx) => {
             try {
                 const sessions = sessionCtx.sessions;
-                for (const session of sessions?.list?.() ?? []) {
-                    const cwd = session?.header?.cwd;
-                    if (typeof cwd === 'string')
-                        projectRegistry.note(cwd, '活跃会话');
-                }
+                syncProjects(sessions?.list?.() ?? []);
             }
             catch (error) {
                 // 服务形状随版本可能变：拿不到就少几个候选，不影响其余功能
@@ -5091,7 +5117,7 @@ const plugin = definePlugin({
         const routes = makeRoutes(ctx, cli, config?.defaultPath?.trim() || process.cwd(), {
             get: () => ({ available: cliProbeState.available, error: cliProbeState.error, at: cliProbeState.at }),
             reprobe: () => runProbe(true),
-        }, getRuntime, () => metricsCollector.access, projectRegistry, syncWorkspaces, () => {
+        }, getRuntime, () => metricsCollector.access, { ...projectRegistry, syncProjects }, () => {
             const rt = runtimeRef;
             return { mounter: rt?.mounter, decision: rt?.scopeDecision };
         }, () => patchPath(ctx), (path) => generateProjectSummary(path, {

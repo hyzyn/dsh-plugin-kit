@@ -18,7 +18,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { DEFAULT_SECTION_MAX_CHARS, admitRoute, definePlugin, dshHome, getService, registerLiteralSection, requestJson, writeFileAtomic } from '@hyzyn/dsh-kit'
-import type { PromptSectionApi } from '@hyzyn/dsh-kit'
+import type { PromptSectionApi, RoutePeer } from '@hyzyn/dsh-kit'
 import {
   BUILTIN_CATALOG_NAME,
   getBuiltinCatalogEntries,
@@ -1420,7 +1420,7 @@ interface ResLike {
   end(body?: string): void
 }
 
-type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike) => Promise<void>
+type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike, peer?: RoutePeer) => Promise<void>
 
 function writeJson(res: ResLike, status: number, body: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'referrer-policy': 'no-referrer' })
@@ -1472,8 +1472,8 @@ function makeRoutes(
     writeJson(res, 403, { error: '插件已禁用（插件配置 → RSS / 新闻聚合 → 启用插件）' })
     return true
   }
-  const guard = (req: ReqLike, res: ResLike, method: string): boolean => {
-    const rejection = admitRoute(ctx, req)
+  const guard = (req: ReqLike, res: ResLike, method: string, peer?: RoutePeer): boolean => {
+    const rejection = admitRoute(ctx, req, peer)
     if (rejection !== undefined) {
       writeJson(res, rejection.status, { error: rejection.error })
       return false
@@ -1509,8 +1509,8 @@ function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-rss/digest',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         if (disabledGuard(res)) return
         writeJson(res, 200, { ok: true, ...digestPayload() })
       },
@@ -1518,8 +1518,8 @@ function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-rss/refresh',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         if (disabledGuard(res)) return
         try {
           const digest = await generateDigest(config, runtime)
@@ -1533,13 +1533,13 @@ function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-rss/config',
-      handler: async (req, res) => {
+      handler: async (req, res, peer) => {
         if (req.method === 'GET') {
-          if (!guard(req, res, 'GET')) return
+          if (!guard(req, res, 'GET', peer)) return
           writeJson(res, 200, { ok: true, config: readRssStore(config), builtins: BUILTIN_CHANNELS, file: rssConfigPath() })
           return
         }
-        if (!guard(req, res, 'POST')) return
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -1594,8 +1594,8 @@ function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-rss/sources',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         if (disabledGuard(res)) return
         writeJson(res, 200, { ok: true, sources: normalizeSources(config), digestDir: digestDir(config) })
       },
@@ -1603,8 +1603,8 @@ function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-rss/catalog',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         if (disabledGuard(res)) return
         const includeCatalog = config?.includeCatalog !== false
         if (!includeCatalog) {

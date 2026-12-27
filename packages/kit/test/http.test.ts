@@ -328,4 +328,56 @@ describe('admitRoute（本机回环 ∪ 非本机宿主鉴权，ROADMAP 第 13 �
     expect(admitRoute(ctx as unknown as Context, withCookie)).toBeUndefined()
     expect(admitRoute(ctx as unknown as Context, proxied())).toEqual({ status: 401, error: 'unauthorized' })
   })
+
+  it('非本机 + WebServer 传入的 peer：只放行 owner，受限身份 / 缺 principal 一律 403', () => {
+    const { ctx, calls } = makeCtx({ connection: { requestRejection: () => 401 } })
+    expect(admitRoute(ctx, proxied(), { principal: { kind: 'owner' } })).toBeUndefined()
+    expect(admitRoute(ctx, proxied(), { principal: { kind: 'remote-access' } })).toEqual({ status: 403, error: 'forbidden' })
+    expect(admitRoute(ctx, proxied(), {})).toEqual({ status: 403, error: 'forbidden' })
+    expect(admitRoute(ctx, proxied(), { principal: {} })).toEqual({ status: 403, error: 'forbidden' })
+    // peer 已经给出时完全不读宿主服务（宿主自己就是靠第三参把准入结果送来的）
+    expect(calls).toEqual([])
+  })
+
+  it('非本机 + 宿主 admit：owner 放行，rejection 401 / 403 / 503 原样映射', () => {
+    const seen: ReqLike[] = []
+    const owner = makeCtx({ connection: { admit: (req: ReqLike) => (seen.push(req), { peer: { principal: { kind: 'owner' } } }) } })
+    const request = { ...proxied(), headers: { ...proxied().headers, cookie: 'dsh-auth=ok' } }
+    expect(admitRoute(owner.ctx, request)).toBeUndefined()
+    // 请求对象原样转交（宿主自己读 headers 判 Host/Origin/凭据）
+    expect(seen.at(-1)).toBe(request)
+
+    for (const [status, error] of [[401, 'unauthorized'], [403, 'forbidden'], [503, 'unavailable']] as const) {
+      const rejected = makeCtx({ connection: { admit: () => ({ rejection: status }) } })
+      expect(admitRoute(rejected.ctx, proxied())).toEqual({ status, error })
+    }
+  })
+
+  it('非本机 + 宿主 admit 返回非 owner peer / 异形结果 / 抛错：保守拒绝 403', () => {
+    for (const services of [
+      { connection: { admit: () => ({ peer: { principal: { kind: 'remote-access' } } }) } },
+      { connection: { admit: () => ({}) } },
+      { connection: { admit: () => { throw new Error('authenticator exploded') } } },
+    ]) {
+      const { ctx } = makeCtx(services)
+      expect(admitRoute(ctx, proxied())).toEqual({ status: 403, error: 'forbidden' })
+    }
+  })
+
+  it('admit 与 requestRejection 同时存在时优先 admit（rc.1 已移除 requestRejection）', () => {
+    const { ctx } = makeCtx({
+      connection: {
+        admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+        requestRejection: () => 401,
+      },
+    })
+    expect(admitRoute(ctx, proxied())).toBeUndefined()
+  })
+
+  it('宿主不递 peer（老 WebRoute / 匿名策略）+ 没有 requestRejection：仍可走 admit，没有才回落 403', () => {
+    const onlyAdmit = makeCtx({ connection: { admit: () => ({ rejection: 401 }) } })
+    expect(admitRoute(onlyAdmit.ctx, proxied())).toEqual({ status: 401, error: 'unauthorized' })
+    const none = makeCtx({ connection: {} })
+    expect(admitRoute(none.ctx, proxied())).toEqual({ status: 403, error: 'forbidden: loopback-only' })
+  })
 })

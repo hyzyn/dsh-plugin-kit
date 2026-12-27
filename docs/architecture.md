@@ -142,7 +142,8 @@
   └─ fetch('/api/dsh-<id>/…')          ← 相对路径，桌面版与浏览器都成立
        └─ 宿主插件路由
             ├─ kit.admitRoute()        ← 准入门：本机回环围栏；非本机交给宿主
-            │                             connection.requestRejection（见下表）
+            │                             已准入的 owner Peer（WebServer handler 第三参；
+            │                             未传时查 connection.admit，旧宿主回退 requestRejection，见下表）
             ├─ kit.readJsonBody()       ← POST body 围栏（畸形/超限 → undefined → 400）
             └─ 业务：子进程 / SSH / 文件 / 宿主服务
 ```
@@ -153,16 +154,17 @@
    `Sec-Fetch-Site`），且来源检查必须排在 DNS 等异步分支**之前**。围栏实现只有一份
    （`@hyzyn/dsh-kit`），**分两档**：同步档 `isLoopbackRequest`（历史口径，语义未动）与
    加固档 `isLoopbackRequestStrict` + `hasSameOriginProof`（127/8 全段、别名 DNS 确认、
-   桌面壳 Cookie 例外）；数据路由另可叠一层**准入** `admitRoute`（本机回环 ∪ 宿主鉴权，
-   见下表第二行）。**哪些包在哪一档**是安全假设的一部分，别按「顺手升级」改：
+   桌面壳 Cookie 例外）；数据路由另可叠一层**准入** `admitRoute`（本机回环 ∪ 宿主已准入的
+   **owner** Peer，见下表第二行）。**哪些包在哪一档**是安全假设的一部分，别按「顺手升级」改：
 
    | 包 | 闸门 | 变更端点的同源证明 |
    |---|---|---|
    | `docker` · `tty` · `dsh-mcp` · `loglens` | `isLoopbackRequestStrict`（原子 `docker` 那份上提到 kit） | 有（按**动作**判定，不是按方法）——`docker` / `tty` 两处 `/config` **整体豁免**（它是禁用后唯一的恢复入口）；`loglens` **按动作部分豁免**：`enabled` 免、`targets` 的增删改要同源证明；`dsh-mcp` 没有 `/config` 路由（配置走 `POST /api/dsh-mcp/servers/save`），**无豁免**；另有 `POST /api/dsh-mcp/restart`（重启某行 mcp-client 实例），同样**无豁免** |
-   | `search` · `codegraph` · `env` · `profile` · `prompt` · `rss` | `kit.admitRoute(ctx, req)`：同步档 `isLoopbackRequest` **∪** 宿主 `connection.requestRejection`（非本机请求） | 无 |
+   | `search` · `codegraph` · `env` · `profile` · `prompt` · `rss` | `kit.admitRoute(ctx, req, peer)`：同步档 `isLoopbackRequest` **∪** 宿主已准入的 **owner** Peer（WebServer handler 第三参；未传时查 `connection.admit`，旧宿主回退 `connection.requestRejection`）；非 owner 身份 403 | 无 |
    | `kit-settings` | 没有 HTTP 数据路由（只有设置卡片） | — |
 
-   > **口径标注（2026-11-13 补）**：`search` · `codegraph` · `env` · `profile` · `prompt` ·
+   > **口径标注（2026-11-13 补；宿主接口在 2026-12-27 有变，见紧随其后的补注）**：
+   > `search` · `codegraph` · `env` · `profile` · `prompt` ·
    > `rss` 六个包的数据路由改成**回环围栏 ∪ 宿主鉴权**，实现收敛到 kit 的 `admitRoute`（一份，
    > 六个包里的本地 `isLoopbackRequest` 副本一并删掉）。本机回环**维持同步档不动**——本机任意
    > 进程本来就能读这些结果，收紧它是全仓信任模型的活（[ROADMAP.md](../ROADMAP.md) 第 5 项），
@@ -173,20 +175,35 @@
    > 表里因此把这六个包单列一行，同步档不再有包**只**走它（`kit-settings` 无路由）——同步档
    > 仍作为 `admitRoute` 的兜底分支与 kit 的公共导出保留。
 
+   > **口径标注（2026-12-27 补，DSH 0.4.0-rc.1 适配）**：`connection.requestRejection` 是 2026-11-13
+   > 版准入所用的旧口（当时的最新宿主有它）；`0.3.0-rc.4` / `0.3.0-rc.5` / `0.4.0-rc.1`
+   > 实测已移除，改为 `connection.admit(request)` 返回 `{ peer }` 或 `{ rejection }`，同时 WebServer
+   > 路由 handler 的第三参就是已准入的 `Peer`（`0.4.0-rc.1` 升级指南最新条目只到 `alpha.3`，无其它
+   > API 项）。`admitRoute(ctx, req, peer?)` 随之改为：本机回环照旧同步放行；非本机若 handler 已传
+   > `peer`，只放行 `peer.principal.kind === 'owner'`，受限身份的 peer（如 remote-access 插件签发的会话）
+   > 与缺 principal 的 peer 一律 403；未传 `peer` 时调 `connection.admit`，按返回的 `rejection` 原样映射
+   > 401/403/503，返回 `peer` 再校验 owner，抛错或异形返回一律 403。更早宿主仍保留
+   > `requestRejection` 回退分支；既无服务又两个口都没有才落回 loopback-only 403——上面「旧宿主没有
+   > 这个服务」那段只对更早的档位成立。六个数据包的 handler 把第三参 `peer` 原样传给 `admitRoute`；
+   > 对应 kit 版本 `0.8.4`。
+   >
+
    > **部署后果（2026-11-14 补）**：上表按**闸门形式**分类，读者最容易问的却是「反代 /
    > 另一台机器上这个面板能不能用」，两者不是同一件事，所以单列这一条：
    >
-   > - **`admitRoute` 的六个包**：非本机请求只要**已登录宿主会话**且 Host 在 `--trusted-host`
-   >   名单里就能用（与宿主 `/api` 同口径）；未登录 **401**、Host 不被信任 **403**。
+   > - **`admitRoute` 的六个包**：非本机请求须同时满足 Host 在 `--trusted-host` 名单里、
+   >   通过 Host/Origin 围栏，且身份是 **owner**（宿主已登录会话；remote-access 签发的受限身份不算）。
+   >   未登录 **401**、Host 不被信任 **403**、受限身份 **403**、宿主暂不可用 **503**（按宿主返回值原样映射）。
    > - **加固档四包**（`docker` · `tty` · `dsh-mcp` · `loglens`）：非本机**一律 403**，是
    >   [ROADMAP § 5.4](../ROADMAP.md) 三条路里选定的 **③「维持回环专属」**——它们暴露的是变更与执行面，
    >   让远程会话拿到等于扩大暴露面。远程使用走 SSH 隧道（`ssh -L 3080:127.0.0.1:3080 <host>`）。
    > - 两侧的**本机访问**（`127.0.0.1` / `::1` / `localhost`）都放行且不要会话：真机脚本与裸
    >   `curl` 依赖这一点，它也是「换回 127.0.0.1 就好了」这句经验背后的机制。
    >
-   > `admitRoute` 的「旧宿主回退」分支同样只对**残缺宿主**成立，不是「旧版本才没有」：
-   > `connection.requestRejection` 在本仓支持的全部 15 个 DSH 档位（最早 `0.1.7-rc.2`）里都存在，
-   > 所以正常升级路径上不会掉进那个 403（实测见 ROADMAP § 已完成第 13 项）。
+   > （2026-12-27 再补）`admitRoute` 的「旧宿主回退」分支只覆盖更早的档位：`0.3.0-rc.4` / `rc.5`
+   > 与 `0.4.0-rc.1` 已改用 `admit` + 已准入 `peer`，由 kit 的新分支覆盖；只有既无 `admit` 也无
+   > `requestRejection` 的**残缺宿主**才回落 loopback-only 403。所以正常升级路径上不会掉进那个 403
+   > （2026-11-13 的旧口径实测见 ROADMAP § 已完成第 13 项；0.4.0-rc.1 实测见 ROADMAP 第 25 档）。
 
    > **口径标注（2026-10-11 加 `loglens` 时补）**：按 [conventions § 文档分档](./conventions.md#文档分档)
    > 纪律 3，旧数只加标注、不擅自改。上一段的「9 个插件」与上表「其余 7 个」**本来就不同源**：

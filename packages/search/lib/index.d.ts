@@ -22,10 +22,34 @@ interface SessionHit {
     id: string;
     snippet: string;
     time: number;
+    seq?: number | null;
+    field?: 'prompt' | 'response';
+    highlights?: Array<{
+        start: number;
+        end: number;
+    }>;
+}
+interface SurfaceMessage {
+    source?: {
+        kind?: string;
+    };
+    content?: Array<{
+        type: string;
+        text?: string;
+    }>;
+}
+interface SurfaceEvent {
+    type: string;
+    seq: number;
+    time: number;
+    data: SurfaceMessage & {
+        message?: SurfaceMessage;
+    };
 }
 export interface SessionQueryLike {
     searchSessions?(request: {
         query: string;
+        sessionFilters?: unknown[];
         eventFilters?: unknown[];
         limit?: number;
     }, exec?: {
@@ -36,22 +60,21 @@ export interface SessionQueryLike {
                 id?: string;
             };
             bestMatch?: {
+                seq?: number;
                 snippet?: string;
                 time?: number;
             };
         }>;
+        nextCursor?: string;
     }>;
     listSessions?(signal?: AbortSignal): Promise<Array<{
         header: {
             id: string;
         };
     }>>;
-    filterEvents?(sessionId: string, filters: unknown[]): Promise<Array<{
-        text: string;
-        time: number;
-        type?: string;
-        surface?: string;
-    }>>;
+    readSurface?(sessionId: string): Promise<{
+        events: SurfaceEvent[];
+    }>;
 }
 /**
  * 生成本地扫描的文本过滤器，语义与宿主 compileSessionTextFilter 对齐：
@@ -74,10 +97,7 @@ export declare function isSubagentHeader(header: unknown): boolean;
  * 有时间记录之间用原索引做稳定 tie-break。
  */
 export declare function sortRecordsByTimeDesc<T>(records: T[]): T[];
-/**
- * 回退扫描（宿主 FTS 不可用时逐会话扫描原始事件）：
- * 会话按最近优先截断到 maxScanSessions；命中结果按时间倒序返回。
- */
+/** 直接扫描入口只读当前面，没有结构化事件的旧服务不降级到扁平文本。 */
 export declare function searchSessionsByScan(sessionQuery: SessionQueryLike, query: string, limit: number, signal?: AbortSignal, maxScanSessions?: number): Promise<{
     hits: SessionHit[];
     truncated: boolean;

@@ -1,4 +1,4 @@
-import type { PromptSectionApi } from '@hyzyn/dsh-kit';
+import type { PromptSectionApi, RoutePeer } from '@hyzyn/dsh-kit';
 import type { Context } from '@deepseek-ai/cordis';
 export declare const name = "prompt-manager";
 export declare const inject: string[];
@@ -136,7 +136,7 @@ interface ResLike {
     writeHead(status: number, headers?: Record<string, string>): void;
     end(body?: string): void;
 }
-type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike) => Promise<void>;
+type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike, peer?: RoutePeer) => Promise<void>;
 /** 导出仅为测试：生产路径只有 apply 里这一处调用。 */
 export declare function makeRoutes(ctx: Context, onChanged: () => void): Array<{
     kind: 'exact';

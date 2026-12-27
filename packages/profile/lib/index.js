@@ -309,8 +309,8 @@ async function readJsonBody(req) {
     }
 }
 function makeRoutes(ctx) {
-    const guard = (req, res, method) => {
-        const rejection = admitRoute(ctx, req);
+    const guard = (req, res, method, peer) => {
+        const rejection = admitRoute(ctx, req, peer);
         if (rejection !== undefined) {
             writeJson(res, rejection.status, { error: rejection.error });
             return false;
@@ -325,8 +325,8 @@ function makeRoutes(ctx) {
         {
             kind: 'exact',
             path: '/api/dsh-profile/list',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 writeJson(res, 200, {
                     ok: true,
@@ -339,8 +339,8 @@ function makeRoutes(ctx) {
         {
             kind: 'exact',
             path: '/api/dsh-profile/create',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -373,8 +373,8 @@ function makeRoutes(ctx) {
         {
             kind: 'exact',
             path: '/api/dsh-profile/duplicate',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -428,8 +428,8 @@ function makeRoutes(ctx) {
         {
             kind: 'exact',
             path: '/api/dsh-profile/rename',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -459,8 +459,8 @@ function makeRoutes(ctx) {
         {
             kind: 'exact',
             path: '/api/dsh-profile/port',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -494,8 +494,8 @@ function makeRoutes(ctx) {
         {
             kind: 'exact',
             path: '/api/dsh-profile/delete',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {

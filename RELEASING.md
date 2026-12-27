@@ -229,19 +229,23 @@ CI 另有两道兜底（`--no-verify`、别的机器、别的工具提交都能�
    **这条规矩的另一半同样成立：`packages/kit` 的 `src` / `lib` 只要有改动，就必须 bump kit
    ——即使没有任何消费者需要改代码。** 理由见下面第 6 条：npm 上一个版本号只能对应一份内容，
    而发布流按版本号跳过；kit 内容变了却没 bump，消费者钉到的就还是旧内容。
-5. 可安装插件必须用 `peerDependencies` 声明 DSH 兼容范围。DSH 0.1.7-rc.1 起
-   **安装前与启动时**都强制校验，且只看 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
-   的 peer（预发布参与范围匹配）。写法统一为**逐 cohort 写全**：
-   `"@deepseek-ai/dsh": "^<cohort-1> || … || ^<cohort-N>"`（当前二十三档是
-   `^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4 || ^0.3.0-rc.5`；单 cohort 时就是 `^<cohort>`），
+5. **本仓的可安装插件**必须用 `peerDependencies` 声明 DSH 兼容范围，不写顶层 `engines.dsh`。
+   DSH 自 `0.1.7-rc.1` 起在**安装和启动时**校验兼容性。在 `0.3.0-rc.5`、`0.4.0-alpha.2` 和 `0.4.0-rc.1` 中，
+   包清单若有顶层 `engines.dsh`，就只按它判定；否则，宿主版本必须满足 `peerDependencies` 中
+   **每一项** `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-*` 的要求。预发布版本参与范围匹配。
+   本仓对每个 DSH peer **逐 cohort 写全**：
+   `"@deepseek-ai/dsh": "^<cohort-1> || … || ^<cohort-N>"`（当前二十五档是
+   `^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4 || ^0.3.0-rc.5 || ^0.4.0-alpha.2 || ^0.4.0-rc.1`；单 cohort 时就是 `^<cohort>`），
    并在 `peerDependenciesMeta` 里标 `optional`——只压 pnpm 的 unmet-peer 噪音，
    DSH 判定器不看它，照旧强制。
    被判定不兼容的插件安装时抛 `incompatible-version`、启动时整行 `disabled`
    （bundle 则整包被 skip）；豁免要写进 profile 自己的 `compatibility.json`
    （`dsh plugin allow-version`）。
-   同时保留 `dsh.engines.dsh: ">=<最低档 cohort>"`（市场解析器唯一支持的 `>=X.Y.Z[-预发布]`
-   形式，写 `||` 会被判「无法验证」）作为**展示**位：rc.1 宿主不读它，但插件市场 /
-   社区条目仍按它展示兼容性——它必须与 peer 覆盖的最低档一致，脚本会拦。
+   本仓保留嵌套的 `dsh.engines.dsh: ">=<最低档 cohort>"` 用于**展示**，不参与上述宿主判定。
+   `scripts/check-dsh-peers.mjs` 校验其下限与 peer 覆盖的最低档一致。
+   这两版的**官方插件市场**按索引中对应版本的 `engines.dsh`（`versions[].engines.dsh`）判定兼容性，
+   不回查包的 peer。索引接受有效的 SemVer 范围，包括用 `||` 连接的多段范围，不接受 `workspace:`。
+   社区条目的展示格式以各自的解析器为准。
    cohort 增删时同步改**全部**包与 `scripts/check-dsh-peers.mjs` 里的 `DSH_COHORTS`
    （列表，旧 → 新；新插件从 `templates/hello` 复制，模板也要跟着改）。**每加一档都必须
    实测过**：用该 cohort 的 `app-boot` 判定器逐包核对，并至少跑一遍真宿主加载

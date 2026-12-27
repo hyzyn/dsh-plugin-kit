@@ -1168,8 +1168,8 @@ runtime = {}) {
         writeJson(res, 403, { error: '插件已禁用（插件配置 → RSS / 新闻聚合 → 启用插件）' });
         return true;
     };
-    const guard = (req, res, method) => {
-        const rejection = admitRoute(ctx, req);
+    const guard = (req, res, method, peer) => {
+        const rejection = admitRoute(ctx, req, peer);
         if (rejection !== undefined) {
             writeJson(res, rejection.status, { error: rejection.error });
             return false;
@@ -1203,8 +1203,8 @@ runtime = {}) {
         {
             kind: 'exact',
             path: '/api/dsh-rss/digest',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 if (disabledGuard(res))
                     return;
@@ -1214,8 +1214,8 @@ runtime = {}) {
         {
             kind: 'exact',
             path: '/api/dsh-rss/refresh',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'POST'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'POST', peer))
                     return;
                 if (disabledGuard(res))
                     return;
@@ -1232,14 +1232,14 @@ runtime = {}) {
         {
             kind: 'exact',
             path: '/api/dsh-rss/config',
-            handler: async (req, res) => {
+            handler: async (req, res, peer) => {
                 if (req.method === 'GET') {
-                    if (!guard(req, res, 'GET'))
+                    if (!guard(req, res, 'GET', peer))
                         return;
                     writeJson(res, 200, { ok: true, config: readRssStore(config), builtins: BUILTIN_CHANNELS, file: rssConfigPath() });
                     return;
                 }
-                if (!guard(req, res, 'POST'))
+                if (!guard(req, res, 'POST', peer))
                     return;
                 const body = await readJsonBody(req);
                 if (body === undefined) {
@@ -1295,8 +1295,8 @@ runtime = {}) {
         {
             kind: 'exact',
             path: '/api/dsh-rss/sources',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 if (disabledGuard(res))
                     return;
@@ -1306,8 +1306,8 @@ runtime = {}) {
         {
             kind: 'exact',
             path: '/api/dsh-rss/catalog',
-            handler: async (req, res) => {
-                if (!guard(req, res, 'GET'))
+            handler: async (req, res, peer) => {
+                if (!guard(req, res, 'GET', peer))
                     return;
                 if (disabledGuard(res))
                     return;

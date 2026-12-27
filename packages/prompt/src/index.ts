@@ -17,7 +17,7 @@ import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSyn
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { admitRoute, dshHome, readManagedBlock, registerLiteralSection, spliceManagedBlock } from '@hyzyn/dsh-kit'
-import type { PromptSectionApi } from '@hyzyn/dsh-kit'
+import type { PromptSectionApi, RoutePeer } from '@hyzyn/dsh-kit'
 import type { Context } from '@deepseek-ai/cordis'
 import yaml from 'js-yaml'
 
@@ -574,7 +574,7 @@ async function readJsonBody(req: ReqLike & AsyncIterable<Uint8Array>): Promise<R
   }
 }
 
-type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike) => Promise<void>
+type RouteHandler = (req: ReqLike & AsyncIterable<Uint8Array>, res: ResLike, peer?: RoutePeer) => Promise<void>
 
 
 /** 导出仅为测试：生产路径只有 apply 里这一处调用。 */
@@ -582,8 +582,8 @@ export function makeRoutes(
   ctx: Context,
   onChanged: () => void,
 ): Array<{ kind: 'exact'; path: string; handler: RouteHandler }> {
-  const guard = (req: ReqLike, res: ResLike, method: string): boolean => {
-    const rejection = admitRoute(ctx, req)
+  const guard = (req: ReqLike, res: ResLike, method: string, peer?: RoutePeer): boolean => {
+    const rejection = admitRoute(ctx, req, peer)
     if (rejection !== undefined) {
       writeJson(res, rejection.status, { error: rejection.error })
       return false
@@ -605,8 +605,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/list',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         const managed = readManagedStore()
         writeJson(res, 200, {
           ok: true,
@@ -618,8 +618,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/save',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -664,8 +664,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/activate',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -720,8 +720,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/abtest',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -778,8 +778,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/delete',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
@@ -809,8 +809,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/active',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         const managed = readManagedStore()
         const active = resolveActiveText(managed.store)
         writeJson(res, 200, { ok: true, ...active })
@@ -819,8 +819,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/export',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'GET')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'GET', peer)) return
         const managed = readManagedStore()
         const url = req.url ?? ''
         const query = new URL('http://localhost' + url).searchParams
@@ -866,8 +866,8 @@ export function makeRoutes(
     {
       kind: 'exact',
       path: '/api/dsh-prompt/import',
-      handler: async (req, res) => {
-        if (!guard(req, res, 'POST')) return
+      handler: async (req, res, peer) => {
+        if (!guard(req, res, 'POST', peer)) return
         const body = await readJsonBody(req)
         if (body === undefined) {
           writeJson(res, 400, { error: 'invalid JSON body' })
