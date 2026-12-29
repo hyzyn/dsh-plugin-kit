@@ -426,11 +426,13 @@ env/codegraph，真 `agent/created` → 真 session → 真 MCP 子进程；真�
   引起的**（HEAD 版同样失败）：隔离宿主没有 API key → `MISSING_CREDENTIAL`（比失败早 15ms）→ agent 被
   回收，connection 在 pending 中途被 dispose。塞一个占位 `DEEPSEEK_API_KEY` 后挂载即成功。
 
-### host cohort 逐档实测证据（DSH 0.1.7-rc.1 → 0.4.0-rc.1）
+### host cohort 逐档实测证据（DSH 0.1.7-rc.1 → 0.4.0-rc.2）
 
 > 从 [README § 兼容性](./README.md#兼容性dsh--codegraph-cli) 搬入（2026-10-23）：README 只留「支持哪些档 + 为什么这么声明」，
 > 逐轮实测的落点 / 门槛 / 「未跑」清单归这里。原文保留，只把「见上条」补成明确指向。
 
+  - **`0.4.0-rc.2`（第 26 档，2026-12-29，已实测）**：14 份清单 18 个 DSH peer 追加 ` || ^0.4.0-rc.2`；CI / release 的 dsh pin 与主题快照同步到 rc.2（453 token 仅 `dshVersion` / `generatedAt` 变）。升级指南最新条目仍是 `v0.4.0-alpha.3`；rc.2 与 rc.1 的实质差异只在布局 CSS 变量 / 属性与 `writeText` / `writeBytes` 的新建权限（0644 / 0600）及替换 / 移动保留权限，本仓对二者都零引用，属引用面零差异档。
+    - **回归**：官方判定器（自报 `0.4.0-rc.2`）核对本仓 14 个可安装包在 **26 档**上均无 `incompatible peer`；`live-host-smoke --dsh <rc.2 bin.js> --bootstrap --strict` **18/18 PASS**；搜索 `route-smoke` **18/18**；docker `smoke`（含 `client-smoke` **130/130**）通过。隔离 `DSH_HOME` 从 `web` 模板新建 profile，`dsh plugin --profile probe-rc2 add` 链接 11 个插件**无需任何豁免**，启动后 **11/11 加载（10 行 `mounted` + `dsh-tty` 的 `agent tools registered`）、0 行 `skipping profile bundle`、0 行 `disabling profile plugin row`**。`pnpm typecheck` / `build` / `test` / `aggregate` 全绿，`pnpm test` **252 个测试文件 / 4662 项通过**；`kit-pins:check` 为 **0.8.5 / 10 处**，`package-contents:check` 65 个入口通过。未做浏览器渲染实测；`aggregate:check` 要等这批改动提交后才与 HEAD 一致，`doc-links:check` 仅报未跟踪评审草稿 `PRE_COMMIT_REVIEW.md` 的旧绝对路径。
   - **`0.4.0-alpha.2`（第 24 档，2026-12-26）**：从 `0.3.0-rc.5` 跨到 0.4，旧 peer 不覆盖。按 `workspace-environment` 与 `session-search-service` 迁移宿主调用；插件没有实现 `workspace/follow`，也不调用已移除的 `session/search` Remote，客户端无需换协议。
     - **加载与重启**：Node 24.24.0，独立安装指定版本并让插件镜像共用该宿主运行时。全新 `DSH_HOME`、空的未索引工作目录，`dsh plugin add` 链接 11 个插件，无豁免、无跳过或禁用。写入工作区及合法用户消息，先用持久化服务回读，再去掉造数补丁重启。两轮 `/projects` 和 `/summary/list` 均将无会话的工作区主目录标为「宿主工作区」；旧索引 `openAt: never` 下，全局搜索仍命中另一目录的持久化消息并返回摘要。真实 profile 和补丁哈希未变。
     - **回归**：官方判定器检查 14 份清单 × 24 档，目标主题快照 453 项一致。`live-smoke --bootstrap --strict` 18/18、搜索路由烟测 17/17，工作区与搜索重点测试 93/93，全仓 250 个测试文件、4511 项通过、14 项跳过。覆盖旧接口、失效环境、索引未完成、归档变化、断连重试及不同挂载间的缓存隔离。未做浏览器渲染或外部 codegraph CLI 索引实测；旧档是声明及回退分支检查，不是逐版本重启。

@@ -194,9 +194,9 @@ async function verify(t, require, openAt) {
   }
 }
 
-const versions = ['0.3.0-rc.5', '0.4.0-rc.1']
+const versions = ['0.3.0-rc.5', '0.4.0-rc.2']
 const roots = process.argv.slice(2).map(dir => resolve(dir))
-assert.equal(roots.length, versions.length, '用法：node verify-session-engines.mjs <rc.5 DSH 目录> <rc.1 DSH 目录>')
+assert.equal(roots.length, versions.length, '用法：node verify-session-engines.mjs <rc.5 DSH 目录> <rc.2 DSH 目录>')
 const cwd = process.cwd()
 for (const key of Object.keys(process.env)) if (key.startsWith('DSH_')) delete process.env[key]
 for (const [i, root] of roots.entries()) {

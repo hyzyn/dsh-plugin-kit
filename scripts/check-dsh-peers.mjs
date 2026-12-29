@@ -619,8 +619,14 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  *    Peer（未传时调 admit、旧宿主回退 requestRejection），search / codegraph / env / profile /
  *    prompt / rss 六个消费者透传第三参，加固档四包不变。实测与兼容边界见
  *    packages/codegraph/ROADMAP.md 的同档条目。
+ *  - 0.4.0-rc.2（第 26 档，2026-12-29）：14 份清单 18 个 DSH peer 追加 ` || ^0.4.0-rc.2`，
+ *    本列表加 `0.4.0-rc.2`，CI / release 的 pin 与主题快照同步到 rc.2（453 token 仅 dshVersion /
+ *    generatedAt 变）。rc.2 升级指南最新条目仍是 alpha.3；引用面零差异——本仓使用的 CSS
+ *    变量 / 属性（leading-clearance、windows-titlebar、sidebar-right-split 等）全部零命中，
+ *    writeText / writeBytes 的新建权限（0644 / 0600）本仓不调用宿主写文件接口，其余改动落在
+ *    本仓不 import 的包。实测与兼容边界见 packages/codegraph/ROADMAP.md 的同档条目。
  */
-const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.2', '0.4.0-rc.1']
+const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.2', '0.4.0-rc.1', '0.4.0-rc.2']
 /** 成熟下限：最低支持的 cohort，市场展示位与它一致，也是本仓历史文档里的基线。 */
 const DSH_COHORT = DSH_COHORTS[0]
 /**
