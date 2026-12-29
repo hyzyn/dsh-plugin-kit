@@ -317,7 +317,18 @@ try {
               await new Promise((r) => setTimeout(r, 900))
             }
             const names = [id, '@hyzyn/dsh-' + id]
-            const hits = [...document.querySelectorAll('button, [role=button]')].filter((el) => names.includes((el.innerText ?? '').trim()))
+            // 0.4.1-alpha.1 起插件页的已安装列表默认只显示前 10 项，其余折叠在
+            // 「展开其余 N 项」后面；找不到目标行时先点开所有折叠组再找（tty 藏在折叠里）。
+            const findHits = () => [...document.querySelectorAll('button, [role=button]')]
+              .filter((el) => names.includes((el.innerText ?? '').trim()))
+            let hits = findHits()
+            if (hits.length === 0) {
+              const expands = [...document.querySelectorAll('button, [role=button]')]
+                .filter((el) => (el.innerText ?? '').trim().startsWith('展开其余'))
+              for (const el of expands) el.click()
+              if (expands.length > 0) await new Promise((r) => setTimeout(r, 500))
+              hits = findHits()
+            }
             if (hits.length === 0) return { opened: false, by: null }
             const by = (hits[hits.length - 1].innerText ?? '').trim()
             hits[hits.length - 1].click()
@@ -456,7 +467,9 @@ try {
        */
       const searchResult = await chrome.evaluate(`(async () => {
         // 入口点下去才会出现 gs_palette —— 它不是就地搜索框（早先直接往里打字，什么都不会发生）。
+        // 0.4.1-alpha.1 的入口按钮不再带 data-dsh-global-search-entry，改以 aria-label 暴露。
         const entry = document.querySelector('[data-dsh-global-search-entry]')
+          ?? document.querySelector('button[aria-label="全局搜索"]')
         const legacyInput = [...document.querySelectorAll('input')].find((el) => (el.placeholder ?? '').includes('全局搜索') && el.offsetParent !== null)
         const trigger = entry ?? legacyInput
         if (trigger === undefined || trigger === null) return { found: false, stage: 'trigger' }
@@ -486,10 +499,12 @@ try {
       await chrome.evaluate("window.__dshUi.clickExact('关闭') ?? document.body.click()")
       await new Promise((resolve) => setTimeout(resolve, 600))
       const terminalOpened = await chrome.evaluate(`(() => {
-        const hits = [...document.querySelectorAll('*')].filter((el) => (el.innerText ?? '').trim() === '终端')
+        // 0.4.1-alpha.1 起插件页的「内置 → 终端」也是同名可点元素；按文案取最后一个会点到
+        // 内置插件行（进的是插件详情页，不是终端面板）。侧边栏入口永远在最左侧，按 left 取最左。
+        const hits = [...document.querySelectorAll('button, [role=button]')]
+          .filter((el) => (el.innerText ?? '').trim() === '终端' && el.offsetParent !== null)
         if (hits.length === 0) return false
-        // 侧边栏项是 div[role=button]（不是 <button>），closest 必须认 role
-        const row = hits[hits.length - 1].closest('button, [role=button], li, [class*=nav]') ?? hits[hits.length - 1]
+        const row = hits.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0]
         row.click()
         return true
       })()`)

@@ -1,6 +1,6 @@
 {
   "name": "@hyzyn/dsh-all",
-  "version": "0.1.102",
+  "version": "0.1.103",
   "description": "dsh-plugin-kit 聚合安装包：一条 bundle patch 挂载仓库内全部插件（cordis.patch.yml 与 dependencies 由 scripts/aggregate.mjs 自动生成，勿手改）。",
   "keywords": [
     "dsh",
@@ -41,17 +41,17 @@
     }
   },
   "dependencies": {
-    "@hyzyn/dsh-codegraph": "0.8.7",
-    "@hyzyn/dsh-docker": "0.18.7",
-    "@hyzyn/dsh-env": "0.3.27",
-    "@hyzyn/dsh-kit-settings": "0.2.18",
-    "@hyzyn/dsh-loglens": "0.1.18",
-    "@hyzyn/dsh-mcp": "0.3.23",
-    "@hyzyn/dsh-profile": "0.2.25",
-    "@hyzyn/dsh-prompt": "0.2.25",
-    "@hyzyn/dsh-rss": "0.6.7",
-    "@hyzyn/dsh-search": "0.6.7",
-    "@hyzyn/dsh-tty": "0.42.8"
+    "@hyzyn/dsh-codegraph": "0.8.8",
+    "@hyzyn/dsh-docker": "0.18.8",
+    "@hyzyn/dsh-env": "0.3.28",
+    "@hyzyn/dsh-kit-settings": "0.2.19",
+    "@hyzyn/dsh-loglens": "0.1.19",
+    "@hyzyn/dsh-mcp": "0.3.24",
+    "@hyzyn/dsh-profile": "0.2.26",
+    "@hyzyn/dsh-prompt": "0.2.26",
+    "@hyzyn/dsh-rss": "0.6.8",
+    "@hyzyn/dsh-search": "0.6.8",
+    "@hyzyn/dsh-tty": "0.42.9"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",
@@ -80,7 +80,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4 || ^0.3.0-rc.5 || ^0.4.0-alpha.2 || ^0.4.0-rc.1 || ^0.4.0-rc.2"
+    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.0-rc.2 || ^0.2.1-alpha.1 || ^0.2.1-alpha.2 || ^0.2.1-alpha.5 || ^0.2.1-rc.1 || ^0.2.1-rc.2 || ^0.2.1-rc.3 || ^0.2.1-rc.4 || ^0.2.1-rc.5 || ^0.2.2-alpha.3 || ^0.2.2-rc.1 || ^0.2.2-rc.2 || ^0.2.2-rc.3 || ^0.2.2-rc.4 || ^0.2.2-rc.5 || ^0.3.0-alpha.1 || ^0.3.0-rc.1 || ^0.3.0-rc.2 || ^0.3.0-rc.3 || ^0.3.0-rc.4 || ^0.3.0-rc.5 || ^0.4.0-alpha.2 || ^0.4.0-rc.1 || ^0.4.0-rc.2 || ^0.4.1-alpha.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

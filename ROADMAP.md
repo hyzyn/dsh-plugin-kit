@@ -423,7 +423,7 @@ docker 与 tty 两个消费包的调用点与测试要同步；kit 版本一动�
 必须 `admitRoute(ctx, req, peer)`（两参旧形状判违规），加固档四包仍不许出现任何 `admitRoute(`。
 详见 [architecture.md § 7](./docs/architecture.md#7-一条请求经过什么)、
 [packages/kit/README.md](./packages/kit/README.md) 与
-[packages/codegraph/ROADMAP.md 第 25 档](./packages/codegraph/ROADMAP.md#host-cohort-逐档实测证据dsh-017-rc1--040-rc2)。
+[packages/codegraph/ROADMAP.md host cohort 逐档实测证据](./packages/codegraph/ROADMAP.md#host-cohort-逐档实测证据dsh-017-rc1--041-alpha1)。
 
 ## 已完成（落点 + 门槛）
 
@@ -974,7 +974,7 @@ build / i18n（11/11 客户端半体）/ doc-links（644 条）/ 公网 IP 闸�
   钉子同步，`pnpm kit-pins:check` 通过。
 - 文档：`docs/architecture.md § 7`（流程图、部署后果、2026-12-27 标注）、`packages/kit/README.md`、
   `env` / `profile` / `prompt` / `search` 中英 README 的准入段、`packages/search/src/index.ts` 头注释。
-更细的实测见 [packages/codegraph/ROADMAP.md 第 25 档](./packages/codegraph/ROADMAP.md#host-cohort-逐档实测证据dsh-017-rc1--040-rc2)。
+更细的实测见 [packages/codegraph/ROADMAP.md host cohort 逐档实测证据](./packages/codegraph/ROADMAP.md#host-cohort-逐档实测证据dsh-017-rc1--041-alpha1)。
 
 ### 2026-10-25：MCP 工具面按需加载（`agentToolLoading`）
 

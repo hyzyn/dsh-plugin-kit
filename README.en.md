@@ -93,13 +93,14 @@ direction and how they cooperate: [docs/architecture.md](docs/architecture.md) (
 
 ### System requirements
 
-- DeepSeek-Harness installed and `dsh web` starts normally. **Twenty-six DSH cohorts are currently
+- DeepSeek-Harness installed and `dsh web` starts normally. **Twenty-seven DSH cohorts are currently
   supported: `0.1.7-rc.2`, `0.2.0-rc.1`, `0.2.0-rc.2`, `0.2.1-alpha.1`, `0.2.1-alpha.2`,
   `0.2.1-alpha.5`, `0.2.1-rc.1`, `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.1-rc.4`, `0.2.1-rc.5`,
   `0.2.2-alpha.3`, `0.2.2-rc.1`, `0.2.2-rc.2`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`,
-  `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-alpha.2`, `0.4.0-rc.1` and `0.4.0-rc.2`**.
+  `0.3.0-alpha.1`, `0.3.0-rc.1`, `0.3.0-rc.2`, `0.3.0-rc.3`, `0.3.0-rc.4`, `0.3.0-rc.5`, `0.4.0-alpha.2`, `0.4.0-rc.1`, `0.4.0-rc.2` and `0.4.1-alpha.1`**.
   `0.4.0-rc.1` is an explicit declaration within the 0.4.0 line: the latest upgrade-guide entry is still `v0.4.0-alpha.3` (LLM map declarations, unused here), the theme-token table stays at 453, and the official evaluator admits all 25 tiers; Codegraph reads the main directory of each workspace’s default environment and global search prefers the standalone session index (since `0.4.0-alpha.2`), while older hosts keep their previous interfaces.
   `0.4.0-rc.2` is likewise an explicit zero-difference declaration within the 0.4.0 line: the latest upgrade-guide entry is still `v0.4.0-alpha.3`, the theme-token table stays at 453, and the official evaluator admits all 26 tiers; the host interfaces this repo references are unchanged (the new layout CSS variables and host text-write permission changes lie outside the reference surface), while older hosts keep their previous interfaces.
+  `0.4.1-alpha.1` is the first explicit declaration in the 0.4.1 line: the upgrade guide adds 17 entries covering listener `false` semantics, fiber liveness / error classes, file-write options and several host service interfaces; the reference surface here has zero differences, the official evaluator admits all 27 tiers, the theme-token table moves 453 → 455 (adding `--dsw-alias-markdown-quote-bar` and `--dsw-corner-radius-scale`), and older hosts keep their previous interfaces.
   `0.1.6-alpha.2` and earlier are no longer supported (among previous releases, **`0.3.0-alpha.1` is a real cohort switch** —
   the `0.3.0` line **deletes** `ctx.tools.schemas()` outright in favour of `getAll()`, and this
   repo's four consumers now fall back across both names (otherwise read-only tool trimming, MCP

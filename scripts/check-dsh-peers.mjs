@@ -625,8 +625,16 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
  *    变量 / 属性（leading-clearance、windows-titlebar、sidebar-right-split 等）全部零命中，
  *    writeText / writeBytes 的新建权限（0644 / 0600）本仓不调用宿主写文件接口，其余改动落在
  *    本仓不 import 的包。实测与兼容边界见 packages/codegraph/ROADMAP.md 的同档条目。
+ *  - 0.4.1-alpha.1（第 27 档，2026-12-29）：14 份清单 18 个 DSH peer 追加 ` || ^0.4.1-alpha.1`，
+ *    本列表加 `0.4.1-alpha.1`，CI / release 的 pin 与主题快照同步到 alpha.1（主题令牌 453 → 455，
+ *    新增 `--dsw-alias-markdown-quote-bar` 与 `--dsw-corner-radius-scale`）。升级指南新增 17 条，
+ *    涉及 Cordis 监听器返回 false 的 bail 语义、fiber 存活 / 错误类（CordisError → FiberError）、
+ *    writeText / writeBytes 必填 FsWriteOptions 与若干宿主服务接口；本仓引用面零差异（真正注册在
+ *    ctx 上的监听器只有 session/event、tools/pre-execute 与 loader/volatile-update，均无 false 语义的
+ *    有效返回，插件配置写入走自有 node:fs 原子写）。实测与兼容边界见
+ *    packages/codegraph/ROADMAP.md 的同档条目。
  */
-const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.2', '0.4.0-rc.1', '0.4.0-rc.2']
+const DSH_COHORTS = ['0.1.7-rc.2', '0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.5', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.2-alpha.3', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.2', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.1-alpha.1']
 /** 成熟下限：最低支持的 cohort，市场展示位与它一致，也是本仓历史文档里的基线。 */
 const DSH_COHORT = DSH_COHORTS[0]
 /**
