@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,9 +39,9 @@ import { adoptionText } from '../client-src/pure.js'
  * `turn` / `step`）在 `event.data` 下（见 `dsh-session` 的 `SessionEvent` 类型；
  * 同一订阅面的 `dsh-acp` 也按这个层级读：`event.data.turn`）。
  */
-function toolCallEvent(name: unknown): Record<string, unknown> {
+function toolCallEvent(name: unknown, type = 'tool/call'): Record<string, unknown> {
   return {
-    type: 'tool/call',
+    type,
     seq: 0,
     time: 0,
     data: { turn: 1, step: 1, callId: 'call-1', name, arguments: '{}' },
@@ -72,11 +72,18 @@ afterAll(() => {
 })
 
 describe('P1 采纳率：工具归类', () => {
-  it('codegraph 工具：MCP 命名空间命中', () => {
+  it('codegraph 工具：MCP 命名空间与按需原生工具都命中', () => {
     expect(bucketToolCall('mcp__codegraph__codegraph_explore')).toBe('codegraph')
     // serverName 带后缀也算（未来多实例命名成 codegraph-2 之类的形状）
     expect(bucketToolCall('mcp__codegraph_2__codegraph_explore')).toBe('codegraph')
     expect(bucketToolCall('MCP__CODEGRAPH__codegraph_explore')).toBe('codegraph')
+    expect(bucketToolCall('mcp__codegraph-2__explore')).toBe('codegraph')
+    expect(bucketToolCall('codegraph_explore')).toBe('codegraph')
+    expect(bucketToolCall('codegraph_search')).toBe('codegraph')
+    expect(bucketToolCall('CODEGRAPH_EXPLORE')).toBe('codegraph')
+    for (const name of ['codegraph', 'codegraph_', 'mcp__codegraph__', 'mcp__codegraph_2', 'mcp__other__codegraph_explore']) {
+      expect(bucketToolCall(name), name).toBe('other')
+    }
   })
 
   it('文件探索类：各种命名习惯都收进分母', () => {
@@ -330,18 +337,17 @@ describe('P1 采纳率：session/event 接线', () => {
     }
   }
 
-  it('只数 tool/call：其它事件类型与畸形事件一律忽略', async () => {
+  it('只数 tool/call 与 tool/ptc-dispatch：其它事件类型与畸形事件一律忽略', async () => {
     const harness = mountWithEvents()
     try {
-      // 全是「不该计数」的形状：结果事件、缺 name 的调用（信封与顶层两种形状都要拦）、
-      // null / 字符串 / 缺事件对象
       harness.dispatchEvent({ type: 'tool/result', name: 'grep' })
       harness.dispatchEvent({ type: 'step/end' })
-      harness.dispatchEvent({ type: 'tool/call' })
-      harness.dispatchEvent({ type: 'tool/call', name: '' })
-      harness.dispatchEvent({ type: 'tool/call', data: {} })
-      harness.dispatchEvent({ type: 'tool/call', data: { name: '' } })
-      harness.dispatchEvent({ type: 'tool/call', data: { name: 42 } })
+      for (const type of ['tool/call', 'tool/ptc-dispatch']) {
+        harness.dispatchEvent({ type })
+        harness.dispatchEvent({ type, name: '' })
+        harness.dispatchEvent({ type, data: {} })
+        for (const name of ['', '  ', 42]) harness.dispatchEvent({ type, data: { name } })
+      }
       harness.dispatchEvent(null)
       harness.dispatchEvent('nonsense')
       harness.emitRaw('session/event')
@@ -349,6 +355,23 @@ describe('P1 采纳率：session/event 接线', () => {
       const all = await harness.call('/api/dsh-codegraph/metrics')
       expect(all.status).toBe(200)
       expect(all.body?.summaries).toEqual([])
+    } finally {
+      harness.cleanup()
+    }
+  })
+
+  it('PTC 子调用按工具归类，外层 run_code 只记一次 other', async () => {
+    const harness = mountWithEvents()
+    try {
+      harness.dispatchEvent(toolCallEvent('run_code'))
+      for (const name of ['mcp__codegraph__codegraph_explore', 'codegraph_explore', 'grep', 'read']) {
+        harness.dispatchEvent(toolCallEvent(name, 'tool/ptc-dispatch'))
+      }
+      const res = await harness.call('/api/dsh-codegraph/metrics')
+      expect(res.status).toBe(200)
+      expect(res.body?.summaries).toMatchObject([
+        { codegraph: 2, discovery: 1, file: 2, other: 1, discoveryRate: 2 / 3, rate: 1 / 2 },
+      ])
     } finally {
       harness.cleanup()
     }
@@ -368,7 +391,7 @@ describe('P1 采纳率：session/event 接线', () => {
     try {
       harness.dispatchEvent(toolCallEvent('mcp__codegraph__codegraph_explore'))
       harness.dispatchEvent(toolCallEvent('grep'))
-      harness.dispatchEvent(toolCallEvent('bash'))
+      harness.dispatchEvent({ ...toolCallEvent('bash'), name: 'grep' })
 
       const envelope = await harness.call('/api/dsh-codegraph/metrics')
       const row = (envelope.body?.summaries as Array<Record<string, unknown>>)?.[0]
@@ -510,9 +533,53 @@ describe('P1 采纳率：session/event 接线', () => {
     }
   })
 
+  it('PTC 调用 MCP 或按需工具都刷新空闲计时，grep 不刷新', async () => {
+    const repo = join(isolatedHome, 'idle-repo')
+    mkdirSync(join(repo, '.codegraph'), { recursive: true })
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), '')
+    const events = {
+      mcp: toolCallEvent('mcp__codegraph__codegraph_explore', 'tool/ptc-dispatch'),
+      native: toolCallEvent('codegraph_explore', 'tool/ptc-dispatch'),
+      suffix: toolCallEvent('MCP__CODEGRAPH_2__codegraph_explore', 'tool/ptc-dispatch'),
+      direct: toolCallEvent('codegraph_explore'),
+      flat: { type: 'tool/ptc-dispatch', name: 'codegraph_explore' },
+      idle: { ...toolCallEvent('grep', 'tool/ptc-dispatch'), name: 'codegraph_explore' },
+    }
+    const ids = Object.keys(events)
+    const disposed: string[] = []
+    const ctx = new Context()
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    try {
+      ctx.provide('agents', { list: () => [] })
+      apply(ctx as never, {
+        command: process.execPath, defaultPath: repo, mcpScope: 'per-agent',
+        maxMcpProcesses: ids.length, idleRecycleMinutes: 30, summaryAi: false,
+        announceToAgent: false, usageGuidance: false,
+      })
+      await Promise.all(ids.map((id) => new Promise<void>((resolve) => {
+        const session = { id, header: { cwd: repo } }
+        const plugin = () => {
+          resolve()
+          return { dispose: () => disposed.push(id) }
+        }
+        ctx.events.emit('agent/created', { agent: { id, session, ctx: { plugin } } })
+      })))
+
+      vi.advanceTimersByTime(20 * 60_000)
+      expect(disposed).toEqual([])
+      for (const [id, event] of Object.entries(events)) ctx.events.emit('session/event', { id }, event)
+      vi.advanceTimersByTime(10 * 60_000)
+      expect(disposed).toEqual(['idle'])
+      vi.advanceTimersByTime(20 * 60_000)
+      expect(disposed.sort()).toEqual(ids.sort())
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it('订阅用真 Context 也不报错（宿主契约的形状检查）', () => {
-    // 上面用的是假 ctx；这里用真 cordis Context 跑一遍 attach，
-    // 确认 `ctx.on('session/event', …)` 的形状在真实契约下成立。
+    // 宿主未提供 agents 服务时也能订阅。
     const ctx = new Context()
     expect(() => apply(ctx as never, { command: 'codegraph', defaultPath: '/tmp', announceToAgent: false, usageGuidance: false })).not.toThrow()
   })

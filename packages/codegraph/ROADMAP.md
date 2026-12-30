@@ -233,6 +233,8 @@
 
 ### P1-b：一键诊断包 ✅
 
+> `/diagnose` 的托管行状态和脱敏摘录现读同一份补丁，见 `test/profile-layer-patch.test.ts`。
+
 **问题**：这个插件的故障几乎全是**环境性**的——PATH 里没有 CLI、`~/.codegraph` 被当成项目索引、托管行 cwd 被删、一次被强杀的 index 留下坏锁、daemon 登记的是另一个版本。这些原文散在四五个地方，而排查者最需要的恰恰是它们。
 
 **做法**：`GET /api/dsh-codegraph/diagnose`（只认 GET + 回环）返回 `{ path, report }`，`report` 是一段可直接复制的纯文本，含：版本/平台、CLI 探测实测原文、超时与 `indexForce`、目标路径的索引状态与 `.codegraph/` 条目、生效/上报/默认路径与两个开关、托管行状态、**脱敏后**的补丁区块原文、`~/.codegraph` 的 daemon 登记（pid / root / version / 存活）与日志尾 40 行、最近一次 CLI 失败。卡片工具栏加「诊断包」按钮（独立忙态），结果用 `<details>` 展开 + 「复制」（Clipboard API 不可用时如实说明并让用户手抄）。另外把 `failCli` / `failIndex` 接上「最近一次失败」的记录。
@@ -1001,6 +1003,8 @@ restrict 没有任何收敛收益；而「前缀 / 通配」的 restrict 语义�
   索引类命令全局并发 = 1。
 
 ### P1-c：采纳率仪表 ✅
+
+> 下文「只数 `tool/call`」是初版口径。现也统计 `tool/ptc-dispatch`，采纳率和空闲回收都识别 MCP 与按需原生工具，见 `test/adoption.test.ts`。
 
 **问题**：在此之前插件 `inject: []`，一个事件都不接——「提示词该收紧还是放松」「要不要做前置注入」全靠感觉。
 
