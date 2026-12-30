@@ -120,7 +120,7 @@ export interface Config {
  * 起不来」的约定一致。
  */
 export declare const Config: z;
-/** 一次 tool/call 的归类结果：codegraph / 文件探索 / 其它（不计入分母）。 */
+/** 一次工具调用的归类结果：codegraph / 文件探索 / 其它（不计入分母）。 */
 export type ToolCallBucket = 'codegraph' | 'file' | 'other';
 /**
  * 纯函数：把一次工具调用归类。

@@ -293,9 +293,8 @@ const PLUGIN_VERSION = (() => {
  * `inject: []`，一个事件都不接，于是「提示词收紧还是放松」「要不要做前置注入」
  * 全靠感觉——上游那份 benchmark 之所以敢下结论，就是因为它量过。
  *
- * 数据来源用宿主既有的 `session/event`（会话事件流，与 dsh-agent-instructions /
- * dsh-acp 等插件同一个订阅面，属于公开契约），只数 `tool/call`：
- *   - 命中 `mcp__codegraph__*` → 记 codegraph 侧；
+ * 订阅宿主 `session/event`，统计直接调用 `tool/call` 和 PTC 子调用 `tool/ptc-dispatch`：
+ *   - 命中 CODEGRAPH_TOOL → 记 codegraph 侧；
  *   - 命中文件探索类工具（grep/glob/read/find…）→ 记 file 侧，作为分母。
  *
  * 为什么只数调用、不数结果、不数 token：这个仪表是**行为采纳率**，不是性能指标。
@@ -305,7 +304,7 @@ const PLUGIN_VERSION = (() => {
  * 能直接进 vitest（仓库测试底座只收宿主半体），而不必起一个真会话来验证。
  * ------------------------------------------------------------------ */
 
-/** 一次 tool/call 的归类结果：codegraph / 文件探索 / 其它（不计入分母）。 */
+/** 一次工具调用的归类结果：codegraph / 文件探索 / 其它（不计入分母）。 */
 export type ToolCallBucket = 'codegraph' | 'file' | 'other'
 
 /**
@@ -344,8 +343,8 @@ const NON_EXPLORATORY_PATTERNS = [
   /^fetch/i,
 ]
 
-/** codegraph 工具的判定：MCP 命名空间 `mcp__<server>__<tool>`，server 为 codegraph。 */
-const CODEGRAPH_TOOL = /^mcp__codegraph(_|__)/i
+/** MCP（含 codegraph_2、codegraph-2 等多实例名）和按需档的原生工具。 */
+const CODEGRAPH_TOOL = /^(?:mcp__codegraph(?:[-_][\w-]+)?__|codegraph_)[\w-]+$/i
 
 /**
  * 纯函数：把一次工具调用归类。
@@ -542,8 +541,6 @@ const DSH_MCP_BLOCK_END_KEY = 'end dsh-mcp-config managed'
  * 那时行为的与改之前一致（不因为一个可选服务缺席就丢掉托管能力）。
  */
 const patchPath = (ctx?: unknown): string => {
-  // 默认参数刻意不用 `ctx`：这个函数在模块级也被调用（快照 / 诊断包），那些路径
-  // 拿不到 ctx，回落 home 层是唯一合理答案。
   const context = ctx as { get?(name: string): unknown } | undefined
   try {
     const profile = context?.get?.('profileContext') as { patchPath?: unknown } | undefined
@@ -760,7 +757,7 @@ function readTail(path: string, maxBytes: number): string | undefined {
 /**
  * 诊断包里摘出的补丁原文：**只摘 codegraph 相关的两个区块**，且按**键名**脱敏。
  *
- * 为什么不整份贴出来：`~/.dsh/cordis.patch.yml` 是**所有** MCP 服务器共用的文件，
+ * 为什么不整份贴出来：`cordis.patch.yml` 是**所有** MCP 服务器共用的文件，
  * 别家的行里可能有 `headers`（带 token）/ `env` 这类值。诊断包是要贴进 issue 或
  * 发给别人的，整份导出等于顺手把别人的凭据也发出去。
  *
@@ -772,7 +769,7 @@ function readTail(path: string, maxBytes: number): string | undefined {
  * 为什么保留原始行而不是 dump YAML：排查要看「有没有两个 serverName 行、标记行
  * 是否被手改过、缩进对不对」，重新 dump 会把这些痕迹洗掉。
  */
-function renderPatchExcerpt(file = patchPath()): string[] {
+function renderPatchExcerpt(file: string): string[] {
   const probe = probePath(file)
   if (!probe.exists) return ['(文件不存在)']
   let text: string
@@ -3136,6 +3133,15 @@ export interface MetricsAccess {
   }
 }
 
+/** CG66：宿主把工具名放在 data.name，顶层 name 只兜底摊平的事件。 */
+function readToolEventName(raw: unknown): string | undefined {
+  const event = raw as { type?: unknown; data?: { name?: unknown }; name?: unknown } | undefined
+  if (event?.type !== 'tool/call' && event?.type !== 'tool/ptc-dispatch') return undefined
+  const name = event.data?.name ?? event.name
+  if (typeof name !== 'string') return undefined
+  return name.trim() || undefined
+}
+
 /**
  * 创建采纳率收集器：订阅会话事件、按键归并。
  *
@@ -3149,10 +3155,6 @@ export interface MetricsAccess {
  *  3. **项目键 = 索引根**（`resolveIndexedRoot`），拿不到索引时才退回会话 cwd。
  *     与托管行 cwd、注入门禁同一口径，所以「仪表说这个项目已索引」与「提示词确实
  *     注入了」不会打架。
- *
- * 事件载荷的读取全部做了防御（`event?.type !== 'tool/call'` 直接 return，`name`
- * 交给 `bucketToolCall` 判空）：`session/event` 是宿主公开契约，但事件表的字段在
- * 版本间有过增补，读数时不该假设形状。
  */
 function createMetricsCollector(): {
   access: MetricsAccess
@@ -3202,34 +3204,9 @@ function createMetricsCollector(): {
   return {
     access,
     attach(ctx) {
-      ctx.on('session/event', (...args: unknown[]) => {
-        const session = args[0]
-        const event = args[1] as
-          | { type?: unknown; name?: unknown; data?: { name?: unknown } }
-          | undefined
-        if (event === null || typeof event !== 'object') return
-        if (event.type !== 'tool/call') return
-        /**
-         * CG66：工具名在**信封的 `data` 里**，不在顶层：`session/event` 的第二个参数是
-         * `SessionEvent` 信封 `{ type, seq, time, data }`，`tool/call` 的载荷
-         * （`name` / `arguments` / `turn` / `step`）全在 `event.data` 下。同一订阅面的
-         * 消费方都按这个层级读（`dsh-acp`：`event.data.turn`；`dsh-agent-instructions`
-         * 只读顶层 `event.type`）。
-         *
-         * 曾经这里直读顶层 `event.name`——那是个**不存在的字段**，于是每一次真实
-         * tool/call 都命中下面那条「畸形事件，宁可少记」的守卫被丢掉，仪表在本机上
-         * 永远显示「还没有工具调用记录」。而 `type` **恰恰**在顶层，所以既不报错、
-         * 也没有可疑数字：静默归零，最坏的一种错法。
-         *
-         * 顶层兜底（`?? event.name`）留着：宿主如果把载荷摊平送到这里，也该计上，
-         * 而不是让同一个故障换个版本再静默一次。
-         */
-        const name = event.data?.name ?? event.name
-        // 没有可读名字的 tool/call 是**畸形事件**，直接丢弃而不是记进 other：
-        // 它会凭空抬高分母（「其它工具」那一列）并让「探索次数」看起来更可信，
-        // 而真实原因是事件载荷不对——宁可少记，不要记错。
-        if (typeof name !== 'string' || name.trim() === '') return
-        table = foldToolCall(table, name, projectKeyFor(session))
+      ctx.on('session/event', (session, event) => {
+        const name = readToolEventName(event)
+        if (name !== undefined) table = foldToolCall(table, name, projectKeyFor(session))
       })
     },
   }
@@ -4296,7 +4273,7 @@ function makeRoutes(
             + (mcp.note !== undefined ? ` note=${mcp.note}` : ''),
           '',
           '--- 托管行原文（只摘 codegraph 相关的两个区块，且已脱敏）---',
-          ...renderPatchExcerpt(),
+          ...renderPatchExcerpt(mcpFile),
           '',
           `--- codegraph 安装目录 / daemon（${codegraphHome}）---`,
           `安装目录：${probePath(codegraphHome).exists ? '存在' : '不存在'}`,
@@ -5360,25 +5337,16 @@ const plugin = definePlugin<Config>({
           const session = args[0] as { id?: unknown } | undefined
           const sessionId = typeof session?.id === 'string' ? session.id : ''
           if (sessionId === '') return
-          const event = args[1] as { type?: unknown; data?: { name?: unknown } } | undefined
-          if (event === null || typeof event !== 'object') return
-
-          // 「用过」的判据：MCP 工具叫 `mcp__codegraph__*`，按需档的原生工具叫
-          // `codegraph_*`——两种都要算，否则切到按需档后回收计时永远不动。
-          if (event.type === 'tool/call') {
-            const name = typeof event.data?.name === 'string' ? event.data.name : ''
-            if (name.startsWith('mcp__codegraph__') || name.startsWith('codegraph_')) {
-              lastCodegraphUse.set(sessionId, Date.now())
-            }
-            return
-          }
+          const event = args[1] as { type?: unknown } | undefined
+          const name = readToolEventName(event)
+          if (name !== undefined && CODEGRAPH_TOOL.test(name)) lastCodegraphUse.set(sessionId, Date.now())
 
           // 被回收过的会话又发消息了 → 按**当时的规则**重新挂。
           //
           // 时序代价：这条事件与「宿主组装工具列表」谁先谁后不由插件决定，所以**本回合**
           // 模型可能仍看不到 codegraph 工具，下一条消息才恢复。这是空闲回收的固有代价，
           // 不做「假装工具还在」的假象。
-          if (event.type !== 'user/message') return
+          if (event?.type !== 'user/message') return
           if (!idleReclaimed.has(sessionId)) return
           idleReclaimed.delete(sessionId)
           const agents = getHostService('agents') as { get?(id: string): unknown } | undefined
