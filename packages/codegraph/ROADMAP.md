@@ -108,6 +108,17 @@
 
 ## 已完成（0.4.2 之后的工作树）
 
+### per-agent 使用指引生命周期与按需原生 `codegraph_explore` 动态注册 ✅
+
+**问题**：① 原生按需工具 `codegraph_explore`（`maxMcpProcesses = 0`）原先只在 `ctx.effect` 里一次性读 `ctx.get('tools')`（漏掉后加载的 `tools` 服务）并向 `tools.register(tool, { when })` 传第二参；真实宿主 `dsh-tools` 的 `register(definition)` 只接单参并忽略第二参，导致默认常驻档（`maxMcpProcesses = -1`）也会把 `codegraph_explore` 泄漏到每个会话，且 `execute` 忽略 `exec.agent` 固定查询全局 `effectiveProjectPath`。② `plugin:dsh-codegraph:usage` 此前只挂在根 `systemPrompt` scope 上并按全局 `effectiveProjectPath` 判定，并行多会话时未索引会话会继承指引或活动会话切换会撤掉已索引会话的指引；此外指引正文未区分常驻 MCP 档与按需档在 `run_code`（PTC）中的实际工具绑定名。
+
+**做法**：
+1. **按需工具显式对账**：通过 `ctx.inject(['tools'])` 与初始 `ctx.get('tools')` 同时跟踪 `tools` 服务，由幂等的 `syncOnDemandTool()` 维护单个 `onDemandToolDisposer`——仅在 `maxMcpProcesses === 0` 时以单参 `tools.register(definition)` 注册，切回常驻档、`tools` 停用或插件卸载时立即撤销；`execute` 省略 `path` 时经共享 `sessionCwdOf(exec?.agent?.session)`（优先 `workingDirectory.get(session)`，回落 `session.header.cwd`）向上解析索引根，仅无会话目录时才回落 `effectiveProjectPath`。
+2. **per-agent `plugin:dsh-codegraph:usage` 控制器**：按 agent 对象身份（`Map<AgentLike, UsageAgentEntry>`）独立挂载到各 `agent.ctx`，监听 `session/event` 的 `workspace-root/change` 按实时目录同步，在 `agent/created` 中安全等待 Cordis fiber（失败不破坏会话创建），并在无条件根 `ctx.effect` 卸载时等待并释放全部 per-agent fiber；根 `systemPrompt` 重启不清空 `usageAgents`；兼容无 agent 面的最小宿主根 scope 兜底，在 `agents` 到货或首个 `agent/created` 触发时撤销根兜底；对称处理非 fiber `inject` 垫片、`INACTIVE_EFFECT` 隔离与瞬态回调错误重试。
+3. **分模式 `codegraphUsageGuidance(command, onDemand)`**：常驻 MCP 档写明 `mcp__codegraph__codegraph_explore` 与 `run_code` 中的 `tools.mcp__codegraph__codegraph_explore`，按需档写明 `codegraph_explore` 与 `tools.codegraph_explore`，两档默认命令名均 ≤520 字符（82 字符绝对路径命令 ≤600 字符），且切换 `maxMcpProcesses` 时实时重注册对应正文。
+
+**落点**：`src/index.ts`、`test/cli-route.test.ts`、`test/on-demand-tool.test.ts`、`README.md`、`README.en.md`。
+
 ### 功能页归类扩容：未归类可见 + 判定依据 ✅
 
 **问题**：拿一份真实 Java 工程的索引跑覆盖率，`application` 模块 2374 个业务文件里有 **979 个（41%）** 落进「其他」——其中 vo 337 + dto 287 + model 142 是数据模型；而「数据存储」1026 个里 **889 个其实是 `service/` 业务代码**（真 dao/mapper/repository 只有 235）。更糟的是卡片渲染时把 `other` 直接 `filter` 掉，最大的那个桶在界面上根本不存在，用户没有任何线索判断归类准不准。

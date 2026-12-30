@@ -4790,6 +4790,14 @@ export function describeMcpToolState(input: {
  */
 const CODEGRAPH_GUIDANCE = '本机装有 dsh-codegraph；用户提到代码图谱/索引/调用链时，引导他打开 设置 → 插件配置 → Codegraph 卡片'
 
+/** 判断异常是否属于 Cordis 非活跃上下文（已卸载/已销毁的 agent scope）。 */
+function isInactiveContextError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  if ((error as { code?: unknown }).code === 'INACTIVE_EFFECT') return true
+  const message = (error as { message?: unknown }).message
+  return typeof message === 'string' && /\binactive\b|INACTIVE_EFFECT/i.test(message)
+}
+
 /**
  * 使用指引段（order 151）：只保留**模型真要执行**的三条，≤600 字符（`test/cli-route.test.ts`
  * 有长度守卫）。
@@ -4797,26 +4805,32 @@ const CODEGRAPH_GUIDANCE = '本机装有 dsh-codegraph；用户提到代码图�
  *  1. 何时用它：仓库根有 `.codegraph/` 索引库才算（CLI 自己的 `~/.codegraph` 安装目录
  *     不算——只看目录存在会把家目录判成已索引项目，于是模型去调一个必然报
  *     "No CodeGraph project is loaded" 的工具）；
- *  2. 两个入口：MCP 工具（`projectPath` 自愈）+ shell 兜底（`--path` 换项目）；
+ *  2. 两个入口：随运行模式对齐真实可见工具名——常驻 MCP 档给 `mcp__codegraph__codegraph_explore`
+ *     （PTC `run_code` 内为 `tools.mcp__codegraph__codegraph_explore`，按需传 `projectPath`），
+ *     按需档（`maxMcpProcesses = 0`）给本插件动态注册的原生工具 `codegraph_explore`
+ *     （PTC `run_code` 内为 `tools.codegraph_explore`，可选 `path`），外加 shell 兜底（`--path`）；
  *  3. 失败怎么办：没有索引就用常规搜索，**别替用户跑 `codegraph init`**（索引是用户的决定）。
  *
- * 工具自述（返回什么、一次调用搞定、不要重复 Read）已经在 MCP 工具描述里，这里不复述。
  * shell 兜底里的命令名按 `command` 配置渲染，不写死 `codegraph`（安装级旋钮）；`init`
  * 那句刻意保留字面 `codegraph init`——它指的是「上游那个动作」，与用户配的路径无关。
  *
- * 长度口径：正文（默认命令名下）**522 字符**，留出 78 个字符的余量给「`command` 被配成
- * 绝对路径」那一档（实测：82 字符的命令名组装出来 595，仍 ≤600），所以守卫可以直接断言
- * **组装后**的真实文本，而不是「归一掉命令名之后」的估算值。
+ * 长度口径：默认命令名下常驻档 515 字符、按需档 472 字符（均 ≤520），留出 ≥80 字符余量给
+ * 「`command` 被配成绝对路径」那一档（82 字符命令名组装后 ≤588，仍 ≤600）。
  */
-const codegraphUsageGuidance = (command: string): string => `<!-- CODEGRAPH_START -->
+export const codegraphUsageGuidance = (command: string, onDemand: boolean = false): string => {
+  const toolLine = onDemand
+    ? '- **Tool**: `codegraph_explore` (`run_code`: `tools.codegraph_explore`, optional `path`).'
+    : '- **MCP**: `mcp__codegraph__codegraph_explore` (`run_code`: `tools.mcp__codegraph__codegraph_explore`); pass `projectPath` if asked.'
+  return `<!-- CODEGRAPH_START -->
 ## CodeGraph
 
-In a repo with a \`.codegraph/\` index database at its root (the CLI's \`~/.codegraph\` install dir does not count), use it before grep/read to find or understand code:
+In a repo with a \`.codegraph/\` index database at its root (\`~/.codegraph\` install dir does not count), use it before grep/read to find or understand code:
 
-- **MCP**: \`mcp__codegraph__codegraph_explore\`; if asked for \`projectPath\`, pass the absolute path.
-- **Shell**: \`${command} explore "<symbols or question>"\`, \`--path <dir>\` for another project.
-- No \`.codegraph/\`? use normal search; don't run \`codegraph init\` — indexing is the user's decision.
+${toolLine}
+- **Shell**: \`${command} explore "<query>"\`, \`--path <dir>\` for another project.
+- No \`.codegraph/\`? Use normal search; don't run \`codegraph init\` — user's decision.
 <!-- CODEGRAPH_END -->`
+}
 
 const plugin = definePlugin<Config>({
   name: 'codegraph',
@@ -4862,6 +4876,35 @@ const plugin = definePlugin<Config>({
      * 一次性抹掉。两条 sync 实现（settings 分支与 config 兜底）都会在入口写它。
      */
     let lastStored: Record<string, unknown> | undefined
+    /** 插件是否已卸载：防止迟到的异步回调或 agent fiber 在卸载后继续注册工具或段落。 */
+    let unloaded = false
+
+    const getHostService = (name: string): unknown => {
+      try {
+        const reader = (ctx as unknown as { get?(n: string): unknown }).get
+        if (typeof reader === 'function') return reader.call(ctx, name)
+        return (ctx as unknown as Record<string, unknown>)[name]
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * 读取会话的实时工作目录：优先走宿主 `workingDirectory.get(session)`（支持运行期
+     * `workspace-root/change` 切换），拿不到时回落 `session.header.cwd`。
+     */
+    const sessionCwdOf = (session: unknown): string | undefined => {
+      if (session === null || session === undefined || typeof session !== 'object') return undefined
+      try {
+        const wd = getHostService('workingDirectory') as { get?(s: unknown): unknown } | undefined
+        const live = wd?.get?.(session)
+        if (typeof live === 'string' && live.trim() !== '') return live.trim()
+      } catch {
+        /* workingDirectory 不可用或形状不符时回落 session.header.cwd */
+      }
+      const fallback = (session as SessionLike).header?.cwd
+      return typeof fallback === 'string' && fallback.trim() !== '' ? fallback.trim() : undefined
+    }
 
     /**
      * 采纳率收集器（ROADMAP P1）：每实例一份，挂在 ctx 上订阅 session/event。
@@ -4953,6 +4996,17 @@ const plugin = definePlugin<Config>({
     const getMounter = (): AgentMounter | undefined => mounter
 
     /**
+     * 探测状态。刻意是**可重跑**的（不是挂载时锁存一个布尔）：CLI 是后来才装好 / 补丁里的
+     * `command` 改成绝对路径之后，用户应当能就地恢复，而不必重启宿主。改的是这里，
+     * 卡片那句「刷新本卡片重试」才第一次真的成立。
+     */
+    const cliProbeState: {
+      available: boolean | undefined
+      error: string | undefined
+      at: number | undefined
+    } = { available: undefined, error: undefined, at: undefined }
+
+    /**
      * 读 agent 服务；拿不到（含「提供者还没 ACTIVE」）一律返回 undefined，不抛。
      *
      * CG69：`ctx.get(name)` 是 **strict** 的——只认提供者 fiber 已 ACTIVE（cordis 4 的
@@ -4966,17 +5020,409 @@ const plugin = definePlugin<Config>({
      * 所以这个函数只回答「**此刻**能不能用」，答案由下面的 `ctx.inject(['agents'])`
      * 在服务迟到时更新并补挂。
      */
-    const readAgentSurface = (from?: unknown): { list?: () => AgentLike[] } | undefined => {
-      const context = (from ?? ctx) as { get?(name: string): unknown }
+    type AgentSurfaceLike = { list?: () => AgentLike[] }
+    let injectedAgentsSurface: AgentSurfaceLike | undefined
+    const readAgentSurface = (from?: unknown): AgentSurfaceLike | undefined => {
+      if (from === undefined && injectedAgentsSurface !== undefined) return injectedAgentsSurface
+      const context = (from ?? ctx) as { get?(name: string): unknown; agents?: unknown }
       try {
-        const agents = context.get?.('agents') as { list?: () => AgentLike[] } | undefined
-        return agents !== undefined && typeof agents.list === 'function' ? agents : undefined
+        const agents = (typeof context.get === 'function' ? context.get('agents') : undefined) as AgentSurfaceLike | undefined
+        if (agents !== undefined && typeof agents.list === 'function') return agents
+        if (from !== undefined) {
+          const direct = context.agents as AgentSurfaceLike | undefined
+          if (direct !== undefined && typeof direct.list === 'function') return direct
+        }
+        return undefined
       } catch {
         /* 拿不到服务（形状不符 / 宿主没有它）：按不可用处理 */
         return undefined
       }
     }
     let agentEventsAvailable = readAgentSurface() !== undefined
+
+    /* ---- systemPrompt 两段：**两套刻意不对等**的门禁 + per-agent 使用指引 ---- *
+     * 公告段（order 150）：留在根 scope，只看 `announce` 开关——它讲的是本机卡片，
+     * 与 CLI 探测及项目索引无关。
+     *
+     * 使用指引段（order 151）：`ready && usage && indexed` 三道全过才注入。
+     * 当宿主具备 agent 作用域（存在 `agents` 服务或收到过 `agent/created`）时，改为按
+     * agent 对象引用（`Map<AgentLike, UsageAgentEntry>`）独立挂载到各 `agent.ctx` 的
+     * `systemPrompt` scope 上，以该 agent 会话的实时工作目录（`sessionCwdOf`）单独判定
+     * 索引态；没有 agent 面的最小 / 老宿主保留根 scope 兜底，并在 `agents` 迟到或首次
+     * `agent/created` 到来时立刻撤销根兜底、切到 per-agent。
+     *
+     * 卸载归属：所有 per-agent fiber 的回收归插件级无条件 `ctx.effect`（而非根
+     * `ctx.inject(['systemPrompt'])` 的 cleanup），保证：① 根 `systemPrompt` 尚未激活就
+     * 卸载插件时不会把 pending fiber 遗留在 `agent.ctx` 上；② 根 `systemPrompt` 重启时
+     * 纯事件宿主不会把已活着的 agent 列表清空。
+     */
+    type PromptSectionApi = {
+      section(options: { name: string; order?: number; text: string | (() => string); interpolate?: boolean }): () => void
+    }
+    interface UsageRegistration {
+      readonly text: string
+      disposed: boolean
+      failed: boolean
+      disposeCurrentSection: (() => void) | undefined
+      disposeHandle: (() => unknown) | undefined
+      awaitable: PromiseLike<unknown> | undefined
+    }
+    interface UsageAgentEntry {
+      readonly agent: AgentLike
+      registration: UsageRegistration | undefined
+      inactive: boolean
+    }
+
+    let promptApi: PromptSectionApi | undefined
+    let announceDisposer: (() => void) | undefined
+    let rootUsageDisposer: (() => void) | undefined
+    let rootUsageText: string | undefined
+    let sawAgentEvent = false
+    const usageAgents = new Map<AgentLike, UsageAgentEntry>()
+    const pendingUsageDisposals = new Set<Promise<unknown>>()
+
+    /** 按需登记 / 撤销一个根 scope section；wanted 与实际状态一致时不动作。 */
+    const setSection = (
+      disposer: (() => void) | undefined,
+      wanted: boolean,
+      register: (api: PromptSectionApi) => () => void,
+    ): (() => void) | undefined => {
+      if (wanted && disposer === undefined && promptApi !== undefined) return register(promptApi)
+      if (!wanted && disposer !== undefined) {
+        try {
+          disposer()
+        } catch {
+          /* 撤销失败不阻塞：下次 refresh 还会看到旧引用 */
+        }
+        return undefined
+      }
+      return disposer
+    }
+
+    const disposeRootUsage = (): void => {
+      const dispose = rootUsageDisposer
+      rootUsageDisposer = undefined
+      rootUsageText = undefined
+      if (dispose === undefined) return
+      try {
+        dispose()
+      } catch {
+        /* 撤销根兜底段落失败不阻塞 */
+      }
+    }
+
+    const trackUsageDisposal = (result: unknown): Promise<void> | undefined => {
+      if (result === null || result === undefined || (typeof result !== 'object' && typeof result !== 'function')) {
+        return undefined
+      }
+      if (typeof (result as { then?: unknown }).then !== 'function') return undefined
+      const promise = Promise.resolve(result).then(() => undefined, () => undefined)
+      pendingUsageDisposals.add(promise)
+      void promise.finally(() => {
+        pendingUsageDisposals.delete(promise)
+      })
+      return promise
+    }
+
+    const disposeUsageRegistration = (registration: UsageRegistration | undefined): Promise<void> | undefined => {
+      if (registration === undefined || registration.disposed) return undefined
+      registration.disposed = true
+      const disposeSection = registration.disposeCurrentSection
+      registration.disposeCurrentSection = undefined
+      if (disposeSection !== undefined) {
+        try {
+          disposeSection()
+        } catch {
+          /* 撤销 section 失败不阻塞 */
+        }
+      }
+      const disposeHandle = registration.disposeHandle
+      registration.disposeHandle = undefined
+      if (disposeHandle === undefined) return undefined
+      try {
+        return trackUsageDisposal(disposeHandle())
+      } catch {
+        return undefined
+      }
+    }
+
+    const disposeAllUsageAgents = async (): Promise<void> => {
+      disposeRootUsage()
+      const entries = [...usageAgents.values()]
+      usageAgents.clear()
+      const tasks: Promise<unknown>[] = [...pendingUsageDisposals]
+      for (const entry of entries) {
+        const registration = entry.registration
+        entry.registration = undefined
+        const task = disposeUsageRegistration(registration)
+        if (task !== undefined) tasks.push(task)
+      }
+      if (tasks.length > 0) await Promise.allSettled(tasks)
+    }
+
+    const currentUsageConfig = (): { ready: boolean; usage: boolean; text: string } => {
+      const resolved = runtimeRef?.current
+      const usage = resolved?.usage ?? usageDefault
+      const ready = cliProbeState.available === true
+      const text = codegraphUsageGuidance(command, isOnDemandMcp(maxMcpProcessesNow))
+      return { ready, usage, text }
+    }
+
+    const ensureUsageAgent = (agent: AgentLike): UsageAgentEntry => {
+      let entry = usageAgents.get(agent)
+      if (entry === undefined) {
+        entry = { agent, registration: undefined, inactive: false }
+        usageAgents.set(agent, entry)
+      }
+      return entry
+    }
+
+    const syncUsageForAgent = (entry: UsageAgentEntry): PromiseLike<unknown> | undefined => {
+      if (unloaded || entry.inactive) return undefined
+      const { ready, usage, text } = currentUsageConfig()
+      const cwd = sessionCwdOf(entry.agent.session)
+      const wanted = ready && usage && cwd !== undefined && indexState(cwd) === 'indexed'
+
+      if (!wanted) {
+        const existing = entry.registration
+        if (existing !== undefined) {
+          entry.registration = undefined
+          disposeUsageRegistration(existing)
+        }
+        return undefined
+      }
+
+      if (entry.registration !== undefined && entry.registration.text === text) {
+        return entry.registration.awaitable
+      }
+
+      if (entry.registration !== undefined) {
+        const stale = entry.registration
+        entry.registration = undefined
+        disposeUsageRegistration(stale)
+      }
+
+      const agentCtx = entry.agent.ctx as
+        | {
+            inject?: (names: string[], cb: (subCtx: unknown) => unknown) => unknown
+            systemPrompt?: PromptSectionApi
+          }
+        | undefined
+      if (agentCtx === undefined || agentCtx === null || typeof agentCtx !== 'object') return undefined
+
+      const registration: UsageRegistration = {
+        text,
+        disposed: false,
+        failed: false,
+        disposeCurrentSection: undefined,
+        disposeHandle: undefined,
+        awaitable: undefined,
+      }
+
+      const attachSection = (api: PromptSectionApi): (() => void) => {
+        if (unloaded || registration.disposed || entry.inactive || entry.registration !== registration) {
+          return () => {}
+        }
+        try {
+          const rawDispose = registerLiteralSection(api, {
+            name: 'plugin:dsh-codegraph:usage',
+            order: 151,
+            text,
+          })
+          let sectionDisposed = false
+          const disposeSectionOnce = (): void => {
+            if (sectionDisposed) return
+            sectionDisposed = true
+            if (registration.disposeCurrentSection === disposeSectionOnce) {
+              registration.disposeCurrentSection = undefined
+            }
+            try {
+              rawDispose()
+            } catch {
+              /* 撤销 section 失败不阻塞 */
+            }
+          }
+          if (unloaded || registration.disposed || entry.registration !== registration) {
+            disposeSectionOnce()
+            return () => {}
+          }
+          registration.disposeCurrentSection = disposeSectionOnce
+          return disposeSectionOnce
+        } catch (error) {
+          registration.failed = true
+          if (isInactiveContextError(error)) entry.inactive = true
+          console.warn('[dsh-codegraph] 注册 agent 使用指引失败：' + (error instanceof Error ? error.message : String(error)))
+          if (entry.registration === registration) entry.registration = undefined
+          if (registration.disposeHandle !== undefined) disposeUsageRegistration(registration)
+          return () => {}
+        }
+      }
+
+      if (typeof agentCtx.inject === 'function') {
+        let callbackInvoked = false
+        entry.registration = registration
+        let handle: unknown
+        try {
+          handle = agentCtx.inject(['systemPrompt'], (subCtx: unknown) => {
+            callbackInvoked = true
+            if (unloaded || registration.disposed || entry.inactive || entry.registration !== registration) {
+              return () => {}
+            }
+            const scopedPrompt = (subCtx as { systemPrompt?: PromptSectionApi } | undefined)?.systemPrompt
+            if (scopedPrompt === undefined || typeof scopedPrompt.section !== 'function') return () => {}
+            return attachSection(scopedPrompt)
+          })
+        } catch (error) {
+          if (entry.registration === registration) entry.registration = undefined
+          registration.failed = true
+          if (isInactiveContextError(error)) entry.inactive = true
+          console.warn('[dsh-codegraph] 订阅 agent systemPrompt 失败：' + (error instanceof Error ? error.message : String(error)))
+          return undefined
+        }
+
+        if (typeof handle === 'function') {
+          registration.disposeHandle = handle as () => unknown
+        } else if (handle !== null && handle !== undefined && typeof handle === 'object') {
+          const dispose = (handle as { dispose?: unknown }).dispose
+          if (typeof dispose === 'function') {
+            registration.disposeHandle = () => (dispose as () => unknown).call(handle)
+          }
+          const then = (handle as { then?: unknown }).then
+          if (typeof then === 'function') {
+            registration.awaitable = handle as PromiseLike<unknown>
+          }
+        }
+
+        if (registration.failed || unloaded) {
+          if (entry.registration === registration) entry.registration = undefined
+          disposeUsageRegistration(registration)
+          return undefined
+        }
+
+        if (callbackInvoked) {
+          if (registration.disposeCurrentSection === undefined && registration.disposeHandle === undefined && entry.registration === registration) {
+            entry.registration = undefined
+          }
+          return registration.awaitable
+        }
+        if (registration.disposeHandle !== undefined) return registration.awaitable
+
+        if (entry.registration === registration) entry.registration = undefined
+      }
+
+      const directPrompt = agentCtx.systemPrompt
+      if (directPrompt !== undefined && typeof directPrompt.section === 'function') {
+        entry.registration = registration
+        attachSection(directPrompt)
+        if (registration.failed || unloaded) {
+          if (entry.registration === registration) entry.registration = undefined
+          disposeUsageRegistration(registration)
+        }
+      }
+      return undefined
+    }
+
+    const onAgentCreatedUsage = (agent: AgentLike): Promise<void> | undefined => {
+      if (unloaded) return undefined
+      sawAgentEvent = true
+      disposeRootUsage()
+      const entry = ensureUsageAgent(agent)
+      const awaitable = syncUsageForAgent(entry)
+      if (awaitable === undefined) return undefined
+      return Promise.resolve(awaitable).then(
+        () => undefined,
+        (error: unknown) => {
+          if (isInactiveContextError(error)) entry.inactive = true
+          console.warn('[dsh-codegraph] 等待 agent 使用指引挂载失败（不影响会话创建）：'
+            + (error instanceof Error ? error.message : String(error)))
+        },
+      )
+    }
+
+    const onAgentDisposedUsage = (agent: AgentLike): void => {
+      const entry = usageAgents.get(agent)
+      if (entry === undefined) return
+      usageAgents.delete(agent)
+      const registration = entry.registration
+      entry.registration = undefined
+      disposeUsageRegistration(registration)
+    }
+
+    const syncUsageForSession = (session: unknown): void => {
+      if (unloaded || session === null || session === undefined || typeof session !== 'object') return
+      const sessionId = typeof (session as { id?: unknown }).id === 'string'
+        ? (session as { id: string }).id
+        : ''
+      const matchesSession = (agent: AgentLike): boolean =>
+        agent.session === session || (sessionId !== '' && (agent.session?.id === sessionId || agent.id === sessionId))
+      const matched = new Set<UsageAgentEntry>()
+      const agentSurface = readAgentSurface()
+      if (agentSurface !== undefined) {
+        try {
+          for (const agent of agentSurface.list?.() ?? []) {
+            if (matchesSession(agent)) matched.add(ensureUsageAgent(agent))
+          }
+        } catch {
+          /* agents.list 不可用时仅同步已跟踪的 agent */
+        }
+      }
+      for (const entry of usageAgents.values()) {
+        if (matchesSession(entry.agent)) matched.add(entry)
+      }
+      if (matched.size > 0) disposeRootUsage()
+      for (const entry of matched) {
+        syncUsageForAgent(entry)
+      }
+    }
+
+    /** 按两套门禁刷新公告段与使用指引段（幂等，可反复调用）。 */
+    const refreshGuidance = (): void => {
+      if (unloaded) return
+      const resolved = runtimeRef?.current
+      const announce = resolved?.announce ?? announceDefault
+      const { ready, usage, text } = currentUsageConfig()
+
+      if (promptApi !== undefined) {
+        announceDisposer = setSection(announceDisposer, announce, (api) =>
+          registerLiteralSection(api, { name: 'plugin:dsh-codegraph', order: 150, text: CODEGRAPH_GUIDANCE }))
+      }
+
+      const agentSurface = readAgentSurface()
+      const hasAgentScope = agentSurface !== undefined || sawAgentEvent || usageAgents.size > 0
+      if (!hasAgentScope) {
+        if (promptApi === undefined) return
+        const indexed = indexState(effectiveProjectPath(runtimeRef)) === 'indexed'
+        const wanted = ready && usage && indexed
+        if (wanted && rootUsageDisposer !== undefined && rootUsageText !== text) {
+          disposeRootUsage()
+        }
+        if (wanted && rootUsageDisposer === undefined) {
+          rootUsageDisposer = registerLiteralSection(promptApi, {
+            name: 'plugin:dsh-codegraph:usage',
+            order: 151,
+            text,
+          })
+          rootUsageText = text
+        } else if (!wanted && rootUsageDisposer !== undefined) {
+          disposeRootUsage()
+        }
+        return
+      }
+
+      disposeRootUsage()
+      if (agentSurface !== undefined) {
+        try {
+          for (const agent of agentSurface.list?.() ?? []) {
+            ensureUsageAgent(agent)
+          }
+        } catch {
+          /* agents.list 形状不符时仅同步已跟踪的 agent */
+        }
+      }
+      for (const entry of [...usageAgents.values()]) {
+        syncUsageForAgent(entry)
+      }
+    }
 
     mounter = createAgentMounter({
       // 可选依赖：宿主没装 dsh-mcp-client 时 undefined（走 managed 的宿主本来也就没有它）。
@@ -5029,16 +5475,19 @@ const plugin = definePlugin<Config>({
         // 裁决未落地时回落 managed（保守：不挂载）。apply 里的兜底 effect 是同步跑的，
         // 所以实际路径上裁决总是先于 agent/created 存在。
         const mounter = getMounter()
-        if (mounter === undefined) return
-        // env 的同步预注入必须先于 per-agent 子进程 spawn（射程与实测边界见 env-gate.ts）。
-        whenEnvReady(ctx as unknown as EnvGateContext, () => {
-          mounter.attach(agent, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
-        })
+        if (mounter !== undefined) {
+          // env 的同步预注入必须先于 per-agent 子进程 spawn（射程与实测边界见 env-gate.ts）。
+          whenEnvReady(ctx as unknown as EnvGateContext, () => {
+            mounter.attach(agent, runtimeRef?.scopeDecision?.mode ?? DEFAULT_MCP_SCOPE)
+          })
+        }
+        return onAgentCreatedUsage(agent)
       })
       on.call(ctx, 'agent/disposed', (...args: unknown[]) => {
         const agent = (args[0] as { agent?: AgentLike } | undefined)?.agent
         if (agent === undefined) return
         getMounter()?.detach(agent)
+        onAgentDisposedUsage(agent)
       })
     } catch (error) {
       agentEventsAvailable = false
@@ -5100,78 +5549,157 @@ const plugin = definePlugin<Config>({
     /*
      * 「按需」档的原生工具（maxMcpProcesses = 0）。
      *
-     * 为什么需要它：按需档下**一个 MCP 子进程都不常驻**，但模型要能看见工具就必须有
-     * 注册记录 —— 所以改由插件自己 `tools.register` 一个，`execute` 里临时 spawn
-     * `codegraph explore`、读 stdout、进程随后退出。两次调用之间进程数为 0。
-     *
-     * `when` 让它在**常驻档不可见**：常驻档由 MCP 提供同样的能力，两份实现同时出现
-     * 等于给模型两个选择（而且同名工具名会冲突）。
-     *
-     * 注册失败/宿主没有 tools 服务时只告警：常驻档本来就不依赖它。
+     * 为什么需要显式 `syncOnDemandTool` 而不是把 `{ when }` 传给 `tools.register`：
+     * 真实宿主 `dsh-tools` 的 `register(definition)` 只接一个参数，第二参会被静默忽略——
+     * 之前导致默认常驻档（`maxMcpProcesses = -1`）也会把 `codegraph_explore` 泄漏到每个会话。
+     * 这里改由单个 `onDemandToolDisposer` 显式对齐：仅在 `maxMcpProcesses === 0` 且 `tools`
+     * 就绪时以单参注册，切回常驻档或 `tools` / 插件卸载时立即撤销；同时兼顾 `ctx.inject(['tools'])`
+     * （真实 Cordis 迟到服务）与初始 `ctx.get('tools')`（不路由 `tools` 的最小测试宿主）。
      */
-    ctx.effect(() => {
-      const registry = (ctx as unknown as { get?(name: string): unknown }).get?.('tools') as
-        | { register(definition: unknown, options?: unknown): () => void }
-        | undefined
-      if (registry === undefined || typeof registry.register !== 'function') {
-        console.warn('[dsh-codegraph] 宿主没有 tools 服务：按需档不可用（managed / per-agent 常驻不受影响）')
-        return () => {}
+    type ToolsRegistryApi = { register(definition: unknown): () => void }
+    let toolsApi: ToolsRegistryApi | undefined
+    let onDemandToolDisposer: (() => void) | undefined
+
+    const isToolsRegistryApi = (value: unknown): value is ToolsRegistryApi =>
+      value !== null && value !== undefined && typeof value === 'object' && typeof (value as ToolsRegistryApi).register === 'function'
+
+    const readToolsSurface = (from?: unknown): ToolsRegistryApi | undefined => {
+      const holder = (from ?? ctx) as { tools?: unknown; get?(name: string): unknown }
+      if (from !== undefined) {
+        try {
+          if (isToolsRegistryApi(holder.tools)) return holder.tools
+        } catch {
+          /* 回落 get('tools') */
+        }
       }
       try {
-        return registry.register({
-          name: 'codegraph_explore',
-          description: 'Query the CodeGraph symbol index for the current project (symbols, callers, '
-            + 'callees, impact) and get the relevant source plus its call path. '
-            + 'Runs on demand: the CLI starts for this call and exits afterwards.',
-          parameters: {
-            type: 'object',
-            properties: {
-              query: {
-                type: 'string',
-                description: 'A natural-language question, or the symbol / file names to look up.',
-              },
-              path: {
-                type: 'string',
-                description: 'Project directory to query; defaults to the effective project.',
-              },
-            },
-            required: ['query'],
-          },
-          output: {
-            schema: { type: 'string' },
-            render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value ?? '') }],
-          },
-          // explore 要读整个索引；给足预算（与 CLI 查询超时同档）。
-          timeoutMs: DEFAULT_CLI_TIMEOUT_MS,
-          // 每次调用是一个独立进程，互不共享状态。
-          isConcurrencySafe: () => true,
-          execute: async (args: unknown, exec: { signal: AbortSignal }) => {
-            const raw = args as { query?: unknown; path?: unknown } | undefined
-            const query = typeof raw?.query === 'string' ? raw.query.trim() : ''
-            if (query === '') throw new Error('缺少 query 参数')
-            const requested = typeof raw?.path === 'string' ? raw.path.trim() : ''
-            const cwd = requested !== ''
-              ? requested
-              : (runtimeRef === undefined ? process.cwd() : effectiveProjectPath(runtimeRef))
-            // explore 输出是 markdown（不是 JSON），所以直接拿原文，与 /explore 路由同源。
-            return await runCodegraph(cli.command, exploreArgs(cwd, query), cwd, cli.cliTimeoutMs, exec.signal)
-          },
-        }, { when: () => isOnDemandMcp(maxMcpProcessesNow) })
-      } catch (error) {
-        console.warn('[dsh-codegraph] 注册按需工具失败：' + (error instanceof Error ? error.message : String(error)))
-        return () => {}
-      }
-    })
-
-    /* ================== AI 项目描述（概览页「这个项目在做什么」） ================== */
-
-    const getHostService = (name: string): unknown => {
-      try {
-        return (ctx as unknown as { get?(n: string): unknown }).get?.(name)
+        const fetched = holder.get?.('tools')
+        return isToolsRegistryApi(fetched) ? fetched : undefined
       } catch {
         return undefined
       }
     }
+
+    const disposeOnDemandTool = (): void => {
+      const dispose = onDemandToolDisposer
+      onDemandToolDisposer = undefined
+      if (dispose === undefined) return
+      try {
+        dispose()
+      } catch {
+        /* 工具注销失败不阻塞 */
+      }
+    }
+
+    const onDemandExploreTool = {
+      name: 'codegraph_explore',
+      description: 'Query the CodeGraph symbol index for the current project (symbols, callers, '
+        + 'callees, impact) and get the relevant source plus its call path. '
+        + 'Runs on demand: the CLI starts for this call and exits afterwards.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: 'A natural-language question, or the symbol / file names to look up.',
+          },
+          path: {
+            type: 'string',
+            description: 'Project directory to query; defaults to the current session project.',
+          },
+        },
+        required: ['query'],
+      },
+      output: {
+        schema: { type: 'string' },
+        render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value ?? '') }],
+      },
+      // explore 要读整个索引；给足预算（与 CLI 查询超时同档）。
+      timeoutMs: DEFAULT_CLI_TIMEOUT_MS,
+      // 每次调用是一个独立进程，互不共享状态。
+      isConcurrencySafe: () => true,
+      execute: async (args: unknown, exec: { signal: AbortSignal; agent?: AgentLike }) => {
+        const raw = args as { query?: unknown; path?: unknown } | undefined
+        const query = typeof raw?.query === 'string' ? raw.query.trim() : ''
+        if (query === '') throw new Error('缺少 query 参数')
+        const requested = typeof raw?.path === 'string' ? raw.path.trim() : ''
+        const agentCwd = requested === '' ? sessionCwdOf(exec?.agent?.session) : undefined
+        const cwd = requested !== ''
+          ? requested
+          : agentCwd !== undefined
+            ? (resolveIndexedRoot(agentCwd) ?? agentCwd)
+            : (runtimeRef === undefined ? process.cwd() : effectiveProjectPath(runtimeRef))
+        // explore 输出是 markdown（不是 JSON），所以直接拿原文，与 /explore 路由同源。
+        return await runCodegraph(cli.command, exploreArgs(cwd, query), cwd, cli.cliTimeoutMs, exec.signal)
+      },
+    }
+
+    const syncOnDemandTool = (): void => {
+      if (unloaded) return
+      if (!isOnDemandMcp(maxMcpProcessesNow)) {
+        disposeOnDemandTool()
+        return
+      }
+      if (onDemandToolDisposer !== undefined || toolsApi === undefined) return
+      try {
+        const dispose = toolsApi.register(onDemandExploreTool)
+        if (typeof dispose === 'function') onDemandToolDisposer = dispose
+      } catch (error) {
+        console.warn('[dsh-codegraph] 注册按需工具失败：' + (error instanceof Error ? error.message : String(error)))
+      }
+    }
+
+    ctx.inject(['tools'], (toolsCtx: Context) => {
+      if (unloaded) return () => {}
+      const nextTools = readToolsSurface(toolsCtx)
+      if (nextTools === undefined) return () => {}
+      // 若初始 ctx.get('tools') 已经注册过，先撤销再经 toolsCtx 重挂，避免同名冲突并跟随 tools 生命周期。
+      disposeOnDemandTool()
+      toolsApi = nextTools
+      syncOnDemandTool()
+      return () => {
+        disposeOnDemandTool()
+        if (toolsApi === nextTools) toolsApi = undefined
+      }
+    })
+
+    // 插件级无条件生命周期：兼顾未路由 tools 的最小宿主，并在卸载时统一回收按需工具与全部 per-agent usage fiber。
+    ctx.effect(() => {
+      if (toolsApi === undefined) {
+        toolsApi = readToolsSurface()
+        syncOnDemandTool()
+      }
+      return async () => {
+        unloaded = true
+        disposeOnDemandTool()
+        toolsApi = undefined
+        await disposeAllUsageAgents()
+      }
+    }, 'dsh-codegraph: usage and on-demand tool lifecycle')
+
+    // 监听运行期工作目录变更，按会话重新对齐对应 agent 的使用指引。
+    ctx.effect(() => {
+      const on = (ctx as unknown as { on?(name: string, listener: (...args: unknown[]) => unknown): unknown }).on
+      if (typeof on !== 'function') return () => {}
+      let dispose: unknown
+      try {
+        dispose = on.call(ctx, 'session/event', (...args: unknown[]) => {
+          const session = args[0]
+          const event = args[1] as { type?: unknown } | undefined
+          if (event?.type !== 'workspace-root/change') return
+          syncUsageForSession(session)
+        })
+      } catch (error) {
+        console.warn('[dsh-codegraph] 订阅 workspace-root/change 失败：'
+          + (error instanceof Error ? error.message : String(error)))
+        return () => {}
+      }
+      return () => {
+        if (typeof dispose === 'function') dispose()
+      }
+    }, 'dsh-codegraph: usage workspace-root/change')
+
+    /* ================== AI 项目描述（概览页「这个项目在做什么」） ================== */
 
     /**
      * 生成/刷新一个项目的 AI 描述。
@@ -5453,11 +5981,20 @@ const plugin = definePlugin<Config>({
      */
     let refreshAgentSurface: () => void = () => {}
     ctx.inject(['agents'], (agentsCtx: Context) => {
-      if (agentEventsAvailable) return
-      if (readAgentSurface(agentsCtx) === undefined) return
-      agentEventsAvailable = true
-      console.log('[dsh-codegraph] agent 服务已就绪（apply 期探测未命中，退回 managed 的裁决已重新计算）')
-      refreshAgentSurface()
+      if (unloaded) return () => {}
+      const surface = readAgentSurface(agentsCtx)
+      if (surface === undefined) return () => {}
+      injectedAgentsSurface = surface
+      if (!agentEventsAvailable) {
+        agentEventsAvailable = true
+        console.log('[dsh-codegraph] agent 服务已就绪（apply 期探测未命中，退回 managed 的裁决已重新计算）')
+        refreshAgentSurface()
+      } else {
+        refreshGuidance()
+      }
+      return () => {
+        if (injectedAgentsSurface === surface) injectedAgentsSurface = undefined
+      }
     })
 
     /**
@@ -5585,82 +6122,6 @@ const plugin = definePlugin<Config>({
     } catch (error) {
       console.warn('[dsh-codegraph] 自动重建订阅失败（该功能不可用）：'
         + (error instanceof Error ? error.message : String(error)))
-    }
-
-    /* ---- systemPrompt 两段：**两套刻意不对等**的门禁 ---- *
-     * 两段都是具名 section（systemPrompt 的 NamedEntries，重名会抛错），各自持有
-     * disposer，所以「探测落地」「用户在卡片上改开关」「会话切到别的项目」都能即时
-     * 增删，不用重启宿主。
-     *
-     * 判据（**不要**把它们写成一个 ready 布尔再说「缺一不可」）：
-     *
-     *   - 公告段（order 150）：只看 `announce` 开关。**不跟 CLI 探测走**——它讲的是
-     *     「本机有这张卡片」，而卡片路由是无条件注册的（`webServer` 一就绪就有）。
-     *     以前它和 usage 段共用 `ready`，于是 CLI 探测没落地（CG65 的重试窗口里
-     *     `available === undefined`）或探测失败时**两段一起消失**：插件明明装着、
-     *     卡片完全能用，模型却完全不知道它存在，用户问「打开 codegraph 卡片」时
-     *     模型接不住。宣告「卡片存在」不需要 CLI 能跑。
-     *   - 使用指引段（order 151）：`ready && usage && indexed` 三道全要。
-     *      1. CLI 探测可用（`available === true`）——这段教模型去调工具，跑不起来的
-     *         能力不该宣告；探测未落地（undefined）也不宣告，宁可晚一轮；
-     *      2. `usageGuidance` 开关打开；
-     *      3. **生效路径真是有效索引**（P1-a）——README 早就写了「触发条件与宿主
-     *         indexState 同口径」，但实现曾经只判了 1+2：在没有 `.codegraph/` 的仓库
-     *         里也照样注入约 300 token 的用法指引，而那段话本身就是在教模型「这个仓库
-     *         有索引时该怎么做」。判据与 `effectiveProjectPath` 同源，所以跟随会话
-     *         切换、「设为默认项目」、项目被 uninit 都会立刻反映到注入与否上。
-     */
-    type PromptSectionApi = { section(options: { name: string; order?: number; text: string | (() => string) }): () => void }
-    let promptApi: PromptSectionApi | undefined
-    let announceDisposer: (() => void) | undefined
-    let usageDisposer: (() => void) | undefined
-
-    /**
-     * 探测状态。刻意是**可重跑**的（不是挂载时锁存一个布尔）：CLI 是后来才装好 / 补丁里的
-     * `command` 改成绝对路径之后，用户应当能就地恢复，而不必重启宿主。改的是这里，
-     * 卡片那句「刷新本卡片重试」才第一次真的成立。
-     */
-    const cliProbeState: {
-      available: boolean | undefined
-      error: string | undefined
-      at: number | undefined
-    } = { available: undefined, error: undefined, at: undefined }
-
-    /** 按需登记 / 撤销一个 section；wanted 与实际状态一致时不动作。 */
-    const setSection = (
-      disposer: (() => void) | undefined,
-      wanted: boolean,
-      register: (api: PromptSectionApi) => () => void,
-    ): (() => void) | undefined => {
-      if (wanted && disposer === undefined && promptApi !== undefined) return register(promptApi)
-      if (!wanted && disposer !== undefined) {
-        try {
-          disposer()
-        } catch {
-          /* 撤销失败不阻塞：下次 refresh 还会看到旧引用 */
-        }
-        return undefined
-      }
-      return disposer
-    }
-
-    /** 按两套门禁刷新两段 section（幂等，可反复调用；门禁口径见上面那段注释）。 */
-    const refreshGuidance = (): void => {
-      if (promptApi === undefined) return
-      const resolved = runtimeRef?.current
-      const announce = resolved?.announce ?? announceDefault
-      const usage = resolved?.usage ?? usageDefault
-      // 「CLI 探测可用」只对 usage 段成立：公告段讲卡片，卡片不依赖 CLI。探测未落地
-      // （undefined）或已判定不可用时都不注入 usage——宁可晚一轮，也不向模型宣告一个
-      // 跑不起来的能力。
-      const ready = cliProbeState.available === true
-      // 索引门禁（P1-a）：判据与 effectiveProjectPath 同源，见上面那段注释。
-      // 每次 refresh 现算：会话切换 / 设为默认项目 / uninit 都走 refreshGuidance。
-      const indexed = indexState(effectiveProjectPath(runtimeRef)) === 'indexed'
-      announceDisposer = setSection(announceDisposer, announce, (api) =>
-        registerLiteralSection(api, { name: 'plugin:dsh-codegraph', order: 150, text: CODEGRAPH_GUIDANCE }))
-      usageDisposer = setSection(usageDisposer, ready && usage && indexed, (api) =>
-        registerLiteralSection(api, { name: 'plugin:dsh-codegraph:usage', order: 151, text: codegraphUsageGuidance(command) }))
     }
 
     let probeInFlight: Promise<CliProbeResult> | undefined
@@ -5835,6 +6296,7 @@ const plugin = definePlugin<Config>({
           runtime.current = resolved
           maxMcpProcessesNow = resolved.maxMcpProcesses
           idleRecycleNow = resolved.idleRecycleMinutes
+          syncOnDemandTool()
           // P0 模式裁决：要在写盘**之前**定下来——per-agent 时托管行必须挂起（互斥），
           // 而挂起本身也要落盘。
           const decision = resolveScopeMode({
@@ -5891,6 +6353,7 @@ const plugin = definePlugin<Config>({
       }
       maxMcpProcessesNow = resolved.maxMcpProcesses
       idleRecycleNow = resolved.idleRecycleMinutes
+      syncOnDemandTool()
       const runtime: RuntimeSync = {
         current: resolved,
         mounter: getMounter(),
@@ -5914,6 +6377,7 @@ const plugin = definePlugin<Config>({
           runtime.current = next
           maxMcpProcessesNow = next.maxMcpProcesses
           idleRecycleNow = next.idleRecycleMinutes
+          syncOnDemandTool()
           const decision = resolveScopeMode({
             config: config?.mcpScope,
             stored: stored?.mcpScope,
@@ -5964,19 +6428,22 @@ const plugin = definePlugin<Config>({
     }, 'dsh-codegraph: mcp fallback')
 
     ctx.inject(['systemPrompt'], (promptCtx: Context) => {
+      if (unloaded) return () => {}
       promptApi = (promptCtx as unknown as { systemPrompt: PromptSectionApi }).systemPrompt
       refreshGuidance()
       return () => {
         promptApi = undefined
-        for (const dispose of [announceDisposer, usageDisposer]) {
+        if (announceDisposer !== undefined) {
           try {
-            dispose?.()
+            announceDisposer()
           } catch {
             /* 卸载时释放失败不阻塞 */
           }
+          announceDisposer = undefined
         }
-        announceDisposer = undefined
-        usageDisposer = undefined
+        // 只撤销根 scope 兜底，不清空 usageAgents：纯事件宿主在根 systemPrompt 重启时
+        // 必须保留已活着的 agent（真正的 per-agent fiber 回收归插件级 ctx.effect）。
+        disposeRootUsage()
       }
     })
 

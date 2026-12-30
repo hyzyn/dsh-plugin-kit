@@ -20,14 +20,14 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, CordisError } from '@deepseek-ai/cordis'
 import * as kit from '@hyzyn/dsh-kit'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 // 只取 rmStubDir：本文件**自己**有 writeStubCli（带按名缓存与 writeStubCliAt），
 // 从 helper 再导一个同名函数会把它覆盖掉（实测：52 条用例全红）。
 import { rmStubDir } from './stub-cli.js'
-import { apply, describeMcpToolState, inject, isWeakEdge, name, staleReasonsFromStatus } from '../src/index.js'
+import { apply, codegraphUsageGuidance, describeMcpToolState, inject, isWeakEdge, name, staleReasonsFromStatus } from '../src/index.js'
 import type { McpSyncStatus, ProbeTuning, ProjectEntry } from '../src/index.js'
 
 const POSIX = process.platform !== 'win32'
@@ -864,11 +864,46 @@ describe('披露面守卫：公告段 ≤70 / 使用指引段 ≤600，且不背
     expect(usage.length, `使用指引段 ${usage.length} 字符（上限 600）`).toBeLessThanOrEqual(600)
     // ① 何时用它：`.codegraph/` 里要有索引库（CLI 自己的安装目录不算）
     expect(usage).toContain('.codegraph/')
-    // ② 两个入口：MCP 工具 + shell 兜底，`--path` 换项目
+    // ② 两个入口：MCP 工具（含 run_code 精确绑定名）+ shell 兜底，`--path` 换项目
     expect(usage).toContain('mcp__codegraph__codegraph_explore')
+    expect(usage).toContain('tools.mcp__codegraph__codegraph_explore')
+    expect(usage).not.toContain('tools.codegraph_explore')
     expect(usage).toContain('--path')
     // ③ 失败怎么办：没有索引就用常规搜索，且**别**替用户跑 init
     expect(usage).toContain("don't run")
+  })
+
+  it('常驻 MCP 档与按需档（maxMcpProcesses=0）文案各对齐真实工具名且均守住长度预算', async () => {
+    const cmd82 = 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\codegraph\\versions\\v1.6.0\\cg.cmd'.padEnd(82, 'x')
+    const residentDefault = codegraphUsageGuidance('codegraph', false)
+    const onDemandDefault = codegraphUsageGuidance('codegraph', true)
+    expect(residentDefault.length).toBeLessThanOrEqual(520)
+    expect(onDemandDefault.length).toBeLessThanOrEqual(520)
+    expect(codegraphUsageGuidance(cmd82, false).length).toBeLessThanOrEqual(600)
+    expect(codegraphUsageGuidance(cmd82, true).length).toBeLessThanOrEqual(600)
+
+    expect(residentDefault).toContain('mcp__codegraph__codegraph_explore')
+    expect(residentDefault).toContain('tools.mcp__codegraph__codegraph_explore')
+    expect(residentDefault).toContain('projectPath')
+    expect(residentDefault).not.toContain('tools.codegraph_explore')
+
+    expect(onDemandDefault).toContain('codegraph_explore')
+    expect(onDemandDefault).toContain('tools.codegraph_explore')
+    expect(onDemandDefault).not.toContain('mcp__codegraph__codegraph_explore')
+
+    // 最小宿主根兜底上实时切换 maxMcpProcesses：0 <-> -1 时段落文本随之更新
+    const mount = mountFull(echoCli(), { defaultPath: indexed() })
+    await waitFor(() => mount.sections.size === 2)
+    expect(mount.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('tools.mcp__codegraph__codegraph_explore')
+
+    const toOnDemand = await call(mount.routes, '/api/dsh-codegraph/settings', { method: 'POST', body: { maxMcpProcesses: 0 } })
+    expect(toOnDemand.status).toBe(200)
+    expect(mount.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('tools.codegraph_explore')
+    expect(mount.sections.get('plugin:dsh-codegraph:usage')?.text).not.toContain('mcp__codegraph__codegraph_explore')
+
+    const backResident = await call(mount.routes, '/api/dsh-codegraph/settings', { method: 'POST', body: { maxMcpProcesses: -1 } })
+    expect(backResident.status).toBe(200)
+    expect(mount.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('tools.mcp__codegraph__codegraph_explore')
   })
 })
 
@@ -1897,5 +1932,487 @@ describe('弱边判定（isWeakEdge）：看边的解析置信度，不看方法
     expect(isWeakEdge('not json')).toBe(false)
     expect(isWeakEdge('null')).toBe(false)
     expect(isWeakEdge('{"confidence":"0.4"}')).toBe(false)
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * per-agent systemPrompt 使用指引生命周期（多会话隔离、动态 cwd、异常与卸载边界）
+ * ------------------------------------------------------------------ */
+
+describe('per-agent systemPrompt 使用指引生命周期', () => {
+  interface ScopedHarness {
+    routes: Map<string, CapturedRoute>
+    globalSections: Map<string, FakeSection>
+    emit(eventName: string, ...args: unknown[]): unknown[]
+    deliverAgents(list: () => unknown[]): void
+    restartRootSystemPrompt(): void
+    unload(): Promise<void>
+    setWorkingDir(session: object, cwd: string | undefined): void
+  }
+
+  function mountScopedHost(options: {
+    defaultPath: string
+    command?: string
+    withAgentsService?: boolean
+    agentsList?: () => unknown[]
+    maxMcpProcesses?: number
+  }): ScopedHarness {
+    const routes = new Map<string, CapturedRoute>()
+    const globalSections = new Map<string, FakeSection>()
+    const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+    const cleanups: Array<() => unknown> = []
+    const settingsStore: Record<string, unknown> = {}
+    const workingDirs = new WeakMap<object, string>()
+    let agentsService: { list(): unknown[] } | undefined = options.withAgentsService === true
+      ? { list: options.agentsList ?? (() => []) }
+      : undefined
+    let agentsInjectCb: ((sub: unknown) => unknown) | undefined
+    let rootPromptCb: ((sub: unknown) => unknown) | undefined
+    let rootPromptCleanup: unknown
+
+    const on = (eventName: string, listener: (...args: unknown[]) => unknown): (() => void) => {
+      const list = listeners.get(eventName) ?? []
+      list.push(listener)
+      listeners.set(eventName, list)
+      return () => {
+        const idx = list.indexOf(listener)
+        if (idx !== -1) list.splice(idx, 1)
+      }
+    }
+    const emit = (eventName: string, ...args: unknown[]): unknown[] =>
+      [...(listeners.get(eventName) ?? [])].map((fn) => fn(...args))
+
+    const workingDirectory = {
+      get(session: unknown): string | undefined {
+        return session !== null && session !== undefined && typeof session === 'object'
+          ? workingDirs.get(session)
+          : undefined
+      },
+    }
+    const settings = {
+      describe: () => [{ ns: 'codegraph', value: { ...settingsStore } }],
+      update: async (ns: string, patch: Record<string, unknown>) => {
+        if (ns !== 'codegraph') throw new Error('未知的 entry: ' + ns)
+        Object.assign(settingsStore, patch)
+        emit('loader/volatile-update')
+      },
+      configure: () => () => {},
+    }
+    const makeRootPrompt = () => ({
+      section(section: FakeSection) {
+        globalSections.set(section.name, section)
+        return () => globalSections.delete(section.name)
+      },
+    })
+    const get = (serviceName: string): unknown => {
+      if (serviceName === 'agents') return agentsService
+      if (serviceName === 'workingDirectory') return workingDirectory
+      if (serviceName === 'settings') return settings
+      return undefined
+    }
+    const effect = (fn: () => unknown): (() => void) => {
+      const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose as () => unknown)
+      return () => { if (typeof dispose === 'function') (dispose as () => unknown)() }
+    }
+    const ctx = {
+      on,
+      get,
+      effect,
+      inject(names: string[], cb: (sub: unknown) => unknown) {
+        if (names.includes('webServer')) {
+          cb({
+            effect,
+            webServer: {
+              register(route: CapturedRoute) {
+                routes.set(route.path, route)
+                return () => routes.delete(route.path)
+              },
+            },
+          })
+        }
+        if (names.includes('settings')) cb({ effect, on, get, settings })
+        if (names.includes('systemPrompt')) {
+          rootPromptCb = cb
+          rootPromptCleanup = cb({ systemPrompt: makeRootPrompt() })
+        }
+        if (names.includes('agents')) {
+          agentsInjectCb = cb
+          if (agentsService !== undefined) cb({ get, agents: agentsService })
+        }
+      },
+    }
+
+    apply(ctx as never, {
+      command: options.command ?? echoCli(),
+      defaultPath: options.defaultPath,
+      mcpIntegration: false,
+      ...(options.maxMcpProcesses === undefined ? {} : { maxMcpProcesses: options.maxMcpProcesses }),
+    } as never)
+
+    return {
+      routes,
+      globalSections,
+      emit,
+      deliverAgents(list) {
+        agentsService = { list }
+        agentsInjectCb?.({ get, agents: agentsService })
+      },
+      restartRootSystemPrompt() {
+        if (typeof rootPromptCleanup === 'function') (rootPromptCleanup as () => void)()
+        rootPromptCleanup = rootPromptCb?.({ systemPrompt: makeRootPrompt() })
+      },
+      async unload() {
+        for (const dispose of [...cleanups].reverse()) {
+          await dispose()
+        }
+        if (typeof rootPromptCleanup === 'function') {
+          await (rootPromptCleanup as () => unknown)()
+          rootPromptCleanup = undefined
+        }
+      },
+      setWorkingDir(session, cwd) {
+        if (cwd === undefined) workingDirs.delete(session)
+        else workingDirs.set(session, cwd)
+      },
+    }
+  }
+
+  function makeScopedAgent(id: string, cwd: string) {
+    const sections = new Map<string, FakeSection>()
+    const session = { id, header: { cwd } }
+    const agent = {
+      id,
+      session,
+      ctx: {
+        inject(_names: string[], cb: (sub: unknown) => unknown) {
+          const disposers: Array<() => void> = []
+          const returned = cb({
+            systemPrompt: {
+              section(section: FakeSection) {
+                sections.set(section.name, section)
+                const undo = () => sections.delete(section.name)
+                disposers.push(undo)
+                return undo
+              },
+            },
+          })
+          return {
+            dispose() {
+              if (typeof returned === 'function') (returned as () => void)()
+              for (const undo of disposers) undo()
+            },
+          }
+        },
+      },
+    }
+    return { agent, session, sections }
+  }
+
+  async function waitCliReady(routes: Map<string, CapturedRoute>): Promise<void> {
+    await waitFor(async () => (await call(routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+  }
+
+  it('已索引与未索引 agent 互不串台，且 /follow 切到未索引目录不撤销已索引 agent 指引', async () => {
+    const repoA = indexedProject('pa-iso-a-')
+    const plainB = mkdtempSync(join(sandbox, 'pa-iso-b-'))
+    const liveAgents: unknown[] = []
+    const host = mountScopedHost({ defaultPath: repoA, withAgentsService: true, agentsList: () => liveAgents })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    const a = makeScopedAgent('agent-a', repoA)
+    const b = makeScopedAgent('agent-b', plainB)
+    liveAgents.push(a.agent, b.agent)
+    host.emit('agent/created', { agent: a.agent })
+    host.emit('agent/created', { agent: b.agent })
+
+    expect([...host.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect([...a.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect([...b.sections.keys()]).toEqual([])
+
+    const followed = await call(host.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plainB } })
+    expect(followed.status).toBe(200)
+    expect([...a.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect([...b.sections.keys()]).toEqual([])
+  })
+
+  it('agents 服务迟到时撤销根 scope 兜底，改由各 agent scope 独立托管', async () => {
+    const repoA = indexedProject('pa-late-a-')
+    const plainB = mkdtempSync(join(sandbox, 'pa-late-b-'))
+    const host = mountScopedHost({ defaultPath: repoA, withAgentsService: false })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    // 无 agents 服务时保留根 scope 兜底
+    expect([...host.globalSections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
+
+    const a = makeScopedAgent('late-a', repoA)
+    const b = makeScopedAgent('late-b', plainB)
+    host.deliverAgents(() => [a.agent, b.agent])
+
+    expect([...host.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect([...a.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect([...b.sections.keys()]).toEqual([])
+  })
+
+  it('workspace-root/change 按实时 workingDirectory 增删指引，且 maxMcpProcesses 切换实时更新文案', async () => {
+    const repoA = indexedProject('pa-wrc-a-')
+    const plainB = mkdtempSync(join(sandbox, 'pa-wrc-b-'))
+    const host = mountScopedHost({ defaultPath: plainB, withAgentsService: true })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    const a = makeScopedAgent('wrc-a', plainB)
+    host.emit('agent/created', { agent: a.agent })
+    expect([...a.sections.keys()]).toEqual([])
+
+    // workingDirectory 指向已索引仓库（session.header.cwd 仍是旧目录）+ 触发 workspace-root/change
+    host.setWorkingDir(a.session, repoA)
+    host.emit('session/event', a.session, { type: 'workspace-root/change' })
+    expect([...a.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect(a.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('tools.mcp__codegraph__codegraph_explore')
+
+    // 切到按需档 → 段落正文重注册为 codegraph_explore
+    const onDemand = await call(host.routes, '/api/dsh-codegraph/settings', { method: 'POST', body: { maxMcpProcesses: 0 } })
+    expect(onDemand.status).toBe(200)
+    expect(a.sections.get('plugin:dsh-codegraph:usage')?.text).toContain('tools.codegraph_explore')
+    expect(a.sections.get('plugin:dsh-codegraph:usage')?.text).not.toContain('mcp__codegraph__codegraph_explore')
+
+    // 切回未索引工作目录 → 撤销指引
+    host.setWorkingDir(a.session, plainB)
+    host.emit('session/event', a.session, { type: 'workspace-root/change' })
+    expect([...a.sections.keys()]).toEqual([])
+  })
+
+  it('agent/disposed 清理旧实例，且迟到的同名 agent/disposed 不撤销新替换实例', async () => {
+    const repoA = indexedProject('pa-disp-a-')
+    const host = mountScopedHost({ defaultPath: repoA, withAgentsService: false })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    const a1 = makeScopedAgent('same-id', repoA)
+    const a2 = makeScopedAgent('same-id', repoA)
+    host.emit('agent/created', { agent: a1.agent })
+    host.emit('agent/created', { agent: a2.agent })
+    expect([...a1.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect([...a2.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+
+    // 迟到的旧实例 dispose 只撤销 a1，不能伤及同名替换的 a2
+    host.emit('agent/disposed', { agent: a1.agent })
+    expect([...a1.sections.keys()]).toEqual([])
+    expect([...a2.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+
+    host.emit('agent/disposed', { agent: a2.agent })
+    expect([...a2.sections.keys()]).toEqual([])
+  })
+
+  it('纯事件宿主在根 systemPrompt 重启时不丢失已活着的 agent 使用指引', async () => {
+    const repoA = indexedProject('pa-restart-a-')
+    const host = mountScopedHost({ defaultPath: repoA, withAgentsService: false })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    const a = makeScopedAgent('evt-only', repoA)
+    host.emit('agent/created', { agent: a.agent })
+    expect([...a.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+
+    host.restartRootSystemPrompt()
+    expect([...a.sections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect([...host.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
+  })
+
+  it('根 systemPrompt 尚未就绪时卸载插件：pending Cordis fiber 被彻底释放，重载零冲突', async () => {
+    const repoA = indexedProject('pa-unload-a-')
+    const root = new Context()
+    const routes = new Map<string, CapturedRoute>()
+    root.provide('webServer', {
+      register(route: CapturedRoute) {
+        routes.set(route.path, route)
+        return () => routes.delete(route.path)
+      },
+    } as never)
+    const liveAgents: unknown[] = []
+    root.provide('agents', { list: () => liveAgents } as never)
+
+    const agentFiber = await root.plugin(() => {})
+    const agent = { id: 'pending-unload', session: { id: 'pending-unload', header: { cwd: repoA } }, ctx: agentFiber.ctx }
+    liveAgents.push(agent)
+
+    const pluginFiber = await root.plugin({ name, inject, apply }, {
+      command: echoCli(),
+      defaultPath: repoA,
+      mcpIntegration: false,
+    })
+    onTestFinished(async () => {
+      await agentFiber.dispose()
+      await root.fiber.dispose()
+    })
+
+    await root.serial('agent/created' as never, { agent } as never)
+    await waitCliReady(routes)
+
+    // 在根 systemPrompt 仍未提供前卸载插件：挂在 agent.ctx 上的 pending fiber 必须随卸载释放
+    await pluginFiber.dispose()
+
+    const registeredSections = new Map<string, FakeSection>()
+    const dupErrors: string[] = []
+    root.provide('systemPrompt', {
+      section(section: FakeSection) {
+        if (registeredSections.has(section.name)) {
+          dupErrors.push(section.name)
+          throw new Error(`prompt section "${section.name}" is already registered in this scope`)
+        }
+        registeredSections.set(section.name, section)
+        return () => registeredSections.delete(section.name)
+      },
+    } as never)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect([...registeredSections.keys()]).toEqual([])
+
+    // 重载后应顺利挂载且零重名冲突
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const pluginFiber2 = await root.plugin({ name, inject, apply }, {
+        command: echoCli(),
+        defaultPath: repoA,
+        mcpIntegration: false,
+      })
+      await waitFor(() => registeredSections.has('plugin:dsh-codegraph:usage'))
+      expect(dupErrors).toEqual([])
+      expect(warnSpy.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('already registered'))).toEqual([])
+      await pluginFiber2.dispose()
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('非 fiber 形态的 agent.ctx.inject 垫片（返回裸函数或 undefined）不重复注册且销毁无残留', async () => {
+    const repoA = indexedProject('pa-shim-a-')
+    const host = mountScopedHost({ defaultPath: repoA, withAgentsService: false })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    for (const returnValue of [() => {}, undefined] as const) {
+      const regs: Array<{ name: string; active: boolean }> = []
+      const scopedPrompt = {
+        section(section: FakeSection) {
+          const rec = { name: section.name, active: true }
+          regs.push(rec)
+          return () => { rec.active = false }
+        },
+      }
+      const agent = {
+        id: 'shim-' + String(typeof returnValue),
+        session: { id: 'shim-' + String(typeof returnValue), header: { cwd: repoA } },
+        ctx: {
+          systemPrompt: scopedPrompt,
+          inject(_names: string[], cb: (sub: unknown) => unknown) {
+            cb({ systemPrompt: scopedPrompt })
+            return returnValue
+          },
+        },
+      }
+      host.emit('agent/created', { agent })
+      expect(regs).toHaveLength(1)
+      expect(regs.filter((r) => r.active)).toHaveLength(1)
+
+      host.emit('agent/disposed', { agent })
+      expect(regs.filter((r) => r.active)).toHaveLength(0)
+    }
+  })
+
+  it('错误处理对称：INACTIVE_EFFECT 隔离不再刷屏重试，瞬态回调异常回收空 fiber 后可重试成功', async () => {
+    const repoA = indexedProject('pa-err-a-')
+    const host = mountScopedHost({ defaultPath: repoA, withAgentsService: false })
+    onTestFinished(() => host.unload())
+    await waitCliReady(host.routes)
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      let failFirst = true
+      let wedgeCalls = 0
+      let wedgeDisposed = 0
+      const wedgeSections = new Map<string, FakeSection>()
+      const agentWedge = {
+        id: 'err-wedge',
+        session: { id: 'err-wedge', header: { cwd: repoA } },
+        ctx: {
+          inject(_names: string[], cb: (sub: unknown) => unknown) {
+            wedgeCalls += 1
+            const ds: Array<() => void> = []
+            cb({
+              systemPrompt: {
+                section(section: FakeSection) {
+                  if (failFirst) {
+                    failFirst = false
+                    throw new Error('transient boom')
+                  }
+                  wedgeSections.set(section.name, section)
+                  const undo = () => wedgeSections.delete(section.name)
+                  ds.push(undo)
+                  return undo
+                },
+              },
+            })
+            return {
+              dispose() {
+                wedgeDisposed += 1
+                for (const undo of ds) undo()
+              },
+            }
+          },
+        },
+      }
+
+      let inactiveCalls = 0
+      const agentInactive = {
+        id: 'err-inactive',
+        session: { id: 'err-inactive', header: { cwd: repoA } },
+        ctx: {
+          inject() {
+            inactiveCalls += 1
+            throw new CordisError('INACTIVE_EFFECT')
+          },
+        },
+      }
+
+      // 同时验证 agent/created 收到 reject 的 thenable fiber 时吞错不破坏会话创建
+      const agentRejecting = {
+        id: 'err-reject',
+        session: { id: 'err-reject', header: { cwd: repoA } },
+        ctx: {
+          inject() {
+            const p = Promise.reject(new Error('async fiber fail'))
+            return {
+              dispose() {},
+              then: p.then.bind(p),
+            }
+          },
+        },
+      }
+
+      const returned = host.emit('agent/created', { agent: agentRejecting })
+      await expect(Promise.all(returned)).resolves.toBeDefined()
+
+      host.emit('agent/created', { agent: agentWedge })
+      host.emit('agent/created', { agent: agentInactive })
+      expect(wedgeCalls).toBe(1)
+      expect(wedgeDisposed).toBe(1)
+      expect(wedgeSections.size).toBe(0)
+      expect(inactiveCalls).toBe(1)
+
+      // 连续两次 reprobe：瞬态异常在第 1 次重探即恢复，第 2 次幂等不再重调；inactive agent 已被隔离不再重试
+      await call(host.routes, '/api/dsh-codegraph/reprobe', { method: 'POST' })
+      await call(host.routes, '/api/dsh-codegraph/reprobe', { method: 'POST' })
+
+      expect(wedgeCalls).toBe(2)
+      expect([...wedgeSections.keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+      expect(inactiveCalls).toBe(1)
+      const inactiveWarns = warnSpy.mock.calls.map((c) => c.join(' ')).filter((m) => m.includes('inactive'))
+      expect(inactiveWarns).toHaveLength(1)
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })
