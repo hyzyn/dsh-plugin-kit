@@ -452,9 +452,45 @@ interface FakeSection {
   text: string
 }
 
+interface FakeAgentRecord {
+  id: string
+  agent: {
+    id: string
+    session: {
+      id: string
+      header: { cwd: string }
+    }
+    ctx: {
+      systemPrompt: {
+        section(section: FakeSection): () => void
+      }
+      inject: (
+        names: string[],
+        callback: (scope: { systemPrompt: { section(section: FakeSection): () => void } }) => void,
+      ) => { dispose: () => Promise<void> }
+    }
+  }
+  sections: Map<string, FakeSection>
+}
+
 interface FullMount {
   routes: Map<string, CapturedRoute>
-  sections: Map<string, FakeSection>
+  /** 默认 agent 实际看到的 section（全局层 + 默认 agent scope），单会话断言沿用这一视图。 */
+  readonly sections: Map<string, FakeSection>
+  /** 根 scope 的全局 section（公告段）。 */
+  globalSections: Map<string, FakeSection>
+  /** 夹具自动创建的默认会话 id（cwd = defaultPath）；多会话用例拿它做对照。 */
+  defaultAgentId: string
+  /** 某个 agent 自己的 scope 里注册的 section。 */
+  agentSections: (agentId: string) => Map<string, FakeSection>
+  /** 起一个新 agent：派发 agent/created，按它自己的 cwd 决定拿不拿 usage 段。 */
+  addAgent: (cwd: string, id?: string) => string
+  /** 销毁一个 agent：派发 agent/disposed。 */
+  removeAgent: (agentId: string) => void
+  /** 改一个 agent 的会话目录（随后由下一次 refresh 对账）。 */
+  setAgentCwd: (agentId: string, cwd: string) => void
+  /** 派发任意宿主事件（测试自己模拟 agent/created 等）。 */
+  emit: (name: string, ...args: unknown[]) => void
   settingsStore: Record<string, unknown>
   updates: Record<string, unknown>[]
   /** 子 fiber 里被吞掉的异常（真实 cordis 也会吞，但要能断言「没有异常」）。 */
@@ -465,25 +501,26 @@ interface FullMount {
 
 function mountFull(command: string, extra: Record<string, unknown> = {}, tuning?: ProbeTuning): FullMount {
   const routes = new Map<string, CapturedRoute>()
-  const sections = new Map<string, FakeSection>()
+  const globalSections = new Map<string, FakeSection>()
   const settingsStore: Record<string, unknown> = {}
   const updates: Record<string, unknown>[] = []
-  const listeners: Array<() => void> = []
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
   const errors: unknown[] = []
 
   const on = (name: string, listener: (...args: unknown[]) => void): (() => void) => {
-    if (name !== 'loader/volatile-update') return () => {}
-    const entry = listener as () => void
-    listeners.push(entry)
+    const list = listeners.get(name) ?? []
+    list.push(listener)
+    listeners.set(name, list)
     return () => {
-      const index = listeners.indexOf(entry)
-      if (index !== -1) listeners.splice(index, 1)
+      const index = list.indexOf(listener)
+      if (index !== -1) list.splice(index, 1)
     }
   }
-  /** loader 检出 volatile-only 变更后发的事件；测试里同步发，省掉真实 loader 的异步。 */
-  const emitVolatile = (): void => {
-    for (const listener of [...listeners]) listener()
+  const emit = (name: string, ...args: unknown[]): void => {
+    for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
   }
+  /** loader 检出 volatile-only 变更后发的事件；测试里同步发，省掉真实 loader 的异步。 */
+  const emitVolatile = (): void => { emit('loader/volatile-update') }
   const settings = {
     describe: () => [{ ns: 'codegraph', value: { ...settingsStore } }],
     update: async (ns: string, patch: Record<string, unknown>) => {
@@ -496,10 +533,71 @@ function mountFull(command: string, extra: Record<string, unknown> = {}, tuning?
   }
   const systemPrompt = {
     section(section: FakeSection) {
-      sections.set(section.name, section)
-      return () => sections.delete(section.name)
+      globalSections.set(section.name, section)
+      return () => {
+        if (globalSections.get(section.name) === section) globalSections.delete(section.name)
+      }
     },
   }
+
+  const agents = new Map<string, FakeAgentRecord>()
+  let agentSeq = 0
+  const addAgent = (cwd: string, id?: string): string => {
+    const agentId = id ?? `agent-${++agentSeq}`
+    const ownSections = new Map<string, FakeSection>()
+    const prompt = {
+      section(section: FakeSection) {
+        ownSections.set(section.name, section)
+        return () => {
+          if (ownSections.get(section.name) === section) ownSections.delete(section.name)
+        }
+      },
+    }
+    // 照宿主真实形状提供 agent.ctx.inject(['systemPrompt'], cb)：插件通过它在 agent 自己的
+    // scope 里注册 usage 段（dsh-file-reference-local 同款机制）。返回的 fiber dispose 时
+    // 必须把 callback 里注册的 section 一起撤掉，才能验出「agent 销毁 → section 消失」。
+    const inject = (
+      names: string[],
+      callback: (scope: { systemPrompt: { section(section: FakeSection): () => void } }) => void,
+    ): { dispose: () => Promise<void> } => {
+      const childDisposers: Array<() => void> = []
+      let disposed = false
+      if (names.includes('systemPrompt')) {
+        callback({
+          systemPrompt: {
+            section(section: FakeSection) {
+              if (disposed) return () => {}
+              const dispose = prompt.section(section)
+              childDisposers.push(dispose)
+              return dispose
+            },
+          },
+        })
+      }
+      return {
+        dispose: async () => {
+          if (disposed) return
+          disposed = true
+          for (const dispose of childDisposers.splice(0)) dispose()
+        },
+      }
+    }
+    const agent = { id: agentId, session: { id: agentId, header: { cwd } }, ctx: { systemPrompt: prompt, inject } }
+    agents.set(agentId, { id: agentId, agent, sections: ownSections })
+    emit('agent/created', { agent })
+    return agentId
+  }
+  const removeAgent = (agentId: string): void => {
+    const record = agents.get(agentId)
+    if (record === undefined) return
+    agents.delete(agentId)
+    emit('agent/disposed', { agent: record.agent })
+  }
+  const setAgentCwd = (agentId: string, cwd: string): void => {
+    const record = agents.get(agentId)
+    if (record !== undefined) record.agent.session.header.cwd = cwd
+  }
+  const agentSections = (agentId: string): Map<string, FakeSection> => agents.get(agentId)?.sections ?? new Map<string, FakeSection>()
 
   const base = { events: { on }, on, effect: (fn: () => unknown) => fn() }
   const ctx = {
@@ -529,9 +627,23 @@ function mountFull(command: string, extra: Record<string, unknown> = {}, tuning?
   // definePlugin 对外只声明两个参数；第三个是此夹具专用的探测调时入口。
   const applyWithTuning: (...args: [...ApplyArgs, ProbeTuning?]) => void = apply
   applyWithTuning(ctx as unknown as ApplyArgs[0], { command, defaultPath: project, ...extra } as ApplyArgs[1], tuning)
+  // usage 段现在按 agent scope 注册：默认起一个会话（cwd = defaultPath），
+  // 让沿用「单会话」语义的断言仍看得到默认 agent 的实际 section 表。
+  const defaultAgentId = addAgent(typeof extra.defaultPath === 'string' ? extra.defaultPath : project)
   return {
     routes,
-    sections,
+    get sections(): Map<string, FakeSection> {
+      const merged = new Map(globalSections)
+      for (const [name, section] of agentSections(defaultAgentId)) merged.set(name, section)
+      return merged
+    },
+    globalSections,
+    defaultAgentId,
+    agentSections,
+    addAgent,
+    removeAgent,
+    setAgentCwd,
+    emit,
     settingsStore,
     updates,
     errors,
@@ -577,6 +689,11 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     expect(usage).not.toContain('directory exists at the repo root')
     // 家目录陷阱要在文案里点破：~/.codegraph 是 CLI 自己的安装目录
     expect(usage).toContain('install dir does not count')
+    // 三个入口都要点名：run_code/PTC 会话只暴露原生 tools.codegraph_explore，不写它
+    // 模型看到的仍是 mcp__codegraph__*（该会话里不存在）。另两个入口是 MCP 与 shell。
+    expect(usage).toContain('tools.codegraph_explore')
+    expect(usage).toContain('mcp__codegraph__codegraph_explore')
+    expect(usage).toContain('BEFORE grep/read')
     // 两个 surface 与两条路径的参数名都要在：MCP projectPath / CLI --path
     expect(usage).toContain(`${command} explore`)
     expect(usage).toContain('projectPath')
@@ -586,12 +703,14 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
   })
 
   it('P1-a 索引门禁：未索引目录只注入公告段，usage 段不注入', async () => {
-    // 判据是「生效路径真是有效索引」：project（harness 的 defaultPath）刻意没有
-    // `.codegraph/`。以前只判 CLI 探测 + 开关，于是在没有索引的仓库里也照注入约
-    // 300 token 的用法指引——而那段话讲的正是「这个仓库有索引时该怎么做」。
+    // 判据是「该 agent 自己的 cwd 真是有效索引」：project（harness 的 defaultPath）刻意
+    // 没有 `.codegraph/`。未索引会话不该拿到用法指引。
     const mount = mountFull(echoCli())
-    await waitFor(() => mount.sections.size === 1)
+    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
     expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    // usage 不该注册在根 scope（会泄漏给所有未索引会话），默认 agent 自己的层也为空。
+    expect([...mount.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect(mount.agentSections(mount.defaultAgentId).size).toBe(0)
     // 公告段讲的是「有这张卡片」，与索引无关，不该跟着一起消失
     expect(mount.sections.get('plugin:dsh-codegraph')?.order).toBe(150)
   })
@@ -605,31 +724,53 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     const created = await call(mount.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: target } })
     expect(created.status).toBe(200)
 
-    // init 路由里那次 rt.sync() 会带上 refreshGuidance，门禁应当立刻打开
+    // init 路由里那次 rt.sync() 会带上 refreshGuidance，门禁应当立刻打开。
+    // usage 落在默认 agent 自己的 scope，根 scope 始终只有公告段。
     await waitFor(() => mount.sections.size === 2)
     expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
+    expect([...mount.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect([...mount.agentSections(mount.defaultAgentId).keys()]).toEqual(['plugin:dsh-codegraph:usage'])
   })
 
-  it('P1-a 索引门禁：跟随会话切进/切出已索引项目时 usage 段跟着增删', async () => {
-    // 判据是**生效路径**（effectiveProjectPath）：这里默认项目刻意未索引，
-    // 于是「跟随到一个已索引的会话目录」= 生效路径变已索引 → usage 出现；
-    // 会话切回未索引目录 → 生效路径回落 → usage 撤回。
+  it('P1-a 索引门禁：usage 按会话各自的 cwd 注入，切换活动会话不会撤掉已索引会话的指引', async () => {
+    // 历史缺陷：usage 是根 scope 的全局 section，门禁却读「全局最近活动会话」的生效路径。
+    // 两个会话并行时，活动会话一切走，另一个已索引会话的指引就被全局撤掉；反过来未索引
+    // 会话活动时，已索引会话也未必拿得到。现在 usage 注册在每个 agent 自己的 scope，
+    // 判据是该 agent 自己的 session.header.cwd。
     const plainDefault = mkdtempSync(join(sandbox, 'gate-follow-plain-'))
     const indexed = indexedProject('gate-follow-indexed-')
     const mount = mountFull(echoCli(), { defaultPath: plainDefault })
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+    const plainAgent = mount.defaultAgentId
+    // 默认会话在未索引目录：根 scope 只有公告，它自己的 scope 没有任何 usage。
+    expect([...mount.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect(mount.agentSections(plainAgent).size).toBe(0)
 
-    const followed = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: indexed } })
-    expect(followed.body?.effectivePath).toBe(indexed)
-    await waitFor(() => mount.sections.size === 2)
-    expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
+    // 第二个会话在已索引项目：只有它自己的 scope 拿到 usage，默认未索引会话不受影响。
+    const indexedAgent = mount.addAgent(indexed)
+    await waitFor(() => mount.agentSections(indexedAgent).has('plugin:dsh-codegraph:usage'))
+    expect([...mount.agentSections(indexedAgent).keys()]).toEqual(['plugin:dsh-codegraph:usage'])
+    expect(mount.agentSections(plainAgent).size).toBe(0)
+    expect([...mount.globalSections.keys()]).toEqual(['plugin:dsh-codegraph'])
 
-    // 切回未索引目录：生效路径回落到未索引的默认项目 → usage 段撤回
-    const back = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plainDefault } })
-    expect(back.body?.effectivePath).toBe(plainDefault)
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    // 活动会话上报切到未索引目录：旧实现会在这里全局撤掉 usage。
+    // 现在只影响全局托管行 / 默认项目，不碰任何 agent 的 section：已索引会话的指引仍在。
+    const followed = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plainDefault } })
+    expect(followed.body?.effectivePath).toBe(plainDefault)
+    expect(mount.agentSections(indexedAgent).has('plugin:dsh-codegraph:usage')).toBe(true)
+
+    // 该会话自己真的切到未索引目录：下一次 refresh 对小账时只撤它的 usage，别的会话仍在。
+    const otherIndexed = indexedProject('gate-follow-indexed-other-')
+    const otherAgent = mount.addAgent(otherIndexed)
+    await waitFor(() => mount.agentSections(otherAgent).has('plugin:dsh-codegraph:usage'))
+    mount.setAgentCwd(indexedAgent, plainDefault)
+    await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: otherIndexed } })
+    await waitFor(() => !mount.agentSections(indexedAgent).has('plugin:dsh-codegraph:usage'))
+    expect(mount.agentSections(otherAgent).has('plugin:dsh-codegraph:usage')).toBe(true)
+
+    // agent 销毁：它 scope 里的 usage 随 disposer 一起撤掉，不会留给下一个会话。
+    mount.removeAgent(otherAgent)
+    expect(mount.agentSections(otherAgent).size).toBe(0)
   })
 
   it('CLI 不可用：公告段照常注入（它讲的是卡片），usage 段不注入', async () => {
@@ -864,7 +1005,8 @@ describe('披露面守卫：公告段 ≤70 / 使用指引段 ≤600，且不背
     expect(usage.length, `使用指引段 ${usage.length} 字符（上限 600）`).toBeLessThanOrEqual(600)
     // ① 何时用它：`.codegraph/` 里要有索引库（CLI 自己的安装目录不算）
     expect(usage).toContain('.codegraph/')
-    // ② 两个入口：MCP 工具 + shell 兜底，`--path` 换项目
+    // ② 三个入口：run_code 原生工具 + MCP 工具 + shell 兜底，`--path` 换项目
+    expect(usage).toContain('tools.codegraph_explore')
     expect(usage).toContain('mcp__codegraph__codegraph_explore')
     expect(usage).toContain('--path')
     // ③ 失败怎么办：没有索引就用常规搜索，且**别**替用户跑 init

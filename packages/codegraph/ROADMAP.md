@@ -227,6 +227,8 @@
 
 **用例（5 条）**：已索引时两段都在；未索引目录只有公告段；`init` 之后同一实例内门禁立刻打开；跟随会话切进/切出已索引项目时 usage 段跟着增删；安装级开关仍能关掉任一段。
 
+> ⚠️ **更正（逐会话门禁）**：索引判据从全局 `effectiveProjectPath` 改为**每个 agent 自己的 `session.header.cwd`**，usage 段经 `agent.ctx.inject(['systemPrompt'], …)` 注册在 agent scope；根 scope 跟随最近活动会话会把已索引会话的指引撤掉、反手发给未索引会话。公告段仍是根 scope 全局段。多会话回归见 `test/cli-route.test.ts` 的「usage 按会话各自的 cwd 注入」。
+
 ### P1-b：一键诊断包 ✅
 
 **问题**：这个插件的故障几乎全是**环境性**的——PATH 里没有 CLI、`~/.codegraph` 被当成项目索引、托管行 cwd 被删、一次被强杀的 index 留下坏锁、daemon 登记的是另一个版本。这些原文散在四五个地方，而排查者最需要的恰恰是它们。
@@ -236,6 +238,8 @@
 **脱敏纪律**（真机跑过一轮才定型）：`cordis.patch.yml` 是所有 MCP 服务器共用的文件，别家的行里可能有 `headers` / `env` 凭据。所以**只摘 codegraph 相关的两个区块**，且**按键名**处理——`id` / `name` / `serverName` / `transport` / `command` / `args` / `cwd` / `disabled` 留值（这些正是排查要看的东西），其余键 `<redacted>`，`headers:` / `env:` 这类敏感键污染整棵子树（值抹掉、键名保留）。新增字段默认脱敏（fail-closed）。第一版写的「值一律替换」真机跑出来把 `serverName` 也糊了，等于没法排障——这也是为什么这条要有用例 + 变异验证。
 
 **用例（6 条）**：段落齐全；探测失败带出原文；最近失败被记录；脱敏（含变异验证：拿掉脱敏必须红）；daemon 段落（假家目录 + 5 万行日志，钉住「只读尾部」与陈旧 pid 判定）；只认 GET + 回环。
+
+> ⚠️ **更正（补丁层）**：诊断包摘补丁原文后来改为传入实际 `mcpFile`（profile 层优先，走 `profileContext.patchPath`），不再固定读 home 层；profile 层有托管块时真机不再误报「(文件不存在)」。回归见 `test/profile-layer-patch.test.ts`。
 
 **真机实测**（本机 `codegraph 1.6.0`）立即抓到一个真实形态：`~/.codegraph/daemon.pid` 记着 pid 76609 / version **1.5.0**，而该进程早已 ESRCH、`current -> versions/v1.6.0`——diagnose 会把这行原文摆出来。
 
@@ -1026,6 +1030,8 @@ restrict 没有任何收敛收益；而「前缀 / 通配」的 restrict 语义�
 **用例（17 条）**：归类（MCP 命名空间 / 各类文件工具命名 / bash 等不入分母 / 畸形输入不抛错 / 两边都沾时偏向 codegraph）；折叠与汇总（不修改入参、按项目分流、分母为 0 的 `rate` 语义、百分比与 `indexed` 标志）；事件接线（非 `tool/call`、缺 name、null / 字符串 / 缺事件对象一律不计数；子目录会话归并到仓库根、未索引项目单独一行、`bash` 不入分母、只认 GET + 回环）；诊断包里的采纳率小节；以及用**真 cordis Context** 跑一遍 `apply` 的形状检查。
 
 **宿主契约核对**（读运行时源码，不是猜）：`dsh-session/lib/index.js:1262` 的 `callbackArgs = [this, event]`——第一个参数是 Session 实例；`this.header` 是公开实例字段（`dsh-session/lib/index.js:1139`），`header.cwd` 可取。消费方形状与 `dsh-acp/lib/index.js:1102`、`dsh-agent-instructions/lib/index.js:1263` 一致。
+
+> ⚠️ **补充（PTC / 原生工具）**：采纳率与空闲回收现在也消费 `tool/ptc-dispatch`（PTC / `run_code` 的子调用只发这个事件，根 `tool/call` 只有 `run_code`）；`codegraph` 归类同时识别 MCP 命名空间 `mcp__codegraph__*` 与宿主原生 `codegraph_*`。回归见 `test/adoption.test.ts`。
 
 > ⚠️ **更正（CG66，2026-10-10）**：上面这次核对只核到「回调有**两个参数**」，**漏了事件自身的字段层级**——
 > 第二个参数是 `SessionEvent` **信封** `{ type, seq, time, data }`，`tool/call` 的工具名在 `event.data.name`。

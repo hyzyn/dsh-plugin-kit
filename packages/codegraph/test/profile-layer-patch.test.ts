@@ -150,6 +150,26 @@ function mount(config: Record<string, unknown>, profilePatchFile: string | undef
 }
 
 
+/** 直接打 GET 路由（与卡片同一入口）。 */
+async function getJson(route: { handler: (req: unknown, res: unknown) => Promise<void> }, url: string): Promise<Record<string, unknown>> {
+  const req = {
+    method: 'GET',
+    url,
+    headers: { host: '127.0.0.1:3082' },
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {},
+  }
+  let parsed: Record<string, unknown> | undefined
+  const res = {
+    writeHead() {},
+    end(text?: string) { parsed = text === undefined ? undefined : (JSON.parse(text) as Record<string, unknown>) },
+    on() {},
+    get writableEnded() { return true },
+  }
+  await route.handler(req, res)
+  return parsed ?? {}
+}
+
 /** 直接打 POST 路由（与卡片同一入口）。 */
 async function postJson(
   route: { handler: (req: unknown, res: unknown) => Promise<void> },
@@ -243,6 +263,30 @@ describe('CG70：托管行写本 profile 的层，并清掉 home 层的旧块', 
     await wait(250)
     expect(readFileSync(homePatch, 'utf8'), '内容不变').toBe(settled)
     expect(statSync(homePatch).mtimeMs, 'mtime 不变 = 真的没落盘').toBe(mtime)
+  })
+
+  it('诊断包的托管行原文读本 profile 层，而不是 home 层（真机上不再误报「文件不存在」）', async () => {
+    const dir = indexedDir('cg70-diagnose-')
+    // home 层故意不存在；插件把托管行写在 profile 层。旧实现 renderPatchExcerpt() 不传
+    // mcpFile、总是读 home 层，于是诊断包在真机上只打印「(文件不存在)」，排查最需要的
+    // 那段补丁原文反而永远看不到。
+    rmSync(homePatch, { force: true })
+    const profileDir = join(dshHome, 'profiles', 'test')
+    mkdirSync(profileDir, { recursive: true })
+    const profilePatch = join(profileDir, 'cordis.patch.yml')
+    rmSync(profilePatch, { force: true })
+    const harness = mount({ command: echoCli, defaultPath: dir, mcpScope: 'managed', announceToAgent: false, usageGuidance: false }, profilePatch)
+    await wait(250)
+    expect(readFileSync(profilePatch, 'utf8')).toContain(OWN_START)
+    expect(existsSync(homePatch)).toBe(false)
+
+    const route = harness.routes.get('/api/dsh-codegraph/diagnose')
+    expect(route).toBeDefined()
+    const capture = await getJson(route!, `/api/dsh-codegraph/diagnose?path=${encodeURIComponent(dir)}`)
+    const report = String(capture.report ?? '')
+    expect(report).toContain(`--- 托管行（${profilePatch}）---`)
+    expect(report).not.toContain('(文件不存在)')
+    expect(report).toContain('mcp-codegraph-managed')
   })
 
   it('拿不到 profileContext 时回落 home 层（最小宿主 / 老版本不能丢托管能力）', async () => {

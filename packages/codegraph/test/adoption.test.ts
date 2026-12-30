@@ -72,11 +72,16 @@ afterAll(() => {
 })
 
 describe('P1 采纳率：工具归类', () => {
-  it('codegraph 工具：MCP 命名空间命中', () => {
+  it('codegraph 工具：MCP 命名空间与宿主原生工具都命中', () => {
     expect(bucketToolCall('mcp__codegraph__codegraph_explore')).toBe('codegraph')
     // serverName 带后缀也算（未来多实例命名成 codegraph-2 之类的形状）
     expect(bucketToolCall('mcp__codegraph_2__codegraph_explore')).toBe('codegraph')
     expect(bucketToolCall('MCP__CODEGRAPH__codegraph_explore')).toBe('codegraph')
+    // PTC / run_code 会话暴露的是宿主原生 `codegraph_*`，没有 mcp__ 前缀。
+    // 不认它，这些会话里真实发生的 codegraph 调用会全落进 other，采纳率永远是 0。
+    expect(bucketToolCall('codegraph_explore')).toBe('codegraph')
+    expect(bucketToolCall('codegraph_search')).toBe('codegraph')
+    expect(bucketToolCall('CODEGRAPH_EXPLORE')).toBe('codegraph')
   })
 
   it('文件探索类：各种命名习惯都收进分母', () => {
@@ -330,7 +335,7 @@ describe('P1 采纳率：session/event 接线', () => {
     }
   }
 
-  it('只数 tool/call：其它事件类型与畸形事件一律忽略', async () => {
+  it('只数 tool/call 与 tool/ptc-dispatch：其它事件类型与畸形事件一律忽略', async () => {
     const harness = mountWithEvents()
     try {
       // 全是「不该计数」的形状：结果事件、缺 name 的调用（信封与顶层两种形状都要拦）、
@@ -342,6 +347,9 @@ describe('P1 采纳率：session/event 接线', () => {
       harness.dispatchEvent({ type: 'tool/call', data: {} })
       harness.dispatchEvent({ type: 'tool/call', data: { name: '' } })
       harness.dispatchEvent({ type: 'tool/call', data: { name: 42 } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: {} })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { name: '' } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { name: 42 } })
       harness.dispatchEvent(null)
       harness.dispatchEvent('nonsense')
       harness.emitRaw('session/event')
@@ -349,6 +357,29 @@ describe('P1 采纳率：session/event 接线', () => {
       const all = await harness.call('/api/dsh-codegraph/metrics')
       expect(all.status).toBe(200)
       expect(all.body?.summaries).toEqual([])
+    } finally {
+      harness.cleanup()
+    }
+  })
+
+  it('PTC 子调用只发 tool/ptc-dispatch：原生 codegraph_explore 必须计入 codegraph', async () => {
+    // PTC（run_code）里根 tool/call 只有 run_code；实际执行的文件探索 / codegraph 调用
+    // 走 tool/ptc-dispatch（宿主 dsh-tool-registry-ptc 在子调用落定时 append，name 在
+    // event.data 下）。旧监听只认 tool/call，会把整类会话记成「只有 run_code 没探索」；
+    // 而就算监听了它，旧 CODEGRAPH_TOOL 只认 mcp__codegraph__*，原生 codegraph_* 仍进 other。
+    const harness = mountWithEvents()
+    try {
+      harness.dispatchEvent({ type: 'tool/call', data: { turn: 1, step: 1, callId: 'call-1', name: 'run_code', arguments: '{}' } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { rootCallId: 'call-1', name: 'codegraph_explore', arguments: '{}' } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { rootCallId: 'call-1', name: 'grep', arguments: '{}' } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { rootCallId: 'call-1', name: 'read', arguments: '{}' } })
+
+      const all = await harness.call('/api/dsh-codegraph/metrics')
+      const row = (all.body?.summaries as Array<Record<string, unknown>>)?.[0]
+      expect(row?.codegraph).toBe(1)
+      expect(row?.file).toBe(2)
+      expect(row?.discovery).toBe(1)
+      expect(row?.other).toBe(1)
     } finally {
       harness.cleanup()
     }
