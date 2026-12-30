@@ -239,6 +239,8 @@
 
 **真机实测**（本机 `codegraph 1.6.0`）立即抓到一个真实形态：`~/.codegraph/daemon.pid` 记着 pid 76609 / version **1.5.0**，而该进程早已 ESRCH、`current -> versions/v1.6.0`——diagnose 会把这行原文摆出来。
 
+**补丁层对齐**：托管行改写进本 profile 层后，`/api/dsh-codegraph/diagnose` 的补丁原文摘录同步改为显式传 `renderPatchExcerpt(mcpFile)`，避免继续默认读取可能不存在的 home 层 `cordis.patch.yml` 而误报 `(文件不存在)`（回归用例在 `test/profile-layer-patch.test.ts`）。
+
 ### CG72：没有可写条目时不写盘，别把合法的 `[]` 摘成纯注释 ✅
 
 **问题**：CG67 的「只摘空根也算变化」（`repaired = !dryRun && strippedRoot && !outcome.changed`）
@@ -1035,6 +1037,8 @@ restrict 没有任何收敛收益；而「前缀 / 通配」的 restrict 语义�
 > 修法（读 `event.data?.name`，顶层留兜底）与回归用例（派发改用真实信封 `toolCallEvent()`）见
 > [DEFECTS.md CG66](./DEFECTS.md)。**教训**：核对订阅面时要连**载荷层级**一起核，并让测试用真实信封而不是
 > 手工造的扁平对象——否则守卫与被守卫的代码共享同一个错误假设。
+>
+> **补充（PTC / 按需工具口径对齐）**：`run_code` / PTC 会话中外层 `tool/call` 只记录 `run_code`，实际调用的 scoped 工具（含常驻 MCP 工具 `mcp__codegraph__*` 与按需原生工具 `codegraph_*`）由 `dsh-tool-registry-ptc` 追加为 `tool/ptc-dispatch`（载荷同样带 `data.name`）。`createMetricsCollector()` 与 MCP 空闲回收的 `lastCodegraphUse` 监听已统一经 `readToolEventName()` 消费 `tool/call` 与 `tool/ptc-dispatch`，并共用 `CODEGRAPH_TOOL`（`/^(mcp__codegraph(_|__)|codegraph_)/i`）匹配 MCP 命名空间（含大小写与带后缀 server 名）及按需原生工具（回归用例在 `test/adoption.test.ts`）。
 
 ### P1-d：索引生命周期（解锁 + 自动重建）✅
 

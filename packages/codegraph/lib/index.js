@@ -187,8 +187,11 @@ const NON_EXPLORATORY_PATTERNS = [
     /(^|_)(pdf|audio|video|media)/i,
     /^fetch/i,
 ];
-/** codegraph 工具的判定：MCP 命名空间 `mcp__<server>__<tool>`，server 为 codegraph。 */
-const CODEGRAPH_TOOL = /^mcp__codegraph(_|__)/i;
+/**
+ * codegraph 工具的判定：匹配 MCP 命名空间 `mcp__<server>__<tool>`（server 为 codegraph，
+ * 含带后缀的多实例名）与本插件在按需档（`maxMcpProcesses = 0`）注册的原生工具 `codegraph_*`。
+ */
+const CODEGRAPH_TOOL = /^(mcp__codegraph(_|__)|codegraph_)/i;
 /**
  * 纯函数：把一次工具调用归类。
  *
@@ -2532,6 +2535,31 @@ function createProjectRegistry(storePath = projectsStorePath()) {
     };
 }
 /**
+ * 从 `session/event` 信封读取工具调用名；不匹配或载荷畸形时返回 undefined。
+ *
+ * 接受两类事件：直接调用 `tool/call`，以及 `dsh-tool-registry-ptc` 追加的 `run_code` /
+ * PTC 内部子调用 `tool/ptc-dispatch`（外层 `tool/call` 只记 `run_code`，实际调用的
+ * scoped 工具记在 `tool/ptc-dispatch` 的 `data.name` 下）。
+ *
+ * CG66：`session/event` 的第二个参数是 `SessionEvent` 信封 `{ type, seq, time, data }`，
+ * 工具名在 `event.data.name`；保留顶层 `event.name` 兜底以兼容摊平载荷。没有可读名字的
+ * 事件一律丢弃，宁可少记也不污染 `other`。
+ */
+function readToolEventName(event) {
+    if (event === null || typeof event !== 'object')
+        return undefined;
+    const type = 'type' in event ? event.type : undefined;
+    if (type !== 'tool/call' && type !== 'tool/ptc-dispatch')
+        return undefined;
+    const data = 'data' in event ? event.data : undefined;
+    const dataName = data !== null && typeof data === 'object' && 'name' in data ? data.name : undefined;
+    const raw = dataName ?? ('name' in event ? event.name : undefined);
+    if (typeof raw !== 'string')
+        return undefined;
+    const trimmed = raw.trim();
+    return trimmed === '' ? undefined : trimmed;
+}
+/**
  * 创建采纳率收集器：订阅会话事件、按键归并。
  *
  * 三个刻意的设计取舍：
@@ -2545,9 +2573,8 @@ function createProjectRegistry(storePath = projectsStorePath()) {
  *     与托管行 cwd、注入门禁同一口径，所以「仪表说这个项目已索引」与「提示词确实
  *     注入了」不会打架。
  *
- * 事件载荷的读取全部做了防御（`event?.type !== 'tool/call'` 直接 return，`name`
- * 交给 `bucketToolCall` 判空）：`session/event` 是宿主公开契约，但事件表的字段在
- * 版本间有过增补，读数时不该假设形状。
+ * 事件载荷经 `readToolEventName` 统一解析（只认 `tool/call` 与 `tool/ptc-dispatch`，
+ * 畸形载荷丢弃）：`session/event` 是宿主公开契约，但字段在版本间有过增补，读数时不假设形状。
  */
 function createMetricsCollector() {
     let table = new Map();
@@ -2593,34 +2620,10 @@ function createMetricsCollector() {
         access,
         attach(ctx) {
             ctx.on('session/event', (...args) => {
-                const session = args[0];
-                const event = args[1];
-                if (event === null || typeof event !== 'object')
+                const name = readToolEventName(args[1]);
+                if (name === undefined)
                     return;
-                if (event.type !== 'tool/call')
-                    return;
-                /**
-                 * CG66：工具名在**信封的 `data` 里**，不在顶层：`session/event` 的第二个参数是
-                 * `SessionEvent` 信封 `{ type, seq, time, data }`，`tool/call` 的载荷
-                 * （`name` / `arguments` / `turn` / `step`）全在 `event.data` 下。同一订阅面的
-                 * 消费方都按这个层级读（`dsh-acp`：`event.data.turn`；`dsh-agent-instructions`
-                 * 只读顶层 `event.type`）。
-                 *
-                 * 曾经这里直读顶层 `event.name`——那是个**不存在的字段**，于是每一次真实
-                 * tool/call 都命中下面那条「畸形事件，宁可少记」的守卫被丢掉，仪表在本机上
-                 * 永远显示「还没有工具调用记录」。而 `type` **恰恰**在顶层，所以既不报错、
-                 * 也没有可疑数字：静默归零，最坏的一种错法。
-                 *
-                 * 顶层兜底（`?? event.name`）留着：宿主如果把载荷摊平送到这里，也该计上，
-                 * 而不是让同一个故障换个版本再静默一次。
-                 */
-                const name = event.data?.name ?? event.name;
-                // 没有可读名字的 tool/call 是**畸形事件**，直接丢弃而不是记进 other：
-                // 它会凭空抬高分母（「其它工具」那一列）并让「探索次数」看起来更可信，
-                // 而真实原因是事件载荷不对——宁可少记，不要记错。
-                if (typeof name !== 'string' || name.trim() === '')
-                    return;
-                table = foldToolCall(table, name, projectKeyFor(session));
+                table = foldToolCall(table, name, projectKeyFor(args[0]));
             });
         },
     };
@@ -3718,7 +3721,7 @@ generateSummary) {
                         + (mcp.note !== undefined ? ` note=${mcp.note}` : ''),
                     '',
                     '--- 托管行原文（只摘 codegraph 相关的两个区块，且已脱敏）---',
-                    ...renderPatchExcerpt(),
+                    ...renderPatchExcerpt(mcpFile),
                     '',
                     `--- codegraph 安装目录 / daemon（${codegraphHome}）---`,
                     `安装目录：${probePath(codegraphHome).exists ? '存在' : '不存在'}`,
@@ -4747,11 +4750,12 @@ const plugin = definePlugin({
                     const event = args[1];
                     if (event === null || typeof event !== 'object')
                         return;
-                    // 「用过」的判据：MCP 工具叫 `mcp__codegraph__*`，按需档的原生工具叫
-                    // `codegraph_*`——两种都要算，否则切到按需档后回收计时永远不动。
-                    if (event.type === 'tool/call') {
-                        const name = typeof event.data?.name === 'string' ? event.data.name : '';
-                        if (name.startsWith('mcp__codegraph__') || name.startsWith('codegraph_')) {
+                    // 「用过」的判据与采纳率同口径（CODEGRAPH_TOOL）：覆盖 MCP 命名空间
+                    // `mcp__codegraph__*`、按需档原生工具 `codegraph_*`，以及 `run_code` / PTC
+                    // 内部派发的 `tool/ptc-dispatch`。
+                    const toolName = readToolEventName(event);
+                    if (toolName !== undefined) {
+                        if (CODEGRAPH_TOOL.test(toolName)) {
                             lastCodegraphUse.set(sessionId, Date.now());
                         }
                         return;

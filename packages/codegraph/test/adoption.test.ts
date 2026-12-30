@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,6 +15,7 @@ import {
 import { apply } from '../src/index.js'
 // CG55：卡片侧那份文案（两份实现的口径一致性用例要用）
 import { adoptionText } from '../client-src/pure.js'
+import { rmStubDir, writeStubCli } from './stub-cli.js'
 
 /*
  * 采纳率仪表（ROADMAP P1）的两半：
@@ -48,6 +49,16 @@ function toolCallEvent(name: unknown): Record<string, unknown> {
   }
 }
 
+/** 造一个真实的 `tool/ptc-dispatch` 信封（`run_code` / PTC 内部派发的工具子调用）。 */
+function ptcDispatchEvent(name: unknown): Record<string, unknown> {
+  return {
+    type: 'tool/ptc-dispatch',
+    seq: 0,
+    time: 0,
+    data: { turn: 1, step: 1, callId: 'ptc-1', name, arguments: '{}' },
+  }
+}
+
 /*
  * 隔离（CG68）：本文件**真的调用 `apply()`**，而 `apply()` 的兜底 effect 会按
  * `dshHome()` 读写 `$DSH_HOME/cordis.patch.yml`。`DSH_HOME` 没设时那就是用户**真实的**
@@ -72,11 +83,18 @@ afterAll(() => {
 })
 
 describe('P1 采纳率：工具归类', () => {
-  it('codegraph 工具：MCP 命名空间命中', () => {
+  it('codegraph 工具：MCP 命名空间与按需原生工具都命中', () => {
     expect(bucketToolCall('mcp__codegraph__codegraph_explore')).toBe('codegraph')
     // serverName 带后缀也算（未来多实例命名成 codegraph-2 之类的形状）
     expect(bucketToolCall('mcp__codegraph_2__codegraph_explore')).toBe('codegraph')
     expect(bucketToolCall('MCP__CODEGRAPH__codegraph_explore')).toBe('codegraph')
+    // 按需档（maxMcpProcesses = 0）注册的原生工具
+    expect(bucketToolCall('codegraph_explore')).toBe('codegraph')
+    expect(bucketToolCall('codegraph_search')).toBe('codegraph')
+    expect(bucketToolCall('CODEGRAPH_EXPLORE')).toBe('codegraph')
+    // 裸词或其它 MCP server 下的同名工具不误判为 codegraph
+    expect(bucketToolCall('codegraph')).toBe('other')
+    expect(bucketToolCall('mcp__other__codegraph_explore')).toBe('other')
   })
 
   it('文件探索类：各种命名习惯都收进分母', () => {
@@ -330,11 +348,11 @@ describe('P1 采纳率：session/event 接线', () => {
     }
   }
 
-  it('只数 tool/call：其它事件类型与畸形事件一律忽略', async () => {
+  it('只数 tool/call 与 tool/ptc-dispatch：其它事件类型与畸形事件一律忽略', async () => {
     const harness = mountWithEvents()
     try {
       // 全是「不该计数」的形状：结果事件、缺 name 的调用（信封与顶层两种形状都要拦）、
-      // null / 字符串 / 缺事件对象
+      // 畸形 tool/ptc-dispatch、null / 字符串 / 缺事件对象
       harness.dispatchEvent({ type: 'tool/result', name: 'grep' })
       harness.dispatchEvent({ type: 'step/end' })
       harness.dispatchEvent({ type: 'tool/call' })
@@ -342,6 +360,10 @@ describe('P1 采纳率：session/event 接线', () => {
       harness.dispatchEvent({ type: 'tool/call', data: {} })
       harness.dispatchEvent({ type: 'tool/call', data: { name: '' } })
       harness.dispatchEvent({ type: 'tool/call', data: { name: 42 } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch' })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: {} })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { name: '' } })
+      harness.dispatchEvent({ type: 'tool/ptc-dispatch', data: { name: 42 } })
       harness.dispatchEvent(null)
       harness.dispatchEvent('nonsense')
       harness.emitRaw('session/event')
@@ -349,6 +371,29 @@ describe('P1 采纳率：session/event 接线', () => {
       const all = await harness.call('/api/dsh-codegraph/metrics')
       expect(all.status).toBe(200)
       expect(all.body?.summaries).toEqual([])
+    } finally {
+      harness.cleanup()
+    }
+  })
+
+  it('PTC / run_code：tool/ptc-dispatch 同时计入常驻 MCP 与按需原生工具，外层 run_code 归 other', async () => {
+    const harness = mountWithEvents()
+    try {
+      harness.dispatchEvent(toolCallEvent('run_code'))
+      harness.dispatchEvent(ptcDispatchEvent('mcp__codegraph__codegraph_explore'))
+      harness.dispatchEvent(ptcDispatchEvent('codegraph_explore'))
+      harness.dispatchEvent(ptcDispatchEvent('grep'))
+      harness.dispatchEvent(ptcDispatchEvent('read'))
+
+      const res = await harness.call('/api/dsh-codegraph/metrics')
+      expect(res.status).toBe(200)
+      const row = (res.body?.summaries as Array<Record<string, unknown>>)?.[0]
+      expect(row?.codegraph).toBe(2)
+      expect(row?.discovery).toBe(1)
+      expect(row?.file).toBe(2)
+      expect(row?.other).toBe(1)
+      expect(row?.discoveryRate).toBeCloseTo(2 / 3)
+      expect(row?.rate).toBeCloseTo(2 / 4)
     } finally {
       harness.cleanup()
     }
@@ -507,6 +552,96 @@ describe('P1 采纳率：session/event 接线', () => {
       expect(report).toContain('→ 50%')
     } finally {
       rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('空闲回收：tool/ptc-dispatch 中的 codegraph 调用会刷新活跃时刻（含大小写与带后缀 server 名）', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cg-adopt-idle-'))
+    mkdirSync(join(repo, '.codegraph'), { recursive: true })
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), '')
+    const echoCli = writeStubCli(repo, 'cg-idle-echo', 'console.log("1.6.0")')
+
+    const cleanups: Array<() => unknown> = []
+    const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+    const disposed: string[] = []
+    let mountedCount = 0
+    let resolveMounted!: () => void
+    const allMounted = new Promise<void>((resolve) => { resolveMounted = resolve })
+
+    const makeAgent = (id: string) => ({
+      id,
+      session: { id, header: { cwd: repo } },
+      ctx: {
+        plugin: () => {
+          mountedCount += 1
+          if (mountedCount === 4) resolveMounted()
+          return { dispose: () => { disposed.push(id) } }
+        },
+      },
+    })
+
+    // 只伪造 interval 与 Date：动态 import('@deepseek-ai/dsh-mcp-client') 与 CLI 探测仍走真实 setTimeout
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    vi.setSystemTime(new Date('2026-06-01T00:00:00.000Z'))
+    try {
+      const ctx = {
+        effect(fn: () => unknown) {
+          const cleanup = fn()
+          if (typeof cleanup === 'function') cleanups.push(cleanup as () => unknown)
+        },
+        on(name: string, listener: (...args: unknown[]) => unknown) {
+          const list = listeners.get(name) ?? []
+          list.push(listener)
+          listeners.set(name, list)
+          return () => {}
+        },
+        get(name: string) {
+          return name === 'agents' ? { list: () => [] } : undefined
+        },
+        inject() {},
+      }
+      apply(ctx as never, {
+        command: echoCli,
+        defaultPath: repo,
+        mcpScope: 'per-agent',
+        maxMcpProcesses: 8,
+        idleRecycleMinutes: 30,
+        summaryAi: false,
+        announceToAgent: false,
+        usageGuidance: false,
+      })
+
+      const fire = (name: string, ...args: unknown[]) => {
+        for (const listener of listeners.get(name) ?? []) listener(...args)
+      }
+
+      for (const id of ['ptc-mcp', 'ptc-native', 'ptc-suffix', 'ptc-idle']) {
+        fire('agent/created', { agent: makeAgent(id) })
+      }
+      await allMounted
+
+      vi.advanceTimersByTime(20 * 60_000)
+      expect(disposed, '未满 30 分钟前不应回收').toEqual([])
+
+      fire('session/event', { id: 'ptc-mcp', header: { cwd: repo } }, ptcDispatchEvent('mcp__codegraph__codegraph_explore'))
+      fire('session/event', { id: 'ptc-native', header: { cwd: repo } }, ptcDispatchEvent('codegraph_explore'))
+      fire('session/event', { id: 'ptc-suffix', header: { cwd: repo } }, ptcDispatchEvent('MCP__CODEGRAPH_2__codegraph_explore'))
+      fire('session/event', { id: 'ptc-idle', header: { cwd: repo } }, ptcDispatchEvent('grep'))
+
+      vi.advanceTimersByTime(15 * 60_000)
+      expect(disposed, '满 35 分钟时仅未调 codegraph 的对照组被回收').toEqual(['ptc-idle'])
+
+      vi.advanceTimersByTime(20 * 60_000)
+      expect(disposed.slice().sort(), '刷新后的 30 分钟窗口到期后应全部回收').toEqual([
+        'ptc-idle',
+        'ptc-mcp',
+        'ptc-native',
+        'ptc-suffix',
+      ])
+    } finally {
+      for (const cleanup of cleanups) cleanup()
+      vi.useRealTimers()
+      rmStubDir(repo)
     }
   })
 

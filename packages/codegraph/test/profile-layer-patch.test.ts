@@ -312,4 +312,46 @@ describe('CG70：托管行写本 profile 的层，并清掉 home 层的旧块', 
     expect(profileText, 'per-agent 下不该有启用的托管行').not.toContain('mcp-codegraph-managed')
     expect(readFileSync(homePatch, 'utf8'), 'home 层的旧块仍被清掉').not.toContain(OWN_START)
   })
+
+  it('/diagnose 读取本 profile 层的 cordis.patch.yml，而不是回落到不存在的 home 层', async () => {
+    const dir = indexedDir('cg70-diagnose-')
+    rmSync(homePatch, { force: true })
+    const profileDir = join(dshHome, 'profiles', 'test-diagnose')
+    mkdirSync(profileDir, { recursive: true })
+    const profilePatch = join(profileDir, 'cordis.patch.yml')
+    rmSync(profilePatch, { force: true })
+
+    const mounted = mount(
+      { command: echoCli, defaultPath: dir, mcpScope: 'managed', announceToAgent: false, usageGuidance: false },
+      profilePatch,
+    )
+    expect(existsSync(profilePatch), '前提：profile 层已写入托管行').toBe(true)
+    expect(existsSync(homePatch), '前提：home 层补丁不存在').toBe(false)
+
+    const diagnoseRoute = mounted.routes.get('/api/dsh-codegraph/diagnose')
+    expect(diagnoseRoute, '未注册 /diagnose 路由').toBeDefined()
+
+    let body: Record<string, unknown> | undefined
+    const res = {
+      writeHead() {},
+      end(text?: string) { body = text === undefined ? undefined : (JSON.parse(text) as Record<string, unknown>) },
+      on() {},
+      get writableEnded() { return true },
+    }
+    await diagnoseRoute!.handler(
+      {
+        method: 'GET',
+        url: `/api/dsh-codegraph/diagnose?path=${encodeURIComponent(dir)}`,
+        headers: { host: '127.0.0.1:3082' },
+        socket: { remoteAddress: '127.0.0.1' },
+        async *[Symbol.asyncIterator]() {},
+      },
+      res,
+    )
+
+    const report = String(body?.report ?? '')
+    expect(report).toContain(`--- 托管行（${profilePatch}）---`)
+    expect(report).toContain('mcp-codegraph-managed')
+    expect(report).not.toContain('(文件不存在)')
+  })
 })
