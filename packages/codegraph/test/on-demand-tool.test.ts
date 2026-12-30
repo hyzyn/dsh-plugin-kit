@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest'
 import { apply, inject, name } from '../src/index.js'
 import { rmStubDir, writeStubCli } from './stub-cli.js'
 
-const sandbox = mkdtempSync(join(tmpdir(), 'dsh-cg-ondemand-'))
+const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-cg-ondemand-')))
 const dshHome = join(sandbox, 'dsh-home')
 const originalDshHome = process.env.DSH_HOME
 
