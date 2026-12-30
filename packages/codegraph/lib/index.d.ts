@@ -668,24 +668,4 @@ export declare function describeMcpToolState(input: {
     /** per-agent 已挂载的 agent 数。 */
     mounts: number;
 }): McpToolState;
-/**
- * 使用指引段（order 151）：只保留**模型真要执行**的三条，≤600 字符（`test/cli-route.test.ts`
- * 有长度守卫）。
- *
- *  1. 何时用它：仓库根有 `.codegraph/` 索引库才算（CLI 自己的 `~/.codegraph` 安装目录
- *     不算——只看目录存在会把家目录判成已索引项目，于是模型去调一个必然报
- *     "No CodeGraph project is loaded" 的工具）；
- *  2. 两个入口：随运行模式对齐真实可见工具名——常驻 MCP 档给 `mcp__codegraph__codegraph_explore`
- *     （PTC `run_code` 内为 `tools.mcp__codegraph__codegraph_explore`，按需传 `projectPath`），
- *     按需档（`maxMcpProcesses = 0`）给本插件动态注册的原生工具 `codegraph_explore`
- *     （PTC `run_code` 内为 `tools.codegraph_explore`，可选 `path`），外加 shell 兜底（`--path`）；
- *  3. 失败怎么办：没有索引就用常规搜索，**别替用户跑 `codegraph init`**（索引是用户的决定）。
- *
- * shell 兜底里的命令名按 `command` 配置渲染，不写死 `codegraph`（安装级旋钮）；`init`
- * 那句刻意保留字面 `codegraph init`——它指的是「上游那个动作」，与用户配的路径无关。
- *
- * 长度口径：默认命令名下常驻档 515 字符、按需档 472 字符（均 ≤520），留出 ≥80 字符余量给
- * 「`command` 被配成绝对路径」那一档（82 字符命令名组装后 ≤588，仍 ≤600）。
- */
-export declare const codegraphUsageGuidance: (command: string, onDemand?: boolean) => string;
 export declare const name: string, inject: string[] | undefined, apply: (ctx: Context, config?: Config | undefined) => void;
