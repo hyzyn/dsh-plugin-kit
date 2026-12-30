@@ -229,6 +229,8 @@
 
 ### P1-b：一键诊断包 ✅
 
+> `/diagnose` 的托管行状态和脱敏摘录现读同一份补丁，见 `test/profile-layer-patch.test.ts`。
+
 **问题**：这个插件的故障几乎全是**环境性**的——PATH 里没有 CLI、`~/.codegraph` 被当成项目索引、托管行 cwd 被删、一次被强杀的 index 留下坏锁、daemon 登记的是另一个版本。这些原文散在四五个地方，而排查者最需要的恰恰是它们。
 
 **做法**：`GET /api/dsh-codegraph/diagnose`（只认 GET + 回环）返回 `{ path, report }`，`report` 是一段可直接复制的纯文本，含：版本/平台、CLI 探测实测原文、超时与 `indexForce`、目标路径的索引状态与 `.codegraph/` 条目、生效/上报/默认路径与两个开关、托管行状态、**脱敏后**的补丁区块原文、`~/.codegraph` 的 daemon 登记（pid / root / version / 存活）与日志尾 40 行、最近一次 CLI 失败。卡片工具栏加「诊断包」按钮（独立忙态），结果用 `<details>` 展开 + 「复制」（Clipboard API 不可用时如实说明并让用户手抄）。另外把 `failCli` / `failIndex` 接上「最近一次失败」的记录。
@@ -238,8 +240,6 @@
 **用例（6 条）**：段落齐全；探测失败带出原文；最近失败被记录；脱敏（含变异验证：拿掉脱敏必须红）；daemon 段落（假家目录 + 5 万行日志，钉住「只读尾部」与陈旧 pid 判定）；只认 GET + 回环。
 
 **真机实测**（本机 `codegraph 1.6.0`）立即抓到一个真实形态：`~/.codegraph/daemon.pid` 记着 pid 76609 / version **1.5.0**，而该进程早已 ESRCH、`current -> versions/v1.6.0`——diagnose 会把这行原文摆出来。
-
-**补丁层对齐**：托管行改写进本 profile 层后，`/api/dsh-codegraph/diagnose` 的补丁原文摘录同步改为显式传 `renderPatchExcerpt(mcpFile)`，避免继续默认读取可能不存在的 home 层 `cordis.patch.yml` 而误报 `(文件不存在)`（回归用例在 `test/profile-layer-patch.test.ts`）。
 
 ### CG72：没有可写条目时不写盘，别把合法的 `[]` 摘成纯注释 ✅
 
@@ -1000,6 +1000,8 @@ restrict 没有任何收敛收益；而「前缀 / 通配」的 restrict 语义�
 
 ### P1-c：采纳率仪表 ✅
 
+> 下文「只数 `tool/call`」是初版口径。现也统计 `tool/ptc-dispatch`，采纳率和空闲回收都识别 MCP 与按需原生工具，见 `test/adoption.test.ts`。
+
 **问题**：在此之前插件 `inject: []`，一个事件都不接——「提示词该收紧还是放松」「要不要做前置注入」全靠感觉。
 
 **做法**：订阅宿主既有的 `session/event`（只数 `tool/call`，与 `dsh-agent-instructions` / `dsh-acp` 同一公开订阅面），按键归并成 `codegraph` / `file` / `other` 三桶，暴露 `GET /api/dsh-codegraph/metrics`，卡片显示一行「采纳率」，同一份数据也进诊断包。纯判定（`bucketToolCall` / `foldToolCall` / `summarizeAdoption` / `describeAdoption`）全在宿主半体导出，直接进 vitest。
@@ -1037,8 +1039,6 @@ restrict 没有任何收敛收益；而「前缀 / 通配」的 restrict 语义�
 > 修法（读 `event.data?.name`，顶层留兜底）与回归用例（派发改用真实信封 `toolCallEvent()`）见
 > [DEFECTS.md CG66](./DEFECTS.md)。**教训**：核对订阅面时要连**载荷层级**一起核，并让测试用真实信封而不是
 > 手工造的扁平对象——否则守卫与被守卫的代码共享同一个错误假设。
->
-> **补充（PTC / 按需工具口径对齐）**：`run_code` / PTC 会话中外层 `tool/call` 只记录 `run_code`，实际调用的 scoped 工具（含常驻 MCP 工具 `mcp__codegraph__*` 与按需原生工具 `codegraph_*`）由 `dsh-tool-registry-ptc` 追加为 `tool/ptc-dispatch`（载荷同样带 `data.name`）。`createMetricsCollector()` 与 MCP 空闲回收的 `lastCodegraphUse` 监听已统一经 `readToolEventName()` 消费 `tool/call` 与 `tool/ptc-dispatch`，并共用 `CODEGRAPH_TOOL`（`/^(mcp__codegraph(_|__)|codegraph_)/i`）匹配 MCP 命名空间（含大小写与带后缀 server 名）及按需原生工具（回归用例在 `test/adoption.test.ts`）。
 
 ### P1-d：索引生命周期（解锁 + 自动重建）✅
 

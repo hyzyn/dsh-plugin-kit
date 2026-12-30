@@ -150,19 +150,18 @@ function mount(config: Record<string, unknown>, profilePatchFile: string | undef
 }
 
 
-/** 直接打 POST 路由（与卡片同一入口）。 */
-async function postJson(
-  route: { handler: (req: unknown, res: unknown) => Promise<void> },
-  payload: unknown,
-  url: string,
-): Promise<Record<string, unknown>> {
-  const body = JSON.stringify(payload)
+/** 与卡片同一入口，有载荷时用 POST。 */
+async function requestJson(mounted: Harness, path: string, payload?: unknown): Promise<Record<string, unknown>> {
+  const url = '/api/dsh-codegraph/' + path
+  const route = mounted.routes.get(url)
+  expect(route, '未注册 ' + url).toBeDefined()
+  const body = JSON.stringify(payload) ?? ''
   const req = {
-    method: 'POST',
+    method: body ? 'POST' : 'GET',
     url,
     headers: { host: '127.0.0.1:3082', 'content-type': 'application/json', 'content-length': String(body.length) },
     socket: { remoteAddress: '127.0.0.1' },
-    async *[Symbol.asyncIterator]() { yield Buffer.from(body) },
+    async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(body) },
   }
   let parsed: Record<string, unknown> | undefined
   const res = {
@@ -171,12 +170,12 @@ async function postJson(
     on() {},
     get writableEnded() { return true },
   }
-  await route.handler(req, res)
+  await route!.handler(req, res)
   return parsed ?? {}
 }
 
 describe('CG70：托管行写本 profile 的层，并清掉 home 层的旧块', () => {
-  it('写进 profileContext.patchPath，而不是 home 层', async () => {
+  it('托管行写进 profileContext.patchPath，/diagnose 从同一层摘录', async () => {
     const dir = indexedDir('cg70-write-')
     rmSync(homePatch, { force: true })
     const profileDir = join(dshHome, 'profiles', 'test')
@@ -184,12 +183,17 @@ describe('CG70：托管行写本 profile 的层，并清掉 home 层的旧块', 
     const profilePatch = join(profileDir, 'cordis.patch.yml')
     rmSync(profilePatch, { force: true })
 
-    mount({ command: echoCli, defaultPath: dir, mcpScope: 'managed', announceToAgent: false, usageGuidance: false }, profilePatch)
+    const mounted = mount({ command: echoCli, defaultPath: dir, mcpScope: 'managed', announceToAgent: false, usageGuidance: false }, profilePatch)
     await wait(250)
 
     expect(existsSync(profilePatch), 'profile 层应当被写入').toBe(true)
     expect(readFileSync(profilePatch, 'utf8'), 'profile 层里应有本插件的托管块').toContain(OWN_START)
-    expect(existsSync(homePatch) && readFileSync(homePatch, 'utf8').includes(OWN_START), 'home 层不该再出现托管块').toBe(false)
+    expect(existsSync(homePatch), 'home 层补丁不存在').toBe(false)
+
+    const { report } = await requestJson(mounted, 'diagnose')
+    expect(report).toContain(`--- 托管行（${profilePatch}）---`)
+    expect(report).toContain('mcp-codegraph-managed')
+    expect(report).not.toContain('(文件不存在)')
   })
 
   it('home 层里已有的旧块会被清掉（迁移），别人的内容一个字节不碰', async () => {
@@ -274,14 +278,12 @@ describe('CG70：托管行写本 profile 的层，并清掉 home 层的旧块', 
     expect(before, '前提：一开始就有真行').toContain('mcp-codegraph-managed')
 
     // 切 per-agent（挂起）→ 再切回 managed（恢复）
-    const settingsRoute = mounted.routes.get('/api/dsh-codegraph/settings')
-    expect(settingsRoute, '未注册 /settings 路由').toBeDefined()
-    await postJson(settingsRoute!, { mcpScope: 'per-agent' }, '/api/dsh-codegraph/settings')
+    await requestJson(mounted, 'settings', { mcpScope: 'per-agent' })
     await wait(300)
     const suspended = readFileSync(profilePatch, 'utf8')
     expect(suspended, '挂起后应只剩空占位').toContain('- insert: []')
 
-    await postJson(settingsRoute!, { mcpScope: 'managed' }, '/api/dsh-codegraph/settings')
+    await requestJson(mounted, 'settings', { mcpScope: 'managed' })
     await wait(300)
     const after = readFileSync(profilePatch, 'utf8')
 
@@ -311,47 +313,5 @@ describe('CG70：托管行写本 profile 的层，并清掉 home 层的旧块', 
     const profileText = existsSync(profilePatch) ? readFileSync(profilePatch, 'utf8') : ''
     expect(profileText, 'per-agent 下不该有启用的托管行').not.toContain('mcp-codegraph-managed')
     expect(readFileSync(homePatch, 'utf8'), 'home 层的旧块仍被清掉').not.toContain(OWN_START)
-  })
-
-  it('/diagnose 读取本 profile 层的 cordis.patch.yml，而不是回落到不存在的 home 层', async () => {
-    const dir = indexedDir('cg70-diagnose-')
-    rmSync(homePatch, { force: true })
-    const profileDir = join(dshHome, 'profiles', 'test-diagnose')
-    mkdirSync(profileDir, { recursive: true })
-    const profilePatch = join(profileDir, 'cordis.patch.yml')
-    rmSync(profilePatch, { force: true })
-
-    const mounted = mount(
-      { command: echoCli, defaultPath: dir, mcpScope: 'managed', announceToAgent: false, usageGuidance: false },
-      profilePatch,
-    )
-    expect(existsSync(profilePatch), '前提：profile 层已写入托管行').toBe(true)
-    expect(existsSync(homePatch), '前提：home 层补丁不存在').toBe(false)
-
-    const diagnoseRoute = mounted.routes.get('/api/dsh-codegraph/diagnose')
-    expect(diagnoseRoute, '未注册 /diagnose 路由').toBeDefined()
-
-    let body: Record<string, unknown> | undefined
-    const res = {
-      writeHead() {},
-      end(text?: string) { body = text === undefined ? undefined : (JSON.parse(text) as Record<string, unknown>) },
-      on() {},
-      get writableEnded() { return true },
-    }
-    await diagnoseRoute!.handler(
-      {
-        method: 'GET',
-        url: `/api/dsh-codegraph/diagnose?path=${encodeURIComponent(dir)}`,
-        headers: { host: '127.0.0.1:3082' },
-        socket: { remoteAddress: '127.0.0.1' },
-        async *[Symbol.asyncIterator]() {},
-      },
-      res,
-    )
-
-    const report = String(body?.report ?? '')
-    expect(report).toContain(`--- 托管行（${profilePatch}）---`)
-    expect(report).toContain('mcp-codegraph-managed')
-    expect(report).not.toContain('(文件不存在)')
   })
 })
