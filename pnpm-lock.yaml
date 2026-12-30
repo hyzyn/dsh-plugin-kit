@@ -15,7 +15,7 @@ importers:
         specifier: link:scripts/dsh-peer-stub
         version: link:scripts/dsh-peer-stub
       '@hyzyn/dsh-codegraph':
-        specifier: 0.8.8
+        specifier: 0.8.9
         version: link:packages/codegraph
       '@hyzyn/dsh-docker':
         specifier: 0.18.8
@@ -67,7 +67,7 @@ importers:
         specifier: link:../../scripts/dsh-peer-stub
         version: link:../../scripts/dsh-peer-stub
       '@hyzyn/dsh-codegraph':
-        specifier: 0.8.8
+        specifier: 0.8.9
         version: link:../codegraph
       '@hyzyn/dsh-docker':
         specifier: 0.18.8
