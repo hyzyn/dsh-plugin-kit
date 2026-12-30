@@ -20,7 +20,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, CordisError } from '@deepseek-ai/cordis'
 import * as kit from '@hyzyn/dsh-kit'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
@@ -869,6 +869,32 @@ describe('披露面守卫：公告段 ≤70 / 使用指引段 ≤600，且不背
     expect(usage).toContain('--path')
     // ③ 失败怎么办：没有索引就用常规搜索，且**别**替用户跑 init
     expect(usage).toContain("don't run")
+  })
+
+  it.each([['codegraph', 520], ['x'.repeat(82), 600]] as const)('命令 %s：根兜底随档位切换，指引 ≤%i 字符', async (command, limit) => {
+    const spawn = kit.spawnPortable
+    const probe = vi.spyOn(kit, 'spawnPortable').mockImplementation((_cmd, args, opts) => spawn(echoCli(), args, opts))
+    onTestFinished(() => probe.mockRestore())
+    const mount = mountFull(command, { defaultPath: indexed(), mcpIntegration: false })
+    const text = () => mount.sections.get('plugin:dsh-codegraph:usage')?.text ?? ''
+    await waitFor(() => !!text())
+    const resident = text()
+    expect(resident).toContain('`mcp__codegraph__codegraph_explore`')
+    expect(resident).toContain('tools.mcp__codegraph__codegraph_explore')
+    expect(resident).toContain('projectPath')
+    expect(resident).not.toContain('tools.codegraph_explore')
+    mount.dispatch('codegraph', { maxMcpProcesses: 0 })
+    expect(text()).toContain('`codegraph_explore`')
+    expect(text()).toContain('tools.codegraph_explore')
+    expect(text()).toContain('`path`')
+    expect(text()).not.toContain('mcp__codegraph__')
+    for (const usage of [resident, text()]) {
+      expect(usage).toContain(command + ' explore')
+      expect(usage).toContain('run_code')
+      expect(usage.length).toBeLessThanOrEqual(limit)
+    }
+    mount.dispatch('codegraph', { maxMcpProcesses: -1 })
+    expect(text()).toBe(resident)
   })
 })
 
@@ -1897,5 +1923,203 @@ describe('弱边判定（isWeakEdge）：看边的解析置信度，不看方法
     expect(isWeakEdge('not json')).toBe(false)
     expect(isWeakEdge('null')).toBe(false)
     expect(isWeakEdge('{"confidence":"0.4"}')).toBe(false)
+  })
+})
+
+describe('per-agent 使用指引', () => {
+  const usage = 'plugin:dsh-codegraph:usage'
+  const resident = 'tools.mcp__codegraph__codegraph_explore'
+
+  function prompt() {
+    const sections = new Map<string, FakeSection>()
+    const section = vi.fn((value: FakeSection) => {
+      if (sections.has(value.name)) throw new Error('重复注册 ' + value.name)
+      sections.set(value.name, value)
+      return () => sections.delete(value.name)
+    })
+    return { section, sections, text: () => sections.get(usage)?.text }
+  }
+
+  function agent(cwd: string, id = 'same-id') {
+    return { id, session: { id, header: { cwd } }, ctx: { systemPrompt: prompt() } }
+  }
+
+  async function scopedHost() {
+    const { ctx, routes } = routeHost()
+    onTestFinished(() => ctx.fiber.dispose())
+    const repo = indexedProject('agent-')
+    const root = prompt()
+    const detach = ctx.provide('systemPrompt', root as never)
+    const live = new Map<object, string>()
+    ctx.provide('workingDirectory', { get: (s: object) => live.get(s) } as never)
+    const value = {}
+    ctx.provide('settings', {
+      describe: () => [{ ns: 'codegraph', value }],
+      update: async (_ns: string, patch: object) => { Object.assign(value, patch) },
+      configure: () => () => {},
+    } as never)
+    const plugin = await ctx.plugin({ name, inject, apply }, {
+      command: echoCli(), defaultPath: repo, mcpIntegration: false, mcpScope: 'managed',
+    })
+    await waitFor(() => !!root.text())
+    const post = async (route: string, body = {}) => {
+      expect((await call(routes, '/api/dsh-codegraph/' + route, { method: 'POST', body })).status).toBe(200)
+    }
+    const events = ctx as unknown as {
+      serial(name: 'agent/created', payload: { agent: unknown }): Promise<unknown>
+      emit(name: string, ...args: unknown[]): void
+    }
+    return {
+      ctx, repo, root, detach, post, plugin,
+      create: (agent: unknown) => events.serial('agent/created', { agent }),
+      dispose: (agent: unknown) => events.emit('agent/disposed', { agent }),
+      change(session: object, cwd: string) {
+        live.set(session, cwd)
+        events.emit('session/event', session, { type: 'workspace-root/change' })
+      },
+    }
+  }
+
+  it('agents 迟到即撤根兜底，切换活动会话不影响其他会话', async () => {
+    const { ctx, repo, root, post } = await scopedHost()
+    const a = agent(repo, 'a')
+    const b = agent(project, 'b')
+    ctx.provide('agents', { list: () => [a, b] } as never)
+    await waitFor(() => !root.text())
+    expect([...root.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect(a.ctx.systemPrompt.text()).toContain(resident)
+    expect(b.ctx.systemPrompt.text()).toBeUndefined()
+    await post('follow', { path: project })
+    expect(a.ctx.systemPrompt.text()).toContain(resident)
+    expect(b.ctx.systemPrompt.section).not.toHaveBeenCalled()
+  })
+
+  it('纯事件宿主按对象回收，同名替换和根 systemPrompt 重启后仍跟随实时目录和档位', async () => {
+    const { ctx, repo, root, detach, change, create, dispose, post } = await scopedHost()
+    const old = agent(repo)
+    const next = agent(repo)
+    await create(old)
+    expect(root.text()).toBeUndefined()
+    await create(next)
+    expect(old.ctx.systemPrompt.text()).toContain(resident)
+    dispose(old)
+    expect(old.ctx.systemPrompt.text()).toBeUndefined()
+    expect(next.ctx.systemPrompt.text()).toContain(resident)
+    await detach()
+    ctx.provide('systemPrompt', root as never)
+    await waitFor(() => root.sections.has('plugin:dsh-codegraph'))
+    expect(root.text()).toBeUndefined()
+    change(next.session, project)
+    expect(next.ctx.systemPrompt.text()).toBeUndefined()
+    change(next.session, repo)
+    expect(next.ctx.systemPrompt.text()).toContain(resident)
+    await post('settings', { maxMcpProcesses: 0 })
+    expect(next.ctx.systemPrompt.text()).toContain('tools.codegraph_explore')
+    await post('settings', { maxMcpProcesses: -1 })
+    expect(next.ctx.systemPrompt.text()).toContain(resident)
+    dispose(next)
+    expect(next.ctx.systemPrompt.text()).toBeUndefined()
+  })
+
+  it('根 systemPrompt 就绪前卸载不遗留 Cordis fiber，重载只注册一次', async () => {
+    const { ctx, routes } = routeHost()
+    onTestFinished(() => ctx.fiber.dispose())
+    const a = { ...agent(indexedProject('pending-')), ctx: (await ctx.plugin(() => {})).ctx }
+    ctx.provide('agents', { list: () => [a] } as never)
+    const mount = () => ctx.plugin({ name, inject, apply }, {
+      command: echoCli(), defaultPath: project, mcpIntegration: false, announceToAgent: false,
+    })
+    const first = await mount()
+    await waitFor(async () => (await call(routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+    await first.dispose()
+    const api = prompt()
+    ctx.provide('systemPrompt', api as never)
+    await ctx.inject(['systemPrompt'], () => {})
+    expect(api.section).not.toHaveBeenCalled()
+    const second = await mount()
+    await waitFor(() => !!api.text())
+    expect(api.section).toHaveBeenCalledTimes(1)
+    await second.dispose()
+    expect(api.text()).toBeUndefined()
+  })
+
+  it('inject 已执行回调时，即使只返回函数或 undefined 也不重复注册', async () => {
+    const { repo, create, dispose } = await scopedHost()
+    for (const handle of [() => {}, undefined]) {
+      const systemPrompt = prompt()
+      const ctx = {
+        systemPrompt,
+        inject(_: string[], cb: (scope: object) => void) {
+          cb({ systemPrompt })
+          return handle
+        },
+      }
+      const a = { ...agent(repo), ctx }
+      await create(a)
+      expect(systemPrompt.section).toHaveBeenCalledTimes(1)
+      dispose(a)
+      expect(systemPrompt.text()).toBeUndefined()
+    }
+  })
+
+  it('隔离失活上下文，回收瞬态失败的 fiber，重探可恢复且不重复挂载', async () => {
+    const { repo, create, post } = await scopedHost()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => warn.mockRestore())
+    const inactive = vi.fn(() => { throw new CordisError('INACTIVE_EFFECT') })
+    await create({ ...agent(repo), ctx: { inject: inactive } })
+    const dead = prompt()
+    dead.section.mockImplementation(() => { throw new Error('inactive context') })
+    await create({ ...agent(repo), ctx: { systemPrompt: dead } })
+    const api = prompt()
+    api.section.mockImplementationOnce(() => { throw new Error('transient') })
+    const dispose = vi.fn()
+    const inject = vi.fn((_: string[], cb: (scope: object) => void) => {
+      cb({ systemPrompt: api })
+      return { dispose }
+    })
+    await create({ ...agent(repo), ctx: { inject } })
+    expect(dispose).toHaveBeenCalledTimes(1)
+    expect(api.text()).toBeUndefined()
+    await post('reprobe')
+    expect(api.text()).toContain(resident)
+    await post('reprobe')
+    expect(inject).toHaveBeenCalledTimes(2)
+    expect(inactive).toHaveBeenCalledTimes(1)
+    expect(dead.section).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls.filter((args) => /inactive/i.test(args.join(' ')))).toHaveLength(2)
+  })
+
+  it('插件卸载等待活跃和已收到 disposed 事件的两组 fiber', async () => {
+    const { repo, create, dispose, plugin } = await scopedHost()
+    const done = vi.fn()
+    const stop = vi.fn(async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      done()
+    })
+    const ctx = { inject: () => ({ dispose: stop }) }
+    const first = { ...agent(repo), ctx }
+    await create(first)
+    await create({ ...agent(repo), ctx })
+    dispose(first)
+    expect(stop).toHaveBeenCalledOnce()
+    await plugin.dispose()
+    expect(done).toHaveBeenCalledTimes(2)
+  })
+
+  it('等待 thenable，异步失败不拒绝会话创建，重探时重新挂载', async () => {
+    const { repo, create, post } = await scopedHost()
+    const api = prompt()
+    const dispose = vi.fn()
+    const then = vi.fn((_resolve: unknown, reject: (e: Error) => void) => reject(new Error('async failure')))
+    const inject = vi.fn((_: string[], cb: (scope: object) => void) => {
+      cb({ systemPrompt: api })
+      return { dispose }
+    }).mockImplementationOnce(() => ({ dispose, then }))
+    await create({ ...agent(repo), ctx: { inject } })
+    expect(then).toHaveBeenCalledOnce()
+    expect(dispose).toHaveBeenCalledOnce()
+    await post('reprobe')
+    expect(api.text()).toContain(resident)
   })
 })
