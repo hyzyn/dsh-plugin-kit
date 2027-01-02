@@ -15,13 +15,13 @@
 - **默认 per-agent MCP 隔离**（`mcpScope` 默认 `'per-agent'`；显式写 `'managed'` 即回滚到旧行为）：每个 agent 在自己的 Cordis scope 里挂一份独立的 `dsh-mcp-client`，`cwd` 固定为它会话目录解析出的索引根——多项目并行不再共享一个全局 cwd，也不再需要「写盘 → 热加载 → 重建连接」那条链；全局托管行会被**挂起**（`disabled: true`，切回 managed 自动恢复）。代价是每个已索引会话一个子进程（实测空 Node 基线约 40MB）。**会话目录没有可用索引时该 agent 不挂**（不回落默认项目）：家目录 / 无索引仓库里开的会话拿不到 `mcp__codegraph__*`，而不是拿到「某个别的项目」的上下文。
   前提不成立时（宿主没有 agent 事件面 / 区块外有手工 codegraph 行 / MCP 总开关关闭）仍**退回 managed 并在卡片上说明原因**，退回后行为与旧版一致。**per-agent 挂载会等 env 的就绪服务**（`dshEnvReady`）：子进程继承宿主的 `scrubbedParentEnv()`，所以要等 env 的同步预注入完成；宿主没装 env 时不等（见 `src/env-gate.ts`）。挂载模式以**持续生效**为准：`agents` 服务迟到时插件会在服务到货时重新裁决并补挂（codegraph CG69）。机制实测与取舍见 [docs/p0-plan.md](./docs/p0-plan.md)。
 - **一键初始化**：未初始化的目录有三个入口，都是两步确认——设置卡片、**「项目汇总」页头**（选中项目后**任何页签**都看得见，选完点两下即可）、汇总的「维护」页。跑的都是 `codegraph init`；`index` / `sync` 都要求项目先 init 过。
-- **按会话提供使用指引**。卡片公告由全局开关控制。[使用指引](#系统提示词)按会话检查索引，工具名随模式切换。
+- **提示词与工具绑定在会话创建时锁定**。公告与[使用指引](#系统提示词)按会话索引快照注入，`onlyWhenIndexed` 默认开启——非索引工作区 0 注入、不拿工具；CLI 探测 / 设置变化 / 重探只影响之后新建的会话，不再在会话中途改系统提示词或挂卸工具（issue #40）。per-agent 挂载在 `agent/created` 等就绪后才放行会话，避免 `tools:sdk` 在首轮后变化。
 
 - **「项目汇总」面板（左栏入口）**：左侧栏「新会话」下方与「上下文洞察」「记忆系统」并列，把已索引的项目汇成一页可读摘要。右栏六个页签：概览（文件/定义/关系 + 「这个项目在做什么」+ 进程情况）、结构（目录聚合：树 / 热力）、**功能（可下钻的功能树：模块 → 功能域 → 子功能 → 文件）**（左栏候选 = 宿主侧栏的**工作区** + 有会话的目录 + 默认项目，打开时现并、不需要再手动加一次）、构成（符号类型色带）、查询（符号搜索 / 自然语言探索 / 上下文）、维护（初始化索引、同步、重建、解锁、删除、项目改名、原始 JSON；重建与同步可取消）。
   功能归类**全部是写死的规则**（特征文件 + 目录 + 文件名，见 `client-src/pure.js` 的 `moduleKindOf` / `FEATURE_SPEC` / `sideKindOf`），不调模型。第三方库、测试、一次性脚本、备份与临时目录默认折叠且不计入功能统计——实测 1726 个文件的项目里有 1382 个是 `miniprogram_npm` / 厂商 `Drivers` / `FreeRTOS`，不折叠的话「通讯」会被厂商库塞满。模块类型看**特征文件**而不是目录名（`app.json` / `pom.xml` / `APP/`+`Drivers/` / `mainwindow.cpp`），Keil 工程没有 `CMakeLists.txt` 也认得出固件。网页前端单独一类：构建配置（`vite.config.*` / `next.config.*` / `.umirc.ts`）或 umi 的 `config/config.ts` + `src/pages/` / `src/App.*`——注意判据只用**代码索引里看得到的文件**，`package.json`、`index.html` 这类不进索引，不能当依据。归类漏掉的文件不会被藏起来：模块卡片上直接写「未归类 N」，悬停卡片还能看到类型判定依据（命中的那个特征文件，见 `moduleKindEvidence`）。模块切分按**证据锚点**定起点（`src/App.*` 的模块是项目根而不是 `src`），容器下钻切出却没有任何证据的源码层子目录（典型是单个前端应用的 `src/views`、`src/api`）会并回已被判定类型的祖先模块；`packages/` 这类真容器下的子包不并。构建产物目录（`pack.*`、`.umi-production`、`docs-dist`）与服务端工程打包的 `resources/static` 静态资源同样折叠，不计入功能统计。
   「这个项目在做什么」是面板里唯一的 AI 内容（`summaryAi`，默认开），24 小时内最多校准一次，可手改且手改后不再被自动校准覆盖；关掉它其余页签照常可用。
 
-**设置卡片与项目汇总是两个入口、各管一摊**（2026-12）：卡片只留**接线与诊断**——目标项目（含「设为默认项目」与 MCP 托管行）、索引状态（组头刷新）、诊断（重新探测 / 诊断包）、Agent 集成（跟随 / 公告 / 指引 / per-agent）；索引维护与符号查询搬到了「项目汇总」，卡片顶部留一行可点的说明。老宿主（没有 `sidebar.panellist` / `main` 槽）上汇总页挂不上，**卡片自动回到全量形态**，功能一点不少。
+**设置卡片与项目汇总是两个入口、各管一摊**（2026-12）：卡片只留**接线与诊断**——目标项目（含「设为默认项目」与 MCP 托管行）、索引状态（组头刷新）、诊断（重新探测 / 诊断包）、Agent 集成（跟随 / 公告 / 指引 / 仅索引工作区 / per-agent）；索引维护与符号查询搬到了「项目汇总」，卡片顶部留一行可点的说明。老宿主（没有 `sidebar.panellist` / `main` 槽）上汇总页挂不上，**卡片自动回到全量形态**，功能一点不少。
 
 ![Codegraph 控制台（设置卡片）：目标项目、8 格索引状态（组头刷新）、诊断、Agent 集成](https://cdn.jsdelivr.net/gh/hyzyn/dsh-plugin-kit@main/docs/dsh-plugin-kit-codegraph.png)
 
@@ -68,7 +68,7 @@ DSH 的 MCP 客户端不声明 MCP roots，`codegraph serve --mcp` 只能从**�
 | `/api/dsh-codegraph/init` | POST | 在**未初始化**的目录跑一次 `codegraph init`（建 `.codegraph/` + 首次索引），成功后重算 MCP 托管行；已索引目录回 409 |
 | `/api/dsh-codegraph/default-path` | GET | 绑定路径 `defaultPath` + 生效路径 `effectivePath` + `sessionPath` + `followSession` + 提示词开关 + `cliAvailable` / `cliProbeError` / `cliProbeAt` + MCP 托管状态 `mcp` + **`mcpTools`**（`{ tools, reason, nextStep? }`：这个会话到底有没有 `mcp__codegraph__*`——托管行在 ≠ 工具在，空占位 `- insert: []` 时给原因与下一步）（`indexState` 针对**生效路径**） |
 | `/api/dsh-codegraph/follow` | POST | 上报活动会话目录 `{ path }`（空 = 无活动会话）；宿主据此对齐托管行 cwd，非索引目录自动回落 |
-| `/api/dsh-codegraph/settings` | POST | 写开关 `{ announceToAgent?, usageGuidance?, mcpIntegration?, followSession? }`（布尔）与 `{ mcpScope? }`（`'managed'` / `'per-agent'`，非法值 400），即时生效 |
+| `/api/dsh-codegraph/settings` | POST | 写开关 `{ announceToAgent?, usageGuidance?, onlyWhenIndexed?, mcpIntegration?, followSession? }`（布尔）与 `{ mcpScope? }`（`'managed'` / `'per-agent'`，非法值 400）；提示词/工具相关变化对之后新建的会话生效 |
 | `/api/dsh-codegraph/default-path` | POST | 设为默认项目 `{ path }`（需 `.codegraph/` 里有索引库），同步热切换 MCP |
 | `/api/dsh-codegraph/reprobe` | POST | 重跑一次 `<command> --version` 探测，回 `{ cliAvailable, cliProbeError, cliProbeAt }` 并同步 systemPrompt 门禁 |
 | `/api/dsh-codegraph/files` | GET | 文件结构 `{ path, files, raw }`（`codegraph files --json`）；旋钮 `filter` / `pattern` / `maxDepth` |
@@ -189,6 +189,8 @@ export interface Config {
   announceToAgent?: boolean
   /** 是否向 systemPrompt 注入 CodeGraph 使用指引（CODEGRAPH_START 区块）。默认开。 */
   usageGuidance?: boolean
+  /** 只在会话目录（到 git 根）命中有效 `.codegraph/` 索引时才注入提示并（per-agent 下）提供工具。默认开。 */
+  onlyWhenIndexed?: boolean
   /** codegraph CLI 命令，默认 `codegraph`。 */
   command?: string
   /** 默认项目路径，默认 `process.cwd()`。 */
@@ -221,7 +223,7 @@ export interface Config {
 }
 ```
 
-settings 命名空间 `codegraph` 里保存过的 `defaultPath` / `mcpIntegration` / `followSession` / `mcpScope` / `announceToAgent` / `usageGuidance` 优先于插件配置：「设为默认项目」写 `defaultPath` 并把 `followSession` 关掉，其余复选框与模式开关写其余项（`POST /api/dsh-codegraph/settings`）。
+settings 命名空间 `codegraph` 里保存过的 `defaultPath` / `mcpIntegration` / `followSession` / `mcpScope` / `announceToAgent` / `usageGuidance` / `onlyWhenIndexed` 优先于插件配置：「设为默认项目」写 `defaultPath` 并把 `followSession` 关掉，其余复选框与模式开关写其余项（`POST /api/dsh-codegraph/settings`）。
 
 `command` / `cliTimeoutMs` / `indexTimeoutMs` / `indexForce` 是**安装级旋钮**，只读插件配置、不进 settings 命名空间。在 profile 的补丁里按 id 覆盖即可，例如：
 
@@ -236,16 +238,17 @@ settings 命名空间 `codegraph` 里保存过的 `defaultPath` / `mcpIntegratio
 
 ## 系统提示词
 
-在设置卡片中切换 `announceToAgent` 和 `usageGuidance` 即时生效。
+提示词与工具绑定在**会话创建时**（`agent/created`，早于 Turn 1）拍快照并锁定，不再在会话中途增删（issue #40）：切换 `announceToAgent` / `usageGuidance` / `onlyWhenIndexed`、CLI 探测落地或重试成功、重新探测、切换工作目录，都只影响之后新建的会话。
 
-- `plugin:dsh-codegraph`（order 150，≤70 字符）介绍设置卡片。只要开启 `announceToAgent`，即使 CLI 探测失败也会显示。
-- `plugin:dsh-codegraph:usage`（order 151，≤600 字符）说明如何查询。须开启 `usageGuidance`、CLI 探测成功，且会话工作目录或其祖先有索引库。切换工作目录或在卡片中重新探测时会重新判定。
-  宿主未提供 `agents` 且未派发 `agent/created` 时，按 `effectivePath` 全局判定。一旦能识别会话，就撤销全局指引。
+- `plugin:dsh-codegraph`（order 150，≤70 字符）介绍设置卡片。开启 `announceToAgent` 且（`onlyWhenIndexed` 关闭或会话目录命中索引）时注入；CLI 探测失败不影响它。
+- `plugin:dsh-codegraph:usage`（order 151，≤600 字符）说明如何查询。须开启 `usageGuidance`、会话创建时 CLI 探测已成功、且会话工作目录或其祖先有索引库。
+- `onlyWhenIndexed` 默认开启：会话目录到 git 根都没有有效 `.codegraph/` 时，**公告与 usage 都不注入**（纯文档 / 日常对话工作区 0 B），per-agent MCP 与按需原生工具也不为该会话注册。显式写 `'managed'` 的旧模式仍由全局托管行提供 MCP 工具（显式回滚路径），不享受按会话裁剪。
+- 宿主未提供 `agents` 且未派发 `agent/created` 时，按 `effectivePath` 全局判定（同样受 `onlyWhenIndexed` 约束）。一旦能识别会话，就撤销全局兜底，改由各会话快照决定。
 
 | 模式 | 直接调用 | 在 `run_code` 中调用 | 指定项目 |
 |---|---|---|---|
 | 常驻 MCP | `mcp__codegraph__codegraph_explore` | `tools.mcp__codegraph__codegraph_explore` | `projectPath` |
 | 按需（`maxMcpProcesses = 0`） | `codegraph_explore` | `tools.codegraph_explore` | `path` |
 
-原生工具只在按需模式注册。省略 `path` 时，优先使用当前会话的索引根。工作目录未索引时仍在该目录查询。仅在没有会话目录时回落到生效项目。
+原生工具只在按需模式注册；有 agent 面时按会话注册（非索引会话不注册），不再全局注册。`per-agent` 挂载在 `agent/created` 里等 MCP 就绪（上限 5s）后才放行会话；超时会撤销这次挂载，避免工具在会话中途出现。省略 `path` 时，优先使用当前会话的索引根。工作目录未索引时仍在该目录查询。仅在没有会话目录时回落到生效项目。
 工具不可用时可运行 `<command> explore "<query>" --path <dir>`。没有索引就用常规搜索，由用户决定是否运行 `codegraph init`。

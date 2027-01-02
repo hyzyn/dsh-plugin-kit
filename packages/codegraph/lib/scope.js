@@ -175,6 +175,8 @@ function agentIdOf(agent) {
 export function createAgentMounter(deps) {
     const mounted = new Map();
     const fibers = new Map();
+    /** 每个 agent 当前这一代挂载的结论 Promise（见 AgentMounter.whenReady）。 */
+    const readiness = new Map();
     /**
      * CG57：正在挂载中的 agent id（`loadClient` 是异步的）。
      *
@@ -227,6 +229,7 @@ export function createAgentMounter(deps) {
         if (mode !== 'per-agent') {
             const record = { id, cwd, mounted: false, reason: '当前模式是 managed，不走 per-agent 挂载', at: Date.now() };
             mounted.set(id, record);
+            readiness.set(id, Promise.resolve());
             return record;
         }
         const decision = agentMountDecision({
@@ -238,6 +241,7 @@ export function createAgentMounter(deps) {
         if (!decision.mount) {
             const record = { id, cwd, mounted: false, reason: decision.reason, at: Date.now() };
             mounted.set(id, record);
+            readiness.set(id, Promise.resolve());
             return record;
         }
         /*
@@ -262,6 +266,7 @@ export function createAgentMounter(deps) {
                 at: Date.now(),
             };
             mounted.set(id, record);
+            readiness.set(id, Promise.resolve());
             return record;
         }
         if (limit > 0 && fibers.size >= limit) {
@@ -275,6 +280,7 @@ export function createAgentMounter(deps) {
                 at: Date.now(),
             };
             mounted.set(id, record);
+            readiness.set(id, Promise.resolve());
             return record;
         }
         const scope = agent.ctx;
@@ -282,6 +288,7 @@ export function createAgentMounter(deps) {
         if (typeof mountPlugin !== 'function') {
             const record = { id, cwd, root: decision.root, mounted: false, reason: '该 agent 没有可用的 scoped context（agent.ctx.plugin 不可用）', at: Date.now() };
             mounted.set(id, record);
+            readiness.set(id, Promise.resolve());
             return record;
         }
         // 记录先落：loadClient 是异步的，期间重复的 attach 应当看到「已在处理」而不是再开一份
@@ -289,7 +296,7 @@ export function createAgentMounter(deps) {
         const record = { id, cwd, root: decision.root, mounted: false, reason: '正在挂载…', at: Date.now() };
         mounted.set(id, record);
         pending.add(id);
-        void deps.loadClient()
+        const ready = deps.loadClient()
             .then((client) => {
             // CG57：世代不符 = 期间又 attach（换 cwd）或 detach 过 → 这次挂载作废
             if (generations.get(id) !== generation)
@@ -341,6 +348,7 @@ export function createAgentMounter(deps) {
             if (generations.get(id) === generation)
                 pending.delete(id);
         });
+        readiness.set(id, ready.then(() => undefined, () => undefined));
         return record;
     };
     /**
@@ -351,6 +359,7 @@ export function createAgentMounter(deps) {
         const fiber = fibers.get(id);
         fibers.delete(id);
         mounted.delete(id);
+        readiness.delete(id);
         // CG57：让在途的挂载作废（并清掉 in-flight 标记）——否则它会在这个 agent 已经被
         // 撤销之后把 MCP 进程挂上去
         pending.delete(id);
@@ -407,9 +416,16 @@ export function createAgentMounter(deps) {
                 detachById(id);
             // detachById 只在有 fiber 时才删记录；这里补上「没挂成的记录」也一并清掉。
             mounted.clear();
+            readiness.clear();
         },
         records: () => [...mounted.values()],
         liveCount: () => fibers.size,
+        whenReady: (agent) => {
+            const id = agentIdOf(agent);
+            if (id === undefined)
+                return Promise.resolve();
+            return readiness.get(id) ?? Promise.resolve();
+        },
     };
 }
 //# sourceMappingURL=scope.js.map

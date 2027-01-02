@@ -27,6 +27,11 @@ export interface Config {
     announceToAgent?: boolean;
     /** 是否向 systemPrompt 注入 CodeGraph 使用指引（CODEGRAPH_START 区块）。默认开。 */
     usageGuidance?: boolean;
+    /**
+     * 只在会话目录命中有效 `.codegraph/` 索引时才向该会话注入提示与工具（默认开）。
+     * 关掉后恢复旧行为：公告段在非索引工作区也会注入，按需原生工具全局注册。
+     */
+    onlyWhenIndexed?: boolean;
     /** codegraph CLI 命令，默认 `codegraph`。 */
     command?: string;
     /** 默认项目路径，默认 `process.cwd()`。 */
@@ -74,7 +79,7 @@ export interface Config {
     summaryAi?: boolean;
     /** 同一项目两次 AI 校准的最小间隔（小时，默认 24）。 */
     summaryIntervalHours?: number;
-    /** 空闲回收分钟数（默认 60，最低 30，0 = 关闭回收）。volatile：改完立即生效。 */
+    /** 空闲回收分钟数（默认 0 关闭；开启时最低 30）。volatile：改完立即生效。 */
     idleRecycleMinutes?: number;
     /**
      * 查询类命令（status/query/callers/callees/impact/node）的超时毫秒数。

@@ -490,6 +490,33 @@ describe('P0：挂载器（createAgentMounter）', () => {
     expect(record.error).toContain('handshake failed')
     expect(warn).toHaveBeenCalled()
   })
+
+  it('whenReady 等挂载出结论（fiber 就绪后才 resolve）；不挂载/已结束立即 resolve', async () => {
+    let release!: () => void
+    const fiber = {
+      then: (resolve: (value: unknown) => void) => {
+        release = () => resolve(undefined)
+      },
+    }
+    const mounter = createAgentMounter(makeDeps())
+    const agent = makeAgent('ready-1', indexedDir, () => fiber)
+    mounter.attach(agent, 'per-agent')
+    let done = false
+    const ready = mounter.whenReady(agent).then(() => { done = true })
+    for (let i = 0; i < 20 && release === undefined; i++) await settle()
+    expect(release).toBeTypeOf('function')
+    expect(done).toBe(false)
+    release()
+    await ready
+    expect(done).toBe(true)
+    expect(mounter.records()[0]?.mounted).toBe(true)
+
+    const skipped = createAgentMounter(makeDeps({ maxMounts: () => 0 }))
+    const blocked = makeAgent('ready-2', indexedDir)
+    skipped.attach(blocked, 'per-agent')
+    await expect(skipped.whenReady(blocked)).resolves.toBeUndefined()
+    await expect(skipped.whenReady(makeAgent('unknown', indexedDir))).resolves.toBeUndefined()
+  })
 })
 
 /* ------------------------------------------------------------------ *

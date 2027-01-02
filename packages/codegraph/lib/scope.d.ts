@@ -228,6 +228,12 @@ export interface AgentMounter {
     records(): AgentMountRecord[];
     /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */
     liveCount(): number;
+    /**
+     * 等待该 agent 最近一次挂载尝试有结论：工具已注册、不需要挂、或已失败。
+     * 没有记录/已经结束的 agent 立即 resolve。调用方据此把工具绑定钉在会话首轮之前
+     * （issue #40：挂载晚于 Turn 1 会让 tools:sdk 在会话中途变化）。
+     */
+    whenReady(agent: AgentLike): Promise<void>;
 }
 /**
  * 创建 per-agent 挂载器。

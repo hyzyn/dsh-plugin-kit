@@ -306,6 +306,12 @@ export interface AgentMounter {
   records(): AgentMountRecord[]
   /** 已挂载 fiber 数（供状态行显示未回收到位的泄漏）。 */
   liveCount(): number
+  /**
+   * 等待该 agent 最近一次挂载尝试有结论：工具已注册、不需要挂、或已失败。
+   * 没有记录/已经结束的 agent 立即 resolve。调用方据此把工具绑定钉在会话首轮之前
+   * （issue #40：挂载晚于 Turn 1 会让 tools:sdk 在会话中途变化）。
+   */
+  whenReady(agent: AgentLike): Promise<void>
 }
 
 /** 取 agent id：`agent.id` 与 `session.id` 是同值（dsh-agent 的 enter() 会校验）。 */
@@ -324,6 +330,8 @@ function agentIdOf(agent: AgentLike): string | undefined {
 export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
   const mounted = new Map<string, AgentMountRecord>()
   const fibers = new Map<string, PluginFiberLike>()
+  /** 每个 agent 当前这一代挂载的结论 Promise（见 AgentMounter.whenReady）。 */
+  const readiness = new Map<string, Promise<void>>()
   /**
    * CG57：正在挂载中的 agent id（`loadClient` 是异步的）。
    *
@@ -377,6 +385,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     if (mode !== 'per-agent') {
       const record: AgentMountRecord = { id, cwd, mounted: false, reason: '当前模式是 managed，不走 per-agent 挂载', at: Date.now() }
       mounted.set(id, record)
+      readiness.set(id, Promise.resolve())
       return record
     }
 
@@ -389,6 +398,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     if (!decision.mount) {
       const record: AgentMountRecord = { id, cwd, mounted: false, reason: decision.reason, at: Date.now() }
       mounted.set(id, record)
+      readiness.set(id, Promise.resolve())
       return record
     }
 
@@ -414,6 +424,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
         at: Date.now(),
       }
       mounted.set(id, record)
+      readiness.set(id, Promise.resolve())
       return record
     }
     if (limit > 0 && fibers.size >= limit) {
@@ -427,6 +438,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
         at: Date.now(),
       }
       mounted.set(id, record)
+      readiness.set(id, Promise.resolve())
       return record
     }
 
@@ -435,6 +447,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     if (typeof mountPlugin !== 'function') {
       const record: AgentMountRecord = { id, cwd, root: decision.root, mounted: false, reason: '该 agent 没有可用的 scoped context（agent.ctx.plugin 不可用）', at: Date.now() }
       mounted.set(id, record)
+      readiness.set(id, Promise.resolve())
       return record
     }
 
@@ -444,7 +457,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     mounted.set(id, record)
     pending.add(id)
 
-    void deps.loadClient()
+    const ready = deps.loadClient()
       .then((client) => {
         // CG57：世代不符 = 期间又 attach（换 cwd）或 detach 过 → 这次挂载作废
         if (generations.get(id) !== generation) return undefined
@@ -493,6 +506,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
         // 摘掉会让下一次 attach 又开一份
         if (generations.get(id) === generation) pending.delete(id)
       })
+    readiness.set(id, ready.then(() => undefined, () => undefined))
 
     return record
   }
@@ -505,6 +519,7 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
     const fiber = fibers.get(id)
     fibers.delete(id)
     mounted.delete(id)
+    readiness.delete(id)
     // CG57：让在途的挂载作废（并清掉 in-flight 标记）——否则它会在这个 agent 已经被
     // 撤销之后把 MCP 进程挂上去
     pending.delete(id)
@@ -558,8 +573,14 @@ export function createAgentMounter(deps: AgentMounterDeps): AgentMounter {
       for (const id of new Set([...fibers.keys(), ...pending])) detachById(id)
       // detachById 只在有 fiber 时才删记录；这里补上「没挂成的记录」也一并清掉。
       mounted.clear()
+      readiness.clear()
     },
     records: () => [...mounted.values()],
     liveCount: () => fibers.size,
+    whenReady: (agent: AgentLike) => {
+      const id = agentIdOf(agent)
+      if (id === undefined) return Promise.resolve()
+      return readiness.get(id) ?? Promise.resolve()
+    },
   }
 }

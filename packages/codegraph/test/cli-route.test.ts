@@ -585,22 +585,25 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     expect(usage).not.toContain('(always works)')
   })
 
-  it('P1-a 索引门禁：未索引目录只注入公告段，usage 段不注入', async () => {
-    // 判据是「生效路径真是有效索引」：project（harness 的 defaultPath）刻意没有
-    // `.codegraph/`。以前只判 CLI 探测 + 开关，于是在没有索引的仓库里也照注入约
-    // 300 token 的用法指引——而那段话讲的正是「这个仓库有索引时该怎么做」。
+  it('P1-a 索引门禁：onlyWhenIndexed 默认开，未索引目录 0 段；关掉后回退到公告段', async () => {
+    // project（harness 的 defaultPath）刻意没有 `.codegraph/`。默认开启 onlyWhenIndexed
+    // 后，非索引工作区连公告段都不注入（0 B）；只有显式关闭才回退旧行为（公告段常驻）。
     const mount = mountFull(echoCli())
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
-    // 公告段讲的是「有这张卡片」，与索引无关，不该跟着一起消失
-    expect(mount.sections.get('plugin:dsh-codegraph')?.order).toBe(150)
+    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+    expect([...mount.sections.keys()]).toEqual([])
+
+    const legacy = mountFull(echoCli(), { onlyWhenIndexed: false })
+    await waitFor(() => legacy.sections.size === 1)
+    expect([...legacy.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    // 公告段讲的是「有这张卡片」，关闭 onlyWhenIndexed 后与索引无关
+    expect(legacy.sections.get('plugin:dsh-codegraph')?.order).toBe(150)
   })
 
   it('P1-a 索引门禁：init 之后门禁立刻打开（同一实例，无需重启宿主）', async () => {
     const target = mkdtempSync(join(sandbox, 'gate-init-'))
     const mount = mountFull(initCli(), { defaultPath: target })
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+    expect([...mount.sections.keys()]).toEqual([])
 
     const created = await call(mount.routes, '/api/dsh-codegraph/init', { method: 'POST', body: { path: target } })
     expect(created.status).toBe(200)
@@ -617,8 +620,8 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     const plainDefault = mkdtempSync(join(sandbox, 'gate-follow-plain-'))
     const indexed = indexedProject('gate-follow-indexed-')
     const mount = mountFull(echoCli(), { defaultPath: plainDefault })
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+    expect([...mount.sections.keys()]).toEqual([])
 
     const followed = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: indexed } })
     expect(followed.body?.effectivePath).toBe(indexed)
@@ -628,12 +631,12 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     // 切回未索引目录：生效路径回落到未索引的默认项目 → usage 段撤回
     const back = await call(mount.routes, '/api/dsh-codegraph/follow', { method: 'POST', body: { path: plainDefault } })
     expect(back.body?.effectivePath).toBe(plainDefault)
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(() => mount.sections.size === 0)
+    expect([...mount.sections.keys()]).toEqual([])
   })
 
   it('CLI 不可用：公告段照常注入（它讲的是卡片），usage 段不注入', async () => {
-    const mount = mountFull(missingCli())
+    const mount = mountFull(missingCli(), { defaultPath: indexedDefault() })
     // 探测未落地时 JSON 里没有 cliAvailable（区分「还没探测完」与「确认不可用」）
     const first = await call(mount.routes, '/api/dsh-codegraph/default-path')
     expect(first.body?.cliAvailable).toBeUndefined()
@@ -746,7 +749,7 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     // 另一条同族用例（梯子穷尽 → 收敛成 false，第 736 行断言 `timeout after 600ms` 文案）
     // **保持 600 不动**——它刻意要三次都超时，正是要验那个数字进文案。
     const cli = flakyCli('flaky-recover-cli', 3)
-    const mount = mountFull(cli, {}, { probeTimeoutMs: 3000, probeRetryDelaysMs: [80, 80] })
+    const mount = mountFull(cli, { defaultPath: indexedDefault() }, { probeTimeoutMs: 3000, probeRetryDelaysMs: [80, 80] })
     // 首次探测必然还在路上（单次超时 3000ms）：JSON 里不得出现 cliAvailable=false——
     // 超时只是「还没探明白」，不是「确认不可用」（复用 undefined=未落地的既有契约）
     const pending = await call(mount.routes, '/api/dsh-codegraph/default-path')
@@ -754,11 +757,11 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
     await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true, 15_000)
     // 计数 = 3：证明前两次真的超时了、是梯子补探成功的，而不是首探就过
     expect(readFileSync(join(sandbox, 'flaky-recover-cli.attempts'), 'utf8')).toBe('3')
-    // 成功后 error 清空、公告段注入（默认路径未索引 → 只有公告段，usage 被索引门禁挡住）
+    // 成功后 error 清空、两段注入（索引默认项目 + CLI 可用）
     const done = await call(mount.routes, '/api/dsh-codegraph/default-path')
     expect(done.body?.cliProbeError).toBeUndefined()
-    await waitFor(() => mount.sections.size === 1)
-    expect([...mount.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(() => mount.sections.size === 2)
+    expect([...mount.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
   })
 
   it('CG65：确定性失败（命令不存在）不进梯子——判死后不再起子进程', async () => {
@@ -776,7 +779,7 @@ describe('systemPrompt 注入门禁（CLI 探测 + settings 开关 + 索引门�
   it('CG65：梯子穷尽仍超时 → 按不可用收敛，原因点明 timeout 而不是含糊的「不可用」', async () => {
     // 三次（首探 + 2 次补探）全是超时死：收敛成 false 是必须的——卡片不能永远
     // 停在「探测中」；但原因要能和「命令不存在」区分开，排障方向才不会带偏。
-    const mount = mountFull(sleepCli(), {}, { probeTimeoutMs: 600, probeRetryDelaysMs: [80, 80] })
+    const mount = mountFull(sleepCli(), { defaultPath: indexedDefault() }, { probeTimeoutMs: 600, probeRetryDelaysMs: [80, 80] })
     await waitFor(async () => (await call(mount.routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === false, 15_000)
     const done = await call(mount.routes, '/api/dsh-codegraph/default-path')
     expect(String(done.body?.cliProbeError ?? '')).toContain('timeout after 600ms')
@@ -1963,7 +1966,9 @@ describe('per-agent 使用指引', () => {
     })
     await waitFor(() => !!root.text())
     const post = async (route: string, body = {}) => {
-      expect((await call(routes, '/api/dsh-codegraph/' + route, { method: 'POST', body })).status).toBe(200)
+      const capture = await call(routes, '/api/dsh-codegraph/' + route, { method: 'POST', body })
+      expect(capture.status).toBe(200)
+      return capture
     }
     const events = ctx as unknown as {
       serial(name: 'agent/created', payload: { agent: unknown }): Promise<unknown>
@@ -1980,26 +1985,71 @@ describe('per-agent 使用指引', () => {
     }
   }
 
-  it('agents 迟到即撤根兜底，切换活动会话不影响其他会话', async () => {
+  it('agents 迟到即撤根兜底，按会话索引快照注入且切活动会话不影响其他会话', async () => {
     const { ctx, repo, root, post } = await scopedHost()
     const a = agent(repo, 'a')
     const b = agent(project, 'b')
     ctx.provide('agents', { list: () => [a, b] } as never)
     await waitFor(() => !root.text())
-    expect([...root.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect([...root.sections.keys()]).toEqual([])
     expect(a.ctx.systemPrompt.text()).toContain(resident)
+    expect(a.ctx.systemPrompt.sections.has('plugin:dsh-codegraph')).toBe(true)
     expect(b.ctx.systemPrompt.text()).toBeUndefined()
+    expect(b.ctx.systemPrompt.section).not.toHaveBeenCalled()
     await post('follow', { path: project })
     expect(a.ctx.systemPrompt.text()).toContain(resident)
     expect(b.ctx.systemPrompt.section).not.toHaveBeenCalled()
   })
 
-  it('纯事件宿主按对象回收，同名替换和根 systemPrompt 重启后仍跟随实时目录和档位', async () => {
+  it('CLI 探测晚到不修改已有会话；探测完成后新建会话才注入 usage', async () => {
+    const { ctx, routes } = routeHost()
+    onTestFinished(() => ctx.fiber.dispose())
+    const repo = indexedProject('lock-probe-')
+    const slow = stubCli('slow-probe-lock', "if (process.argv.includes('--version')) setTimeout(() => console.log('1.0.0'), 600); else console.log('{}')")
+    const early = agent(repo, 'early')
+    ctx.provide('agents', { list: () => [early] } as never)
+    const plugin = await ctx.plugin({ name, inject, apply }, {
+      command: slow, defaultPath: repo, mcpIntegration: false, mcpScope: 'managed',
+    })
+    await waitFor(() => early.ctx.systemPrompt.sections.has('plugin:dsh-codegraph'))
+    // 探测未落地时创建/种下的会话快照：只有公告段，没有 usage
+    expect([...early.ctx.systemPrompt.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    await waitFor(async () => (await call(routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
+    // 探测完成、重试成功、设置刷新都不再往已有会话里补 usage（锁定快照）
+    expect([...early.ctx.systemPrompt.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    const late = agent(repo, 'late')
+    await (ctx as unknown as { serial(name: string, payload: { agent: unknown }): Promise<unknown> }).serial('agent/created', { agent: late })
+    expect([...late.ctx.systemPrompt.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
+    await plugin.dispose()
+  })
+
+  it('onlyWhenIndexed 默认开：非索引会话 0 段；关闭后新会话拿到公告但仍无 usage，旧会话不变', async () => {
+    const { repo, create, post, dispose } = await scopedHost()
+    const plainA = agent(project, 'plain-a')
+    await create(plainA)
+    expect(plainA.ctx.systemPrompt.section).not.toHaveBeenCalled()
+    const res = await post('settings', { onlyWhenIndexed: false })
+    expect(res.body?.onlyWhenIndexed).toBe(false)
+    const plainB = agent(project, 'plain-b')
+    await create(plainB)
+    expect([...plainB.ctx.systemPrompt.sections.keys()]).toEqual(['plugin:dsh-codegraph'])
+    expect(plainB.ctx.systemPrompt.text()).toBeUndefined()
+    expect(plainA.ctx.systemPrompt.section).not.toHaveBeenCalled()
+    const indexedAgent = agent(repo, 'indexed-agent')
+    await create(indexedAgent)
+    expect(indexedAgent.ctx.systemPrompt.text()).toContain(resident)
+    dispose(plainA)
+    dispose(plainB)
+    dispose(indexedAgent)
+  })
+
+  it('纯事件宿主：快照锁定，目录/档位变化只影响之后新建的会话', async () => {
     const { ctx, repo, root, detach, change, create, dispose, post } = await scopedHost()
     const old = agent(repo)
     const next = agent(repo)
     await create(old)
     expect(root.text()).toBeUndefined()
+    expect([...root.sections.keys()]).toEqual([])
     await create(next)
     expect(old.ctx.systemPrompt.text()).toContain(resident)
     dispose(old)
@@ -2007,16 +2057,29 @@ describe('per-agent 使用指引', () => {
     expect(next.ctx.systemPrompt.text()).toContain(resident)
     await detach()
     ctx.provide('systemPrompt', root as never)
-    await waitFor(() => root.sections.has('plugin:dsh-codegraph'))
+    // 已出现过 agent 事件后根级兜底永不回来：提示词只走 per-agent 快照
+    await new Promise((resolve) => setTimeout(resolve, 50))
     expect(root.text()).toBeUndefined()
+    expect([...root.sections.keys()]).toEqual([])
     change(next.session, project)
-    expect(next.ctx.systemPrompt.text()).toBeUndefined()
+    // 会话中途切换工作目录不撤已锁定的指引（issue #40：避免 system/message 中途变化）
+    expect(next.ctx.systemPrompt.text()).toContain(resident)
     change(next.session, repo)
     expect(next.ctx.systemPrompt.text()).toContain(resident)
     await post('settings', { maxMcpProcesses: 0 })
-    expect(next.ctx.systemPrompt.text()).toContain('tools.codegraph_explore')
+    // 已有会话保持 MCP 指引文本；新会话才吃新的按需档文本
+    expect(next.ctx.systemPrompt.text()).toContain(resident)
+    expect(next.ctx.systemPrompt.text()).not.toContain('tools.codegraph_explore')
+    const fresh = agent(repo)
+    await create(fresh)
+    expect(fresh.ctx.systemPrompt.text()).toContain('tools.codegraph_explore')
     await post('settings', { maxMcpProcesses: -1 })
     expect(next.ctx.systemPrompt.text()).toContain(resident)
+    const latest = agent(repo)
+    await create(latest)
+    expect(latest.ctx.systemPrompt.text()).toContain(resident)
+    dispose(latest)
+    dispose(fresh)
     dispose(next)
     expect(next.ctx.systemPrompt.text()).toBeUndefined()
   })
@@ -2024,10 +2087,8 @@ describe('per-agent 使用指引', () => {
   it('根 systemPrompt 就绪前卸载不遗留 Cordis fiber，重载只注册一次', async () => {
     const { ctx, routes } = routeHost()
     onTestFinished(() => ctx.fiber.dispose())
-    const a = { ...agent(indexedProject('pending-')), ctx: (await ctx.plugin(() => {})).ctx }
-    ctx.provide('agents', { list: () => [a] } as never)
     const mount = () => ctx.plugin({ name, inject, apply }, {
-      command: echoCli(), defaultPath: project, mcpIntegration: false, announceToAgent: false,
+      command: echoCli(), defaultPath: indexedProject('pending-'), mcpIntegration: false, announceToAgent: false,
     })
     const first = await mount()
     await waitFor(async () => (await call(routes, '/api/dsh-codegraph/default-path')).body?.cliAvailable === true)
@@ -2056,13 +2117,14 @@ describe('per-agent 使用指引', () => {
       }
       const a = { ...agent(repo), ctx }
       await create(a)
-      expect(systemPrompt.section).toHaveBeenCalledTimes(1)
+      expect(systemPrompt.section).toHaveBeenCalledTimes(2)
+      expect([...systemPrompt.sections.keys()].sort()).toEqual(['plugin:dsh-codegraph', 'plugin:dsh-codegraph:usage'])
       dispose(a)
       expect(systemPrompt.text()).toBeUndefined()
     }
   })
 
-  it('隔离失活上下文，回收瞬态失败的 fiber，重探可恢复且不重复挂载', async () => {
+  it('隔离失活上下文，回收瞬态失败的 fiber，重探不改已有会话，新会话可正常注册', async () => {
     const { repo, create, post } = await scopedHost()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     onTestFinished(() => warn.mockRestore())
@@ -2082,12 +2144,16 @@ describe('per-agent 使用指引', () => {
     expect(dispose).toHaveBeenCalledTimes(1)
     expect(api.text()).toBeUndefined()
     await post('reprobe')
-    expect(api.text()).toContain(resident)
+    // 旧会话锁定：重探不再往已有会话里补注册（否则就是 issue #40 的中途 systemPrompt 变化）
+    expect(api.text()).toBeUndefined()
     await post('reprobe')
-    expect(inject).toHaveBeenCalledTimes(2)
+    expect(inject).toHaveBeenCalledTimes(1)
     expect(inactive).toHaveBeenCalledTimes(1)
     expect(dead.section).toHaveBeenCalledTimes(1)
     expect(warn.mock.calls.filter((args) => /inactive/i.test(args.join(' ')))).toHaveLength(2)
+    const recovered = prompt()
+    await create({ ...agent(repo), ctx: { systemPrompt: recovered } })
+    expect(recovered.text()).toContain(resident)
   })
 
   it('插件卸载等待活跃和已收到 disposed 事件的两组 fiber', async () => {
@@ -2107,7 +2173,7 @@ describe('per-agent 使用指引', () => {
     expect(done).toHaveBeenCalledTimes(2)
   })
 
-  it('等待 thenable，异步失败不拒绝会话创建，重探时重新挂载', async () => {
+  it('等待 thenable，异步失败不拒绝会话创建，重探不修旧会话、新会话可注册', async () => {
     const { repo, create, post } = await scopedHost()
     const api = prompt()
     const dispose = vi.fn()
@@ -2120,6 +2186,10 @@ describe('per-agent 使用指引', () => {
     expect(then).toHaveBeenCalledOnce()
     expect(dispose).toHaveBeenCalledOnce()
     await post('reprobe')
-    expect(api.text()).toContain(resident)
+    expect(api.text()).toBeUndefined()
+    expect(inject).toHaveBeenCalledTimes(1)
+    const fresh = prompt()
+    await create({ ...agent(repo), ctx: { systemPrompt: fresh } })
+    expect(fresh.text()).toContain(resident)
   })
 })
